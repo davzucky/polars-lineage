@@ -9,7 +9,7 @@ alongside JSON, Markdown/Mermaid, and Graphviz DOT exports.
 - `crates/polars-lineage-core`: Pure Rust lineage engine (`ir`, `uri`,
   `analyzer`, `openlineage`, `export`). Keep it completely independent of
   Python and PyO3.
-- `crates/polars-lineage-py`: PyO3 (`abi3-py312`) bridge that walks Polars v2's
+- `crates/polars-lineage-py`: PyO3 (`abi3-py311`) bridge that walks Polars v2's
   `NodeTraverser` (`QueryOptFlags.none()._pyoptflags`), translates IR and
   expressions into `PlanGraph`, and exposes `polars_lineage._native`.
 - `python/polars_lineage`: Thin Python facade registering

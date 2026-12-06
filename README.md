@@ -11,7 +11,7 @@ Rust-powered column-level lineage for **any Polars v2 `LazyFrame`**, emitting sp
 
 ## Installation
 
-Requires **Python >= 3.12** and **Polars >= 2.0.0**.
+Requires **Python >= 3.11** and **Polars >= 2.0.0**.
 
 ```sh
 pip install polars-lineage
@@ -561,7 +561,7 @@ The lineage engine lives in [`crates/polars-lineage-core`](crates/polars-lineage
 
 ## Development
 
-Requires **Rust >= 1.85**, **Python >= 3.12**, and **[uv](https://docs.astral.sh/uv/)**. [mise](https://mise.jdx.dev/) pins the toolchain and defines project tasks in [`mise.toml`](mise.toml):
+Requires **Rust >= 1.85**, **Python >= 3.11**, and **[uv](https://docs.astral.sh/uv/)**. [mise](https://mise.jdx.dev/) pins the toolchain and defines project tasks in [`mise.toml`](mise.toml):
 
 ```sh
 mise install
