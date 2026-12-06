@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pyo3::types::{PyDict, PyTuple};
 
-use super::{attr, item, kind, string, ExprId, ExprNode, FieldSchema, NamedExpr, Object, Walker};
+use super::{
+    attr, item, kind, string, ExprId, ExprNode, FieldSchema, NamedExpr, Object, SourceTag, Walker,
+};
 use pyo3::prelude::*;
 
 impl<'py> Walker<'_, 'py> {
@@ -212,7 +214,7 @@ impl<'py> Walker<'_, 'py> {
         let recovered = explained_operands(
             plan,
             self.explain_scope,
-            &self.tagged_caches,
+            &self.source_tags,
             output_name,
             markers,
             scope,
@@ -399,7 +401,7 @@ type Operand<'a> = (Option<&'a str>, Vec<String>);
 fn explained_operands<'a>(
     plan: &str,
     explain_scope: Option<(&str, usize)>,
-    tagged_caches: &BTreeSet<u128>,
+    source_tags: &BTreeMap<u128, SourceTag>,
     output_name: &str,
     markers: &'a [&'a str],
     scope: &[FieldSchema],
@@ -422,7 +424,7 @@ fn explained_operands<'a>(
     }
 
     let mut recovered: Option<Vec<Operand<'a>>> = None;
-    let lines = expression_lines(&expressions, tagged_caches);
+    let lines = expression_lines(&expressions, source_tags);
     let scoped_line = explain_scope.and_then(|(label, ordinal)| {
         let (index, line) = lines
             .iter()
@@ -510,7 +512,7 @@ fn explained_operands<'a>(
     recovered
 }
 
-fn expression_lines<'a>(plan: &'a str, tagged_caches: &BTreeSet<u128>) -> Vec<&'a str> {
+fn expression_lines<'a>(plan: &'a str, source_tags: &BTreeMap<u128, SourceTag>) -> Vec<&'a str> {
     let mut depth = None;
     let mut lines = Vec::new();
     for line in plan.lines() {
@@ -525,7 +527,7 @@ fn expression_lines<'a>(plan: &'a str, tagged_caches: &BTreeSet<u128>) -> Vec<&'
             .and_then(|text| text.strip_suffix(']'))
         {
             if let Ok(cache) = uuid::Uuid::parse_str(cache) {
-                if tagged_caches.contains(&cache.as_u128()) {
+                if source_tags.contains_key(&cache.as_u128()) {
                     depth = Some(indent);
                 }
             }

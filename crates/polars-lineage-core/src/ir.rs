@@ -40,6 +40,14 @@ pub struct DatasetSpec {
     pub uri: Option<String>,
 }
 
+/// Per-export output identity overrides.
+#[derive(Debug, Default)]
+pub struct OutputOverrides {
+    pub name: Option<String>,
+    pub uri: Option<String>,
+    pub namespace: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobSpec {
     pub namespace: String,

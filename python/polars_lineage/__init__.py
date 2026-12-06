@@ -3,6 +3,7 @@
 from ._native import __version__, core_version
 from .namespace import (
     LazyFrameLineageNamespace,
+    clear_registry,
     column_lineage_facet,
     extract,
     to_dot,
@@ -15,6 +16,7 @@ from .namespace import (
 __all__ = [
     "LazyFrameLineageNamespace",
     "__version__",
+    "clear_registry",
     "column_lineage_facet",
     "core_version",
     "extract",

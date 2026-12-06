@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::error::LineageError;
-use crate::ir::{DatasetSpec, FieldSchema, JobSpec, NamedExpr, NodeId, PlanGraph, PlanNode};
+use crate::ir::{
+    DatasetSpec, FieldSchema, JobSpec, NamedExpr, NodeId, OutputOverrides, PlanGraph, PlanNode,
+};
 use crate::model::{
     Confidence, DatasetId, DatasetInfo, InputFieldDep, LineageResult, OutputFieldLineage,
     Transformation, TransformationSubtype, TransformationType,
@@ -60,6 +62,14 @@ struct Analyzer<'a> {
 
 /// Evaluate a canonical plan. Only reachable nodes and expressions are inspected.
 pub fn analyze(plan: &PlanGraph) -> Result<LineageResult, LineageError> {
+    analyze_with_output(plan, &OutputOverrides::default())
+}
+
+/// Evaluate a canonical plan with per-export output overrides.
+pub fn analyze_with_output(
+    plan: &PlanGraph,
+    output: &OutputOverrides,
+) -> Result<LineageResult, LineageError> {
     let mut analyzer = Analyzer {
         plan,
         memo: BTreeMap::new(),
@@ -69,7 +79,7 @@ pub fn analyze(plan: &PlanGraph) -> Result<LineageResult, LineageError> {
     };
     let root = analyzer.evaluate(plan.root)?;
     let node = &plan.nodes[&plan.root];
-    let output_id = analyzer.destination(node)?;
+    let output_id = analyzer.destination(node, output)?;
     let job = plan.job.clone().unwrap_or_else(|| JobSpec {
         namespace: output_id.namespace.clone(),
         name: output_id.name.clone(),
@@ -507,7 +517,35 @@ impl Analyzer<'_> {
         }
     }
 
-    fn destination(&self, root: &PlanNode) -> Result<DatasetId, LineageError> {
+    fn destination(
+        &self,
+        root: &PlanNode,
+        output: &OutputOverrides,
+    ) -> Result<DatasetId, LineageError> {
+        let mut id = if let Some(uri) = &output.uri {
+            let base = self.plan.destination.as_ref();
+            parse_dataset_uri(
+                Some(uri),
+                base.map_or("output", |spec| spec.name.as_str()),
+                base.and_then(|spec| spec.namespace.as_deref()),
+            )
+        } else {
+            self.base_destination(root, output)?
+        };
+        if let Some(name) = &output.name {
+            id.name.clone_from(name);
+        }
+        if let Some(namespace) = &output.namespace {
+            id.namespace.clone_from(namespace);
+        }
+        Ok(id)
+    }
+
+    fn base_destination(
+        &self,
+        root: &PlanNode,
+        output: &OutputOverrides,
+    ) -> Result<DatasetId, LineageError> {
         if let Some(spec) = &self.plan.destination {
             return Ok(dataset_spec(spec));
         }
@@ -519,15 +557,20 @@ impl Analyzer<'_> {
             return Ok(parse_dataset_uri(Some(uri), "output", None));
         }
         for candidates in [&self.sinks, &self.tagged_destinations] {
-            if candidates.len() > 1 {
+            let mut candidates = candidates.iter();
+            let Some(id) = candidates.next() else {
+                continue;
+            };
+            if candidates.any(|candidate| {
+                (output.name.is_none() && candidate.name != id.name)
+                    || (output.namespace.is_none() && candidate.namespace != id.namespace)
+            }) {
                 return Err(LineageError::InvalidNode {
                     node: self.plan.root,
                     reason: "multiple implicit destinations; supply a plan destination",
                 });
             }
-            if let Some(id) = candidates.first() {
-                return Ok(id.clone());
-            }
+            return Ok(id.clone());
         }
         Ok(parse_dataset_uri(None, "output", None))
     }

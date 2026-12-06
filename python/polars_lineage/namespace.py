@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from datetime import datetime
 from functools import partial
 from threading import Lock
-from typing import TYPE_CHECKING, Any, TypedDict, Unpack, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict, Unpack, cast
 from uuid import UUID
 from weakref import WeakKeyDictionary
 
@@ -16,7 +15,7 @@ import polars as pl
 from . import _native
 
 if TYPE_CHECKING:
-    from ._native import DestinationSpec, JobSpec, SourceTagRecord
+    from ._native import DestinationSpec, JobSpec, OutputOverrides, SourceTagRecord
 
 _lock = Lock()
 _sources: dict[int, SourceTagRecord] = {}
@@ -47,6 +46,19 @@ class _EventArgs(_ExportArgs, total=False):
     producer: str | None
 
 
+class _Render(Protocol):
+    def __call__(
+        self,
+        frame: pl.LazyFrame,
+        sources: dict[int, SourceTagRecord],
+        destination: DestinationSpec | None,
+        job: JobSpec | None,
+        /,
+        *,
+        output: OutputOverrides,
+    ) -> str: ...
+
+
 def _validate(**values: str | None) -> None:
     for label, value in values.items():
         if value is not None and not value.strip():
@@ -54,9 +66,10 @@ def _validate(**values: str | None) -> None:
 
 
 def clear_registry() -> None:
-    """Forget source tags registered in this process."""
+    """Forget process-wide source tags for future exports."""
+    global _sources
     with _lock:
-        _sources.clear()
+        _sources = {}
 
 
 @pl.api.register_lazyframe_namespace("lineage")
@@ -74,7 +87,11 @@ class LazyFrameLineageNamespace:
         namespace: str | None = None,
         destination_table: str | None = None,
     ) -> pl.LazyFrame:
-        """Tag the current plan as a source and return the same frame."""
+        """Tag the current plan as a source and return the same frame.
+
+        This updates `self._lazyframe._ldf` in place, so shared references to
+        the frame see the tag. Call `.clone()` before tagging an independent branch.
+        """
         _validate(name=name, uri=uri, namespace=namespace, destination_table=destination_table)
         destination: DestinationSpec | None = (
             {"name": destination_table} if destination_table is not None else None
@@ -120,9 +137,7 @@ class LazyFrameLineageNamespace:
 
     def _export(
         self,
-        render: Callable[
-            [pl.LazyFrame, dict[int, SourceTagRecord], DestinationSpec | None, JobSpec | None], str
-        ],
+        render: _Render,
         *,
         output_name: str | None = None,
         output_uri: str | None = None,
@@ -139,26 +154,25 @@ class LazyFrameLineageNamespace:
         )
         with _lock:
             namespace = _namespace(self._lazyframe)
-            sources = _sources.copy()
+            sources = _sources
             destination = _destinations.get(namespace)
             job = _jobs.get(namespace)
-            # A clone captures the same plan as the registry snapshot, even
-            # if another thread tags the original frame during extraction.
+            # Existing records stay available across a clear, which swaps
+            # the dict. New cache IDs cannot appear in this cloned plan.
             frame = self._lazyframe.clone()
 
-        if output_name is not None or output_uri is not None or output_namespace is not None:
-            destination = {
-                "name": output_name or (destination["name"] if destination else "output"),
-                "uri": output_uri or (destination.get("uri") if destination else None),
-                "namespace": output_namespace
-                or (destination.get("namespace") if destination else None),
-            }
         if job_name is not None or job_namespace is not None:
             job = {
                 "name": job_name or (job.get("name") if job else None),
                 "namespace": job_namespace or (job.get("namespace") if job else None),
             }
-        return render(frame, sources, destination, job)
+        return render(
+            frame,
+            sources,
+            destination,
+            job,
+            output={"name": output_name, "uri": output_uri, "namespace": output_namespace},
+        )
 
     def extract(
         self,
@@ -174,14 +188,19 @@ class LazyFrameLineageNamespace:
         producer: str | None = None,
     ) -> dict[str, Any]:
         """Return an OpenLineage 2-0-2 RunEvent."""
+        if isinstance(event_time, datetime):
+            if event_time.tzinfo is None or event_time.utcoffset() is None:
+                raise ValueError(
+                    "event_time datetime must be timezone-aware "
+                    "(e.g. datetime(..., tzinfo=timezone.utc))"
+                )
+            event_time = event_time.isoformat()
         render = partial(
             _native.extract_openlineage_json,
             options={
                 "event_type": event_type,
                 "run_id": str(run_id) if run_id is not None else None,
-                "event_time": event_time.isoformat()
-                if isinstance(event_time, datetime)
-                else event_time,
+                "event_time": event_time,
                 "producer": producer,
             },
         )

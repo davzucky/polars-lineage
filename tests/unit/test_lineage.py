@@ -1,8 +1,11 @@
 import gc
 import json
-from datetime import UTC, datetime
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, tzinfo
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from typing import NoReturn
 from uuid import UUID
 
@@ -11,7 +14,14 @@ import polars_lineage as lineage
 import pytest
 from polars.io.plugins import register_io_source
 from polars.testing import assert_frame_equal
-from polars_lineage import _native
+from polars_lineage import _native, namespace
+
+
+@pytest.fixture(autouse=True)
+def reset_source_registry() -> Iterator[None]:
+    namespace.clear_registry()
+    yield
+    namespace.clear_registry()
 
 
 def test_untagged_frame_preserves_order_and_nested_schema() -> None:
@@ -136,6 +146,133 @@ def test_named_exports_and_event_options() -> None:
     assert "`" * 3 + "mermaid" in lineage.to_markdown(lf)
     assert "digraph lineage" in lineage.to_dot(lf)
     assert "warehouse / replaced" in lf.lineage.to_dot(output_name="replaced")
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, ("s3://bucket", "old.parquet")),
+        ({"output_name": "new_name"}, ("s3://bucket", "new_name")),
+        ({"output_namespace": "custom-ns"}, ("custom-ns", "old.parquet")),
+        ({"output_uri": "gs://reports/new.parquet"}, ("gs://reports", "new.parquet")),
+        (
+            {
+                "output_uri": "gs://reports/new.parquet",
+                "output_name": "new_name",
+                "output_namespace": "custom-ns",
+            },
+            ("custom-ns", "new_name"),
+        ),
+    ],
+)
+def test_output_overrides_on_uri_destination(
+    options: dict[str, str], expected: tuple[str, str]
+) -> None:
+    lf = pl.LazyFrame({"a": [1]}).lineage.set_destination(name="orig", uri="s3://bucket/old.parquet")
+    (output,) = lf.lineage.extract(**options)["outputs"]
+    assert (output["namespace"], output["name"]) == expected
+    assert json.loads(lf.lineage.to_json(**options))["job"] == {
+        "namespace": expected[0],
+        "name": expected[1],
+    }
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({"output_name": "combined"}, ("polars://memory", "combined")),
+        ({"output_name": "combined", "output_namespace": "warehouse"}, ("warehouse", "combined")),
+        ({"output_uri": "s3://reports/combined.parquet"}, ("s3://reports", "combined.parquet")),
+    ],
+)
+def test_output_overrides_resolve_conflicting_tagged_destinations(
+    options: dict[str, str], expected: tuple[str, str]
+) -> None:
+    a = pl.LazyFrame({"value": [1]}).lineage.add_source(name="a", destination_table="d1")
+    b = pl.LazyFrame({"value": [2]}).lineage.add_source(name="b", destination_table="d2")
+    query = pl.concat([a, b])
+
+    (output,) = query.lineage.extract(**options)["outputs"]
+    assert (output["namespace"], output["name"]) == expected
+
+
+def test_output_overrides_preserve_sink_and_tagged_destination_components() -> None:
+    lf = pl.LazyFrame({"a": [1]}).lineage.add_source(name="source", destination_table="legacy")
+    sink = lf.sink_parquet("s3://bucket/path/out.parquet", lazy=True)
+    (output,) = sink.lineage.extract(output_namespace="custom-ns")["outputs"]
+    assert (output["namespace"], output["name"]) == ("custom-ns", "path/out.parquet")
+    (output,) = sink.lineage.extract(output_name="new_name")["outputs"]
+    assert (output["namespace"], output["name"]) == ("s3://bucket", "new_name")
+    (output,) = sink.lineage.extract(output_uri="gs://reports/new.parquet")["outputs"]
+    assert (output["namespace"], output["name"]) == ("gs://reports", "new.parquet")
+    (output,) = lf.lineage.extract(output_namespace="custom-ns")["outputs"]
+    assert (output["namespace"], output["name"]) == ("custom-ns", "legacy")
+
+    sink.lineage.set_destination(name="configured", uri="s3://configured/result", namespace="cat")
+    (output,) = sink.lineage.extract(output_name="new_name")["outputs"]
+    assert (output["namespace"], output["name"]) == ("cat", "new_name")
+    (output,) = sink.lineage.extract(output_uri="gs://replacement/new.parquet")["outputs"]
+    assert (output["namespace"], output["name"]) == ("cat", "new.parquet")
+
+
+class NoOffset(tzinfo):
+    def utcoffset(self, dt: datetime | None) -> None:
+        return None
+
+
+@pytest.mark.parametrize("tz", [None, NoOffset()])
+def test_event_time_rejects_naive_datetime(tz: tzinfo | None) -> None:
+    with pytest.raises(ValueError) as exc:
+        lineage.extract(pl.LazyFrame({"a": [1]}), event_time=datetime(2026, 1, 1, tzinfo=tz))
+    assert str(exc.value) == (
+        "event_time datetime must be timezone-aware (e.g. datetime(..., tzinfo=timezone.utc))"
+    )
+
+
+def test_clear_registry_preserves_export_in_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    lf = pl.LazyFrame({"a": [1]}).lineage.add_source(name="old")
+    started = Event()
+    resume = Event()
+    extract = _native.extract_openlineage_json
+
+    def pause_export(*args, **kwargs):
+        started.set()
+        assert resume.wait(timeout=5)
+        return extract(*args, **kwargs)
+
+    monkeypatch.setattr(_native, "extract_openlineage_json", pause_export)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(lineage.extract, lf)
+        try:
+            assert started.wait(timeout=5)
+            lf.lineage.add_source(name="before_clear")
+            assert _dependencies(lf, "a") == {("before_clear", "a")}
+            lineage.clear_registry()
+            assert "clear_registry" in lineage.__all__
+            assert json.loads(lineage.to_json(lf))["inputs"][0]["id"]["name"] == "dataframe_0"
+            lf.lineage.add_source(name="new")
+        finally:
+            resume.set()
+        assert pending.result(timeout=5)["inputs"][0]["name"] == "old"
+    assert lineage.extract(lf)["inputs"][0]["name"] == "new"
+
+
+def test_export_only_reads_registry_entries_in_the_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    lf = pl.LazyFrame({"a": [1]}).lineage.add_source(name="in_plan")
+    sources = namespace._sources
+    # Eager deserialization would try to read this unrelated record.
+    monkeypatch.setitem(sources, 4096, object())
+    extract = _native.extract_openlineage_json
+
+    def check_registry(frame, source_tags, *args, **kwargs):
+        result = extract(frame, source_tags, *args, **kwargs)
+        assert source_tags is sources
+        return result
+
+    monkeypatch.setattr(_native, "extract_openlineage_json", check_registry)
+    assert [item["name"] for item in lineage.extract(lf)["inputs"]] == ["in_plan"]
+    unrelated = pl.LazyFrame({"b": [2]}).cache()
+    assert [item["name"] for item in lineage.extract(unrelated)["inputs"]] == ["dataframe_0"]
 
 
 @pytest.mark.parametrize("kwargs", [{"name": "  "}, {"uri": ""}, {"namespace": "\n"}])
