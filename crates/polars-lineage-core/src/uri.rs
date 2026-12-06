@@ -1,0 +1,105 @@
+//! Dataset naming conventions from <https://openlineage.io/docs/spec/naming/>.
+
+use url::Url;
+
+use crate::model::DatasetId;
+
+/// Resolve a dataset URI. Explicit namespaces override the derived namespace.
+/// Without a URI, the caller's logical name identifies an in-memory dataset.
+/// Relative filesystem paths stay relative so identity is independent of the working directory.
+pub fn parse_dataset_uri(
+    uri: Option<&str>,
+    fallback_name: &str,
+    explicit_namespace: Option<&str>,
+) -> DatasetId {
+    let (namespace, name) = match uri.filter(|uri| !uri.is_empty()) {
+        Some(uri) => {
+            if let Some((scheme, _)) = uri
+                .split_once("://")
+                .filter(|(scheme, _)| is_scheme(scheme))
+            {
+                // A malformed URI may still contain credentials.
+                Url::parse(uri).map_or_else(
+                    |_| (scheme.to_ascii_lowercase(), fallback_name.into()),
+                    |url| from_url(&url, uri),
+                )
+            } else {
+                match Url::parse(uri) {
+                    Ok(url) if url.scheme() == "file" => from_url(&url, uri),
+                    _ => ("file".into(), uri.into()),
+                }
+            }
+        }
+        None => ("polars://memory".into(), fallback_name.into()),
+    };
+    DatasetId {
+        namespace: explicit_namespace.map_or(namespace, str::to_owned),
+        name: if name.is_empty() {
+            fallback_name.into()
+        } else {
+            name
+        },
+    }
+}
+
+fn is_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+}
+
+fn from_url(url: &Url, raw: &str) -> (String, String) {
+    let scheme = url.scheme();
+    let host = url.host_str().unwrap_or_default();
+    let authority = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    let namespace = format!("{scheme}://{authority}");
+    // An object key can contain dot segments; URL normalization would change its identity.
+    let object_key = || {
+        raw.split_once("://")
+            .and_then(|(_, rest)| rest.split(['?', '#']).next()?.split_once('/'))
+            .map_or("", |(_, key)| key)
+            .to_owned()
+    };
+    let dotted_path = || url.path().trim_matches('/').replace('/', ".");
+    match scheme {
+        "file" if host.is_empty() => {
+            let path = url
+                .to_file_path()
+                .ok()
+                .and_then(|path| path.into_os_string().into_string().ok())
+                .unwrap_or_else(|| url.path().to_owned());
+            ("file".into(), path)
+        }
+        "s3" | "gs" => (namespace, object_key()),
+        "http" | "https" => (namespace, url.path().trim_start_matches('/').to_owned()),
+        "abfs" | "abfss" if !url.username().is_empty() => (
+            format!("{scheme}://{}@{authority}", url.username()),
+            object_key(),
+        ),
+        "abfs" | "abfss" => (namespace, object_key()),
+        "postgres" | "postgresql" | "mysql" => {
+            let (scheme, default_port) = if scheme == "mysql" {
+                ("mysql", 3306)
+            } else {
+                ("postgres", 5432)
+            };
+            let port = url.port().unwrap_or(default_port);
+            (format!("{scheme}://{host}:{port}"), dotted_path())
+        }
+        "snowflake" => (namespace, dotted_path()),
+        "bigquery" => {
+            let name = [host, &dotted_path()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(".");
+            ("bigquery".into(), name)
+        }
+        _ => (namespace, url.path().to_owned()),
+    }
+}

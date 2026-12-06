@@ -52,7 +52,7 @@ The repository is structured as a Cargo workspace paired with a Maturin-built Py
 | Component | Path | Language / Toolchain | Responsibilities |
 | :--- | :--- | :--- | :--- |
 | **Core Lineage Engine** | `crates/polars-lineage-core` | Pure Rust (no Python/PyO3 dependency) | Canonical typed IR (`PlanGraph`, `PlanNode`, `ExprNode`), OpenLineage dataset URI naming (`namespace`, `name`), bottom-up/topological DAG column lineage solver (DIRECT & INDIRECT), OpenLineage `2-0-2` + facet `1-2-0` serializers, deterministic JSON / Markdown (Mermaid) / DOT exporters. |
-| **PyO3 Bridge** | `crates/polars-lineage-py` | Rust (`pyo3`, `maturin`) | Consumes Polars v2's `NodeTraverser` Python object from `lf._ldf.with_optimizations(QueryOptFlags.none()).visit()`, extracts all 19 IR node variants, resolved output schemas, and expression trees into `polars-lineage-core`'s `PlanGraph`, merges `Cache(id_)` source metadata, and exposes the native `_core` extension module to Python. |
+| **PyO3 Bridge** | `crates/polars-lineage-py` | Rust (`pyo3`, `maturin`) | Consumes Polars v2's `NodeTraverser` Python object from `lf._ldf.with_optimizations(QueryOptFlags.none()).visit()`, extracts all 19 IR node variants, resolved output schemas, and expression trees into `polars-lineage-core`'s `PlanGraph`, merges `Cache(id_)` source metadata, and exposes the native `_native` extension module to Python. |
 | **Python Package** | `python/polars_lineage` | Python (`>=3.12`, `polars>=2.0.0`) | Registers the `LazyFrame.lineage` namespace (`add_source`, `set_destination`, `set_job`, `extract`, `to_openlineage`, `to_openlineage_json`, `column_lineage_facet`, `to_json`, `to_markdown`, `to_dot`), manages the `Cache(id_)` source metadata registry, and provides typed Python models/helpers over the Rust extension. |
 
 ### Design Boundaries
@@ -86,18 +86,18 @@ Disabling optimizer passes with `QueryOptFlags.none()` before calling `.visit()`
 | # | Polars `_ir_nodes` Variant | Semantic Role in `PlanGraph` | Lineage Behavior |
 | :-: | :--- | :--- | :--- |
 | 1 | `Cache` | Subplan cache node carrying unique `id_` | If `id_` matches a registered `add_source(...)` entry, binds/overrides the logical source dataset metadata (`namespace`, `name`, optional schema); otherwise transparent passthrough (`DIRECT` / `IDENTITY`). |
-| 2 | `DataFrameScan` | In-memory `DataFrame` / `LazyFrame` root | Root dataset (`memory://local/<id>` unless tagged by `Cache` or `add_source`). Emits source columns from resolved schema. |
+| 2 | `DataFrameScan` | In-memory `DataFrame` / `LazyFrame` root | Root dataset (`polars://memory` / `dataframe_<id>` unless tagged by `Cache` or `add_source`). Emits source columns from resolved schema. |
 | 3 | `Distinct` | Row deduplication (`.unique(subset=...)`) | Output columns pass through (`DIRECT` / `IDENTITY`); `subset` columns (or all input columns if `subset` is omitted) record dataset-level `INDIRECT` / `FILTER`. |
 | 4 | `Filter` | Row predicate (`.filter(predicate)`) | All columns pass through (`DIRECT` / `IDENTITY`); columns referenced in `predicate` record dataset-level `INDIRECT` / `FILTER`. |
-| 5 | `GroupBy` | Grouped aggregation (`.group_by(...).agg(...)`, dynamic/rolling group-by) | Group keys pass through (`DIRECT` / `IDENTITY`) and are also recorded as `INDIRECT` / `GROUP_BY` dataset dependencies (and on aggregated outputs); `agg` expressions propagate `DIRECT` / `AGGREGATION` (with `masking: true` for obfuscating aggs like `count`/`n_unique`). |
+| 5 | `GroupBy` | Grouped aggregation (`.group_by(...).agg(...)`, dynamic/rolling group-by) | Group keys pass through (`DIRECT` / `IDENTITY`) and are also recorded as `INDIRECT` / `GROUP_BY` dataset dependencies; `agg` expressions propagate `DIRECT` / `AGGREGATION` (with `masking: true` for obfuscating aggs like `count`/`n_unique`). |
 | 6 | `HConcat` | Horizontal concatenation (`pl.concat(..., how="horizontal")`) | Combines distinct column lineage maps from each input branch (`DIRECT` / `IDENTITY`), preserving exact per-branch source provenance. |
 | 7 | `HStack` | Additive column projection (`.with_columns(...)`) | Retains all unmodified upstream columns (`DIRECT` / `IDENTITY`) and evaluates each added/overwritten expression against the input schema to update or add column lineage entries. |
 | 8 | `Join` | Relational join (`.join(...)`, `join_asof`, `join_where`, cross/semi/anti) | Attributes left/right columns with suffix disambiguation (`suffix` / coalesce rules); records `left_on`, `right_on`, and `join_where` predicate columns as dataset-level `INDIRECT` / `JOIN`. |
 | 9 | `MapFunction` | Built-in structural transforms & Python map UDFs (`Rename`, `Explode`, `Unpivot`/`Melt`, `Pivot`, `Unnest`, `DropNulls`, `Rechunk`, `OpaquePython`, etc.) | Dispatches known Polars `FunctionIR` variants precisely (e.g., `Rename` -> `IDENTITY`, `Explode`/`Unnest`/`Unpivot`/`Pivot` -> `TRANSFORMATION`, `DropNulls` -> `INDIRECT` / `FILTER`); falls back gracefully for opaque Python callbacks (see below). |
 | 10 | `MergeSorted` | Sorted stream merge (`.merge_sorted(other, key=...)`) | Unions per-column provenance from both inputs (like `Union`) and records the merge `key` column as dataset-level `INDIRECT` / `SORT`. |
-| 11 | `PythonScan` | Custom Python IO source (`register_io_source`) | Leaf dataset node (`python://<source>` unless tagged via `add_source`) with schema-derived source columns. |
+| 11 | `PythonScan` | Custom Python IO source (`register_io_source`) | Leaf dataset node (`polars://python` / source name unless tagged via `add_source`) with schema-derived source columns. |
 | 12 | `Reduce` | Full-frame aggregation without group keys (e.g., `df.select(pl.col("x").sum())` lowered to `Reduce`) | Evaluates reduction expressions with `DIRECT` / `AGGREGATION` (mirroring expression semantics in `GroupBy` without group keys). |
-| 13 | `Scan` | File / cloud / catalog scan (`scan_parquet`, `scan_csv`, `scan_ndjson`, `scan_ipc`, `scan_delta`, `scan_iceberg`, S3/GCS/ABFS/local paths) | Auto-detects OpenLineage `namespace` and `name` directly from scan source paths/URIs (e.g., `s3://bucket`, `file://localhost`, catalog URI); works on any `LazyFrame` with zero manual registration. |
+| 13 | `Scan` | File / cloud / catalog scan (`scan_parquet`, `scan_csv`, `scan_ndjson`, `scan_ipc`, `scan_delta`, `scan_iceberg`, S3/GCS/ABFS/local paths) | Auto-detects OpenLineage `namespace` and `name` directly from scan source paths/URIs (e.g., `s3://bucket`, `file`, catalog URI); works on any `LazyFrame` with zero manual registration. |
 | 14 | `Select` | Projection (`.select(...)`) | Evaluates each output expression against the upstream schema; replaces the active column set with only the projected columns (`DIRECT` / `IDENTITY`, `TRANSFORMATION`, or `AGGREGATION`, plus expression-scoped `INDIRECT`). |
 | 15 | `SimpleProjection` | Pure column subset/reordering (e.g., `.select("a", "b")`, `.drop(...)`) | Retains only listed columns with `DIRECT` / `IDENTITY` lineage from the upstream node. |
 | 16 | `Sink` | Lazy output sink (`sink_parquet`, `sink_csv`, `sink_ipc`, `sink_ndjson`, cloud/file destinations) | Automatically sets the OpenLineage output dataset `namespace` and `name` from the sink target URI (unless overridden by `set_destination(...)`) and transparently forwards lineage from its child plan. |
@@ -150,7 +150,7 @@ In v1, propagating metadata attached via `lf.lineage.add_source(...)` across Pol
    - During **query execution**, `.collect()` optimizes away the single-use `Cache` nodes, incurring **zero runtime memory or CPU overhead**.
 
 4. **Works on Any Untagged `LazyFrame` Too**:
-   `add_source(...)` is completely optional. For any untagged `LazyFrame`, `Scan` nodes automatically derive OpenLineage `(namespace, name)` from file/cloud/table paths (`s3://`, `gs://`, `abfs://`, `file://`, local paths), `Sink` nodes derive the destination dataset automatically, and in-memory `DataFrameScan` nodes receive deterministic `memory://` identifiers.
+   `add_source(...)` is completely optional. For any untagged `LazyFrame`, `Scan` nodes automatically derive OpenLineage `(namespace, name)` from file/cloud/table paths (`s3://`, `gs://`, `abfs://`, `file://`, local paths), `Sink` nodes derive the destination dataset automatically, and in-memory `DataFrameScan` nodes receive deterministic `polars://memory` identifiers.
 
 ---
 
@@ -169,7 +169,7 @@ All OpenLineage outputs are strictly validated against the official JSON Schemas
 | `eventType` | Configurable (`"COMPLETE"` by default; supports `"START"`, `"RUNNING"`, `"COMPLETE"`, `"ABORT"`, `"FAIL"`, `"OTHER"`). |
 | `eventTime` | ISO-8601 UTC timestamp (`date-time` format); injectable for deterministic snapshot tests. |
 | `producer` | URI identifying `polars-lineage` and its version (e.g., `https://github.com/davzucky/polars-lineage/tree/v2.0.0`). |
-| `schemaURL` | `https://openlineage.io/spec/2-0-2/OpenLineage.json` |
+| `schemaURL` | `https://openlineage.io/spec/2-0-2/OpenLineage.json#/$defs/RunEvent` |
 | `run.runId` | RFC 4122 UUID (`uuid` format); caller-overridable or deterministically generated. |
 | `job.namespace` / `job.name` | Configured via `set_job(namespace=..., name=...)` or derived deterministically from the execution/destination context. |
 | `inputs[]` | Deduplicated, sorted array of `InputDataset` objects (`namespace`, `name`, and `facets.schema` using `SchemaDatasetFacet` `1-2-0`). |
@@ -180,7 +180,7 @@ All OpenLineage outputs are strictly validated against the official JSON Schemas
 Attached to both `inputs[*].facets.schema` and `outputs[*].facets.schema`:
 
 - `_producer`: Producer URI matching `RunEvent.producer`.
-- `_schemaURL`: `https://openlineage.io/spec/facets/1-2-0/SchemaDatasetFacet.json`.
+- `_schemaURL`: `https://openlineage.io/spec/facets/1-2-0/SchemaDatasetFacet.json#/$defs/SchemaDatasetFacet`.
 - `fields[]`: Ordered array of resolved Polars schema fields containing:
   - `name`: Column name.
   - `type`: Canonical string representation of the Polars `DataType` (e.g., `Int64`, `Float64`, `String`, `Boolean`, `Date`, `Datetime(Microseconds, None)`, `List(Int64)`, `Struct`).
@@ -192,7 +192,7 @@ Attached to both `inputs[*].facets.schema` and `outputs[*].facets.schema`:
 Attached to `outputs[*].facets.columnLineage`:
 
 - `_producer`: Producer URI matching `RunEvent.producer`.
-- `_schemaURL`: `https://openlineage.io/spec/facets/1-2-0/ColumnLineageDatasetFacet.json`.
+- `_schemaURL`: `https://openlineage.io/spec/facets/1-2-0/ColumnLineageDatasetFacet.json#/$defs/ColumnLineageDatasetFacet`.
 - `fields`: Map of `<output_column_name> -> { "inputFields": [...] }`.
   - Contains all **`DIRECT`** dependencies (`IDENTITY`, `TRANSFORMATION`, `AGGREGATION`) that produce the output column's value.
   - Also contains **column-scoped `INDIRECT`** dependencies that specifically govern that output column's value (e.g., `CONDITIONAL` predicates in `pl.when(...).then(...).otherwise(...)` and `WINDOW` partition/order keys in `.over(...)`).
@@ -243,8 +243,8 @@ When composing transformations across multiple stages in a DAG (from source leaf
 | S3 / GCS / Azure Blob | `s3://analytics-bucket/raw/orders/*.parquet` | `s3://analytics-bucket` | `raw/orders/*.parquet` |
 | Relational DB URI | `postgres://db.internal:5432/warehouse/public.orders` | `postgres://db.internal:5432` | `warehouse.public.orders` |
 | HTTP / HTTPS | `https://api.example.com/v1/accounts` | `https://api.example.com` | `v1/accounts` |
-| Local filesystem | `/data/lake/orders.parquet` or `file:///data/lake/orders.parquet` | `file://localhost` | `/data/lake/orders.parquet` |
-| In-memory `DataFrameScan` | *(untagged `pl.DataFrame(...).lazy()`)* | `memory://local` | Deterministic name (e.g., `dataframe_<index>` or `add_source` name) |
+| Local filesystem | `/data/lake/orders.parquet` or `file:///data/lake/orders.parquet` | `file` | `/data/lake/orders.parquet` |
+| In-memory `DataFrameScan` | *(untagged `pl.DataFrame(...).lazy()`)* | `polars://memory` | Deterministic name (e.g., `dataframe_<index>` or `add_source` name) |
 | Explicit `add_source` / `set_destination` | `add_source(name="orders", uri="postgres://...")` | Parsed from `uri` (or explicit override) | Parsed from `uri` (falling back to `name`) |
 
 ---

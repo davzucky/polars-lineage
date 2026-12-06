@@ -1,0 +1,322 @@
+use crate::model::{Confidence, TransformationSubtype::*, TransformationType::*};
+use crate::{analyze, LineageError};
+
+use super::*;
+
+fn expressions<const N: usize>(exprs: [ExprNode; N]) -> LineageResult {
+    analyze(&plan(
+        [
+            memory(0, &["a", "b", "c"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("out", N - 1)],
+                schema: schema(&["out"]),
+            },
+        ],
+        exprs,
+    ))
+    .unwrap()
+}
+
+#[test]
+fn column_and_alias_are_identity() {
+    let out = expressions([
+        col("b"),
+        ExprNode::Alias {
+            expr: 0,
+            name: "renamed".into(),
+        },
+    ]);
+    let deps = deps(&out, "out");
+    assert_eq!(refs(deps), [("dataframe_0", "b")]);
+    assert_eq!(deps[0].transformations.len(), 1);
+    assert!(has(&deps[0], Direct, Identity));
+    assert_eq!(out.fields["out"].confidence, Confidence::Exact);
+}
+
+#[test]
+fn literals_and_len_have_no_column_inputs() {
+    for expr in [literal(), ExprNode::Len] {
+        assert!(deps(&expressions([expr]), "out").is_empty());
+    }
+}
+
+#[test]
+fn binary_and_cast_resolve_both_columns_without_identity_steps() {
+    let out = expressions([
+        col("b"),
+        col("a"),
+        ExprNode::BinaryExpr {
+            left: 0,
+            op: "+".into(),
+            right: 1,
+        },
+        ExprNode::Cast {
+            expr: 2,
+            dtype: "Float64".into(),
+        },
+    ]);
+    let deps = deps(&out, "out");
+    assert_eq!(refs(deps), [("dataframe_0", "a"), ("dataframe_0", "b")]);
+    for dep in deps {
+        assert_eq!(dep.transformations.len(), 2);
+        assert!(dep
+            .transformations
+            .iter()
+            .all(|t| t.r#type == Direct && t.subtype == Transformation));
+        assert!(dep
+            .transformations
+            .iter()
+            .any(|t| t.description == "cast to Float64"));
+    }
+}
+
+#[test]
+fn aggregation_masking_is_limited_to_discarding_original_values() {
+    for (name, masking) in [
+        ("count", true),
+        ("n_unique", true),
+        ("len", true),
+        ("null_count", true),
+        ("approx_n_unique", true),
+        ("sum", false),
+        ("min", false),
+        ("max", false),
+        ("mean", false),
+        ("first", false),
+        ("last", false),
+    ] {
+        let out = expressions([
+            col("a"),
+            ExprNode::Agg {
+                name: name.into(),
+                args: vec![0],
+            },
+        ]);
+        let step = &deps(&out, "out")[0].transformations[0];
+        assert_eq!(
+            (&step.r#type, &step.subtype, step.masking),
+            (&Direct, &Aggregation, masking),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn masking_carries_into_later_direct_transformations() {
+    let out = expressions([
+        col("a"),
+        col("b"),
+        ExprNode::Function {
+            name: "hash".into(),
+            args: vec![0],
+        },
+        ExprNode::BinaryExpr {
+            left: 2,
+            op: "+".into(),
+            right: 1,
+        },
+    ]);
+    let deps = deps(&out, "out");
+    assert!(deps[0].transformations.iter().all(|t| t.masking));
+    assert!(deps[1].transformations.iter().all(|t| !t.masking));
+}
+
+#[test]
+fn ternary_keeps_separate_roles_for_a_column_used_in_both() {
+    let out = expressions([
+        col("a"),
+        col("b"),
+        ExprNode::Ternary {
+            predicate: 0,
+            truthy: 1,
+            falsy: 0,
+        },
+    ]);
+    let deps = deps(&out, "out");
+    assert!(has(&deps[0], Indirect, Conditional));
+    assert!(has(&deps[0], Direct, Transformation));
+    assert!(!has(&deps[1], Indirect, Conditional));
+    assert!(has(&deps[1], Direct, Transformation));
+}
+
+#[test]
+fn window_retains_aggregation_and_attaches_controls_to_its_field() {
+    let out = expressions([
+        col("a"),
+        col("b"),
+        col("c"),
+        ExprNode::Agg {
+            name: "sum".into(),
+            args: vec![0],
+        },
+        ExprNode::Alias {
+            expr: 3,
+            name: "total".into(),
+        },
+        ExprNode::Window {
+            function: 4,
+            partition_by: vec![1],
+            order_by: vec![2],
+        },
+    ]);
+    let deps = deps(&out, "out");
+    assert!(out.dataset_lineage.is_empty());
+    assert!(has(&deps[0], Direct, Aggregation));
+    assert!(has(&deps[1], Indirect, Window));
+    assert!(has(&deps[2], Indirect, Window));
+    assert!(!has(&deps[1], Direct, Transformation));
+}
+
+#[test]
+fn a_window_on_a_plain_column_is_a_transformation() {
+    let out = expressions([
+        col("a"),
+        ExprNode::Window {
+            function: 0,
+            partition_by: vec![0],
+            order_by: vec![],
+        },
+    ]);
+    let dep = &deps(&out, "out")[0];
+    assert!(has(dep, Direct, Transformation));
+    assert!(has(dep, Indirect, Window));
+    assert!(!has(dep, Direct, Identity));
+}
+
+#[test]
+fn expression_filter_controls_stay_indirect_after_a_cast() {
+    let out = expressions([
+        col("a"),
+        col("b"),
+        ExprNode::Filter { input: 0, by: 1 },
+        ExprNode::Cast {
+            expr: 2,
+            dtype: "UInt64".into(),
+        },
+    ]);
+    let deps = deps(&out, "out");
+    assert!(has(&deps[0], Direct, Transformation));
+    assert_eq!(deps[1].transformations.len(), 1);
+    assert!(has(&deps[1], Indirect, Filter));
+}
+
+#[test]
+fn sort_sortby_gather_slice_and_explode_separate_values_from_controls() {
+    for (expr, expected, indirect) in [
+        (ExprNode::Sort { expr: 0 }, "sort", None),
+        (
+            ExprNode::SortBy {
+                expr: 0,
+                by: vec![1],
+            },
+            "sort by",
+            Some(Sort),
+        ),
+        (ExprNode::Gather { expr: 0, idx: 1 }, "gather", Some(Filter)),
+        (
+            ExprNode::Slice {
+                input: 0,
+                offset: 1,
+                length: 2,
+            },
+            "slice",
+            Some(Filter),
+        ),
+        (ExprNode::Explode { expr: 0 }, "explode", None),
+    ] {
+        let out = expressions([col("a"), col("b"), literal(), expr]);
+        let deps = deps(&out, "out");
+        assert!(has(&deps[0], Direct, Transformation));
+        assert_eq!(deps[0].transformations[0].description, expected);
+        if let Some(subtype) = indirect {
+            assert_eq!(deps[1].field, "b");
+            assert!(has(&deps[1], Indirect, subtype));
+        } else {
+            assert_eq!(deps.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn opaque_expression_propagates_inferred_confidence() {
+    let out = expressions([
+        ExprNode::Opaque {
+            description: "plugin".into(),
+            referenced_columns: vec!["c".into(), "a".into()],
+        },
+        ExprNode::Cast {
+            expr: 0,
+            dtype: "String".into(),
+        },
+    ]);
+    assert_eq!(out.fields["out"].confidence, Confidence::Inferred);
+    assert_eq!(
+        refs(deps(&out, "out")),
+        [("dataframe_0", "a"), ("dataframe_0", "c")]
+    );
+    assert!(deps(&out, "out")[0]
+        .transformations
+        .iter()
+        .any(|step| step.description == "inferred: plugin"));
+}
+
+#[test]
+fn shared_expression_dependencies_deduplicate_without_repeated_evaluation() {
+    let mut graph = plan(
+        [
+            memory(0, &["a"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("out", 45)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [col("a")],
+    );
+    for i in 1..=45 {
+        graph.exprs.insert(
+            i,
+            ExprNode::BinaryExpr {
+                left: i - 1,
+                right: i - 1,
+                op: "+".into(),
+            },
+        );
+    }
+    let out = analyze(&graph).unwrap();
+    assert_eq!(refs(deps(&out, "out")), [("dataframe_0", "a")]);
+    assert_eq!(deps(&out, "out")[0].transformations.len(), 1);
+}
+
+#[test]
+fn missing_and_cyclic_expressions_are_errors() {
+    let mut graph = plan(
+        [
+            memory(0, &["a"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("a", 5)],
+                schema: schema(&["a"]),
+            },
+        ],
+        [],
+    );
+    assert_eq!(analyze(&graph), Err(LineageError::MissingExpression(5)));
+    graph.exprs.insert(
+        5,
+        ExprNode::Alias {
+            expr: 5,
+            name: "a".into(),
+        },
+    );
+    assert_eq!(analyze(&graph), Err(LineageError::ExpressionCycle(5)));
+    graph.exprs.insert(5, col("missing"));
+    assert_eq!(
+        analyze(&graph),
+        Err(LineageError::MissingColumn {
+            node: 1,
+            column: "missing".into()
+        })
+    );
+}
