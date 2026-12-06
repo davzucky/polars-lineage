@@ -84,6 +84,8 @@ enum Slot {
     Plan,
     Plans,
     Node(Option<usize>),
+    DataFrame,
+    FrameBytes,
     Options(usize),
     Args(usize),
     How(usize),
@@ -135,12 +137,40 @@ enum Lex {
     #[default]
     Start,
     Atom,
+    FrameBytes(FrameBytes),
     String {
         capture: bool,
         escape: bool,
         hex: u8,
         utf8: Utf8,
     },
+}
+
+enum FrameBytes {
+    First,
+    Next,
+    Number(u16),
+    Separator,
+}
+
+impl FrameBytes {
+    fn push(&mut self, byte: u8) -> Option<bool> {
+        use FrameBytes::*;
+
+        match (&*self, byte) {
+            (First | Number(_) | Separator, b']') => return Some(true),
+            (First | Next, b'0'..=b'9') => *self = Number(u16::from(byte - b'0')),
+            (Number(value), b'0'..=b'9') if *value != 0 => {
+                let value = value * 10 + u16::from(byte - b'0');
+                *self = Number(u16::from(u8::try_from(value).ok()?));
+            }
+            (Number(_) | Separator, b',') => *self = Next,
+            (Number(_), b' ' | b'\n' | b'\r' | b'\t') => *self = Separator,
+            (_, b' ' | b'\n' | b'\r' | b'\t') => {}
+            _ => return None,
+        }
+        Some(false)
+    }
 }
 
 #[derive(Default)]
@@ -214,6 +244,14 @@ impl Parser {
     fn write(&mut self, chunk: &[u8]) -> Option<()> {
         for &byte in chunk {
             match &mut self.lex {
+                Lex::FrameBytes(frame) => {
+                    // The IPC reader only needs the position of this in-memory
+                    // scan. Polars writes its frame as an array of decimal bytes.
+                    if frame.push(byte)? {
+                        self.lex = Lex::Start;
+                    }
+                    continue;
+                }
                 Lex::String {
                     capture,
                     escape,
@@ -341,6 +379,7 @@ impl Parser {
                 if matches!(
                     slot,
                     Plan | Node(_)
+                        | DataFrame
                         | Options(_)
                         | Args(_)
                         | Scan(_)
@@ -356,6 +395,9 @@ impl Parser {
                 },
                 true,
             )),
+            Punctuation(b'[') if matches!(slot, FrameBytes) => {
+                self.lex = Lex::FrameBytes(self::FrameBytes::First);
+            }
             Punctuation(b'[') => self.stack.push(State::ArrayItem(
                 match slot {
                     Plans => Plan,
@@ -397,7 +439,16 @@ impl Parser {
 
         Some(match (slot, key) {
             (Plan, "PipeWithSchema") => return None, // The callback can replace or reorder inputs.
+            (Plan, "DataFrameScan") if self.read_scans => DataFrame,
+            (DataFrame, "df") => FrameBytes,
             (Plan, "Scan") if self.read_scans => {
+                if self
+                    .scans
+                    .last()
+                    .is_some_and(|scan| !scan.is_ipc || scan.paths.is_none())
+                {
+                    self.scans.pop();
+                }
                 let index = self.scans.len();
                 self.scans.push(self::Scan::default());
                 Scan(index)
@@ -532,6 +583,30 @@ mod tests {
         }
         assert!(writer.write(b" ").is_err());
         assert!(writer.take_joins().is_none());
+    }
+
+    #[test]
+    fn ipc_writer_streams_frame_bytes_across_chunks() {
+        for (bytes, valid) in [
+            ("0, 255, 9", true),
+            ("", true),
+            ("0,", false),
+            ("0 1", false),
+            ("01", false),
+            ("256", false),
+        ] {
+            let mut parser = Parser {
+                read_scans: true,
+                ..Parser::default()
+            };
+            let input = format!(r#"{{"DataFrameScan":{{"df":[{bytes}]}}}}"#);
+            let result = input
+                .as_bytes()
+                .chunks(1)
+                .try_for_each(|chunk| parser.write(chunk))
+                .and_then(|()| parser.finish());
+            assert_eq!(result.is_some(), valid, "{input}");
+        }
     }
 
     #[test]

@@ -111,6 +111,15 @@ struct PendingNode<'py> {
 }
 
 impl<'py> Walker<'_, 'py> {
+    fn occurrence_inputs(&self, node: &PyResult<Object<'py>>) -> PyResult<Vec<NodeId>> {
+        match node {
+            Ok(node) if kind(node)? == "Join" => {
+                Ok(vec![attr(node, "input_left")?, attr(node, "input_right")?])
+            }
+            _ => self.nt.call_method0("get_inputs")?.extract(),
+        }
+    }
+
     fn visit_plan_occurrences(
         &self,
         root: NodeId,
@@ -132,12 +141,7 @@ impl<'py> Walker<'_, 'py> {
             }
             self.nt.call_method1("set_node", (id,))?;
             let node = self.nt.call_method0("view_current_node");
-            let inputs = match &node {
-                Ok(node) if kind(node)? == "Join" => {
-                    vec![attr(node, "input_left")?, attr(node, "input_right")?]
-                }
-                _ => self.nt.call_method0("get_inputs")?.extract()?,
-            };
+            let inputs = self.occurrence_inputs(&node)?;
             if !visit(id, &node, &inputs)? {
                 return Ok(false);
             }

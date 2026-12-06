@@ -369,7 +369,11 @@ impl Analyzer<'_> {
                 let branches = [self.get(*input_left), self.get(*input_right)];
                 let keys = branches
                     .iter()
-                    .map(|branch| column(&branch.columns, id, key).cloned())
+                    .map(|branch| {
+                        column(&branch.columns, id, key)
+                            .cloned()
+                            .map(Provenance::into_list_value)
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut value = NodeLineage {
                     columns: union_columns(schema, &branches),
@@ -423,7 +427,7 @@ impl Analyzer<'_> {
                     .expressions(id, &value)
                     .named(by)?
                     .into_iter()
-                    .map(|(_, dep)| dep);
+                    .map(|(_, dep)| dep.into_list_value());
                 value.add_dataset_lineage(Provenance::merge(deps), SortEffect, "sort");
                 value
             }
@@ -439,7 +443,10 @@ impl Analyzer<'_> {
                 let keys = expressions.named(keys)?;
                 let drop_multiplicity = expressions.evaluated_elementwise();
                 let aggs = expressions.named(aggs)?;
-                let key_deps = Provenance::merge(keys.iter().map(|(_, value)| value.clone()));
+                let key_deps = Provenance::merge(
+                    keys.iter()
+                        .map(|(_, value)| value.clone().into_list_value()),
+                );
                 let mut value = NodeLineage {
                     columns: keys.into_iter().chain(aggs).collect(),
                     dataset_lineage: upstream.dataset_lineage.clone(),
@@ -477,7 +484,11 @@ impl Analyzer<'_> {
                     }
                     Some(_) => value.rows.include_multiplicity_in_presence(),
                 }
-                value.add_row_dependencies(Provenance::merge(keys), FilterEffect, "distinct");
+                value.add_row_dependencies(
+                    Provenance::merge(keys.into_iter().map(Provenance::into_list_value)),
+                    FilterEffect,
+                    "distinct",
+                );
                 value
             }
             MapFunction {

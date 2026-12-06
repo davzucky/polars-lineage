@@ -25,17 +25,12 @@ fn join(kind: JoinKind, coalesce: Option<bool>, fields: &[&str]) -> PlanNode {
 
 #[test]
 fn validated_right_join_count_follows_right_height() {
-    for (validation, expected) in [
-        (JoinValidation::OneToMany, vec![("dataframe_1", "*")]),
-        (JoinValidation::OneToOne, vec![("dataframe_1", "*")]),
-        (
-            JoinValidation::ManyToMany,
-            vec![("dataframe_0", "*"), ("dataframe_1", "*")],
-        ),
-        (
-            JoinValidation::ManyToOne,
-            vec![("dataframe_0", "*"), ("dataframe_1", "*")],
-        ),
+    for (validation, preserves_height) in [
+        (JoinValidation::OneToMany, true),
+        (JoinValidation::OneToOne, true),
+        (JoinValidation::ManyToMany, false),
+        (JoinValidation::ManyToOne, false),
+        (JoinValidation::Unknown, false),
     ] {
         let mut join = join(JoinKind::Right, Some(false), &["id", "id_r"]);
         let PlanNode::Join {
@@ -59,7 +54,25 @@ fn validated_right_join_count_follows_right_height() {
             [col("id"), ExprNode::Len],
         ))
         .unwrap();
+        let expected = if preserves_height {
+            vec![("dataframe_1", "*")]
+        } else {
+            vec![
+                ("dataframe_0", "*"),
+                ("dataframe_0", "id"),
+                ("dataframe_1", "*"),
+                ("dataframe_1", "id"),
+            ]
+        };
         assert_eq!(refs(deps(&out, "len")), expected);
+        assert_eq!(
+            out.fields["len"].confidence,
+            if validation == JoinValidation::Unknown {
+                crate::model::Confidence::Inferred
+            } else {
+                crate::model::Confidence::Exact
+            }
+        );
     }
 }
 

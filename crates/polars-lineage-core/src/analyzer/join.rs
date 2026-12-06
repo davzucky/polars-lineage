@@ -32,12 +32,13 @@ impl Analyzer<'_> {
 
         let left = self.get(*input_left);
         let right = self.get(*input_right);
-        let key_deps = self
-            .expressions(id, &left)
-            .named(left_on)?
-            .into_iter()
-            .chain(self.expressions(id, &right).named(right_on)?)
-            .map(|(_, value)| value);
+        let key_deps = Provenance::merge(
+            self.expressions(id, &left)
+                .named(left_on)?
+                .into_iter()
+                .chain(self.expressions(id, &right).named(right_on)?)
+                .map(|(_, value)| value.into_list_value()),
+        );
 
         let keys: Vec<_> = left_on
             .iter()
@@ -131,7 +132,31 @@ impl Analyzer<'_> {
             }
         }
 
-        value.add_dataset_lineage(Provenance::merge(key_deps), Join, "join key");
+        value.inherit(&[left.clone(), right.clone()]);
+        let preserved_rows = match (join_type, validation) {
+            (JoinKind::AsOf, _)
+            | (JoinKind::Left, JoinValidation::ManyToOne | JoinValidation::OneToOne) => {
+                Some(&left.rows)
+            }
+            (JoinKind::Right, JoinValidation::OneToMany | JoinValidation::OneToOne) => {
+                Some(&right.rows)
+            }
+            _ => None,
+        };
+        if let Some(rows) = preserved_rows {
+            value.rows = rows.clone();
+        }
+        if preserved_rows.is_none() || predicate.is_some() {
+            value.rows.include_multiplicity_in_presence();
+            value.add_row_dependencies(key_deps, Join, "join key");
+        } else {
+            value.add_dataset_lineage(key_deps, Join, "join key");
+        }
+        if matches!(join_type, JoinKind::Left | JoinKind::Right)
+            && *validation == JoinValidation::Unknown
+        {
+            value.rows.presence.inferred = true;
+        }
         if let Some(predicate) = predicate {
             // Predicates refer to names in the joined scope, including right-side suffixes.
             // Pre-coalescing keys and keys from a semi/anti join can also be referenced.
@@ -160,18 +185,7 @@ impl Analyzer<'_> {
                 ..NodeLineage::default()
             };
             let deps = self.expressions(id, &scope).value(predicate.expr)?;
-            value.add_dataset_lineage(deps, Join, "join predicate");
-        }
-        value.inherit(&[left.clone(), right.clone()]);
-        match (join_type, validation) {
-            (JoinKind::AsOf, _)
-            | (JoinKind::Left, JoinValidation::ManyToOne | JoinValidation::OneToOne) => {
-                value.rows = left.rows.clone();
-            }
-            (JoinKind::Right, JoinValidation::OneToMany | JoinValidation::OneToOne) => {
-                value.rows = right.rows.clone();
-            }
-            _ => value.rows.include_multiplicity_in_presence(),
+            value.add_row_dependencies(deps, Join, "join predicate");
         }
         Ok(value)
     }

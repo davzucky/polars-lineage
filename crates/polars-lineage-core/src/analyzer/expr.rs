@@ -24,6 +24,7 @@ impl ProjectionHeight {
         !self.inherits_input
             && !self.inherits_presence
             && !self.may_drop_rows
+            && self.effects.presence.is_empty()
             && self.effects.multiplicity.is_empty()
     }
 
@@ -201,6 +202,17 @@ impl<'a> Expressions<'a> {
                             .indirect(FilterEffect, "slice bounds"),
                     );
                 }
+                Function { name, args, .. } if name == "extend_constant" && args.len() == 3 => {
+                    pending.push(args[0]);
+                    presence.push(
+                        self.get(args[2])
+                            .indirect(FilterEffect, "extend_constant count"),
+                    );
+                }
+                Function { name, args, .. } if name == "gather_every" && args.len() == 1 => {
+                    pending.push(args[0]);
+                    height.may_drop_rows = true;
+                }
                 Function {
                     name,
                     args,
@@ -275,7 +287,7 @@ impl<'a> Expressions<'a> {
     }
 
     fn many(&self, ids: &[ExprId]) -> Provenance {
-        Provenance::merge(ids.iter().map(|&id| self.get(id)))
+        Provenance::merge(ids.iter().map(|&id| self.get(id).into_list_value()))
     }
 
     fn with_operand_height(
@@ -312,6 +324,22 @@ impl<'a> Expressions<'a> {
         self.get(expr)
             .transform_values(subtype, description)
             .with_control(&control)
+    }
+
+    fn select_positions(
+        &self,
+        expr: ExprId,
+        description: &str,
+        control: Provenance,
+    ) -> Result<Provenance, LineageError> {
+        let values = self.select_values(expr, Transformation, description, control);
+        let rows = self
+            .projection_height([expr])?
+            .rows(self.row_sources)
+            .all()
+            .without_covered_row_counts(&values)
+            .indirect(Filter, "positional selection input rows");
+        Ok(values.with_control(&rows))
     }
 
     fn children(&self, id: ExprId) -> Result<Vec<ExprId>, LineageError> {
@@ -364,7 +392,8 @@ impl<'a> Expressions<'a> {
         let expr = &self.arena[&id];
         let result = match expr {
             ExprNode::Column(name) => column(self.columns, self.node, name)?.clone(),
-            ExprNode::Literal { .. } => Provenance::default(),
+            ExprNode::Literal { dtype, .. } => Provenance::default()
+                .with_list_length(is_list_dtype(dtype).then(Provenance::default)),
             ExprNode::Len => self.row_sources.all(),
             ExprNode::Alias { expr, .. } => return Ok(Rc::clone(&self.memo[expr])),
             ExprNode::Inferred { expr } => {
@@ -379,7 +408,7 @@ impl<'a> Expressions<'a> {
             ExprNode::Cast { expr, dtype } => {
                 let value = self.get(*expr);
                 let description = format!("cast to {dtype}");
-                if dtype.starts_with("List(") || dtype.starts_with("Array(") {
+                if is_list_dtype(dtype) {
                     value.transform_struct(&description)
                 } else {
                     value
@@ -387,45 +416,44 @@ impl<'a> Expressions<'a> {
                         .direct(Transformation, &description, false)
                 }
             }
-            ExprNode::Function { name, args, height } => {
-                let first = args.first().map(|&id| self.get(id));
-                if matches!(
-                    name.as_str(),
-                    "ListFunction.Length" | "ArrayFunction.Length"
-                ) {
-                    first
-                        .unwrap_or_default()
-                        .list_length()
-                        .direct(Transformation, name, false)
-                } else {
+            ExprNode::Function { name, args, height } => match (name.as_str(), args.as_slice()) {
+                ("ListFunction.Length" | "ArrayFunction.Length", [expr]) => self
+                    .get(*expr)
+                    .list_length()
+                    .direct(Transformation, name, false),
+                ("coalesce" | "fill_null" | "ListFunction.Concat", _) => {
+                    Provenance::merge_choices(args.iter().map(|&arg| self.get(arg)))
+                        .transform_struct(name)
+                }
+                ("gather_every", [expr]) => {
+                    self.select_positions(*expr, name, Provenance::default())?
+                }
+                _ => {
+                    let first = args.first().map(|&id| self.get(id)).unwrap_or_default();
                     let length = first
-                        .as_ref()
-                        .and_then(|value| value.list_length.as_deref())
-                        .filter(|_| preserves_list_length(name))
+                        .list_length
+                        .as_deref()
+                        .filter(|_| list_length_uses_only_shape(name))
                         .map(|length| {
-                            if matches!(name.as_str(), "shift" | "shift_and_fill") {
-                                Provenance::merge([
-                                    length.clone(),
-                                    self.many(&args[1..]).indirect(Filter, name),
-                                ])
-                            } else {
-                                length.clone()
-                            }
+                            Provenance::merge([
+                                length.clone(),
+                                self.many(&args[1..]).indirect(Filter, name),
+                            ])
                         });
                     let values = if length.is_some() {
-                        self.many(args)
+                        Provenance::merge([first, self.many(&args[1..])])
                     } else {
-                        Provenance::merge(args.iter().map(|&arg| self.get(arg).into_list_value()))
+                        self.many(args)
                     }
                     .direct(Transformation, name, is_masking(name))
                     .with_list_length(length);
                     if *height == FunctionHeight::Preserving || name == "diff" {
-                        self.with_operand_height(values, name, args.iter().copied(), true)?
+                        self.with_operand_height(values, name, height_operands(name, args), true)?
                     } else {
                         values
                     }
                 }
-            }
+            },
             ExprNode::Struct { fields } => {
                 let fields: Columns = fields
                     .iter()
@@ -450,9 +478,7 @@ impl<'a> Expressions<'a> {
                         .rows(self.row_sources)
                         .all()
                         .indirect(None, "implode list length");
-                    let values =
-                        Provenance::merge(args.iter().map(|&arg| self.get(arg).into_list_value()))
-                            .direct(Aggregation, name, is_masking(name));
+                    let values = self.many(args).direct(Aggregation, name, is_masking(name));
                     values.with_list_length(Some(size))
                 } else {
                     let operands = if matches!(name.as_str(), "quantile" | "index_of") {
@@ -466,10 +492,7 @@ impl<'a> Expressions<'a> {
                             "first" | "last" | "first_non_null" | "last_non_null" | "item",
                             [expr],
                         ) => self.select_values(*expr, Aggregation, name, Provenance::default()),
-                        _ => Provenance::merge(
-                            args.iter().map(|&arg| self.get(arg).into_list_value()),
-                        )
-                        .direct(Aggregation, name, is_masking(name)),
+                        _ => self.many(args).direct(Aggregation, name, is_masking(name)),
                     };
                     let counts_duplicates = !matches!(
                         name.as_str(),
@@ -511,12 +534,13 @@ impl<'a> Expressions<'a> {
                 predicate,
                 truthy,
                 falsy,
-            } => Provenance::merge([
-                self.many(&[*truthy, *falsy])
-                    .direct(Transformation, "conditional value", false),
-                self.get(*predicate)
-                    .indirect(Conditional, "conditional predicate"),
-            ]),
+            } => Provenance::merge_choices([self.get(*truthy), self.get(*falsy)])
+                .transform_struct("conditional value")
+                .with_control(
+                    &self
+                        .get(*predicate)
+                        .indirect(Conditional, "conditional predicate"),
+                ),
             ExprNode::Window {
                 function,
                 partition_by,
@@ -577,25 +601,25 @@ impl<'a> Expressions<'a> {
                 "filter values",
                 self.get(*by).indirect(Filter, "filter predicate"),
             ),
-            ExprNode::Gather { expr, idx, .. } => self.select_values(
+            ExprNode::Gather { expr, idx, .. } => self.select_positions(
                 *expr,
-                Transformation,
                 "gather",
                 self.get(*idx).indirect(Filter, "gather indices"),
-            ),
+            )?,
             ExprNode::Slice {
                 input,
                 offset,
                 length,
-            } => self.select_values(
+            } => self.select_positions(
                 *input,
-                Transformation,
                 "slice",
                 self.many(&[*offset, *length])
                     .indirect(Filter, "slice bounds"),
-            ),
+            )?,
             ExprNode::Explode { expr, .. } => {
-                self.get(*expr).direct(Transformation, "explode", false)
+                self.get(*expr)
+                    .into_list_value()
+                    .direct(Transformation, "explode", false)
             }
             ExprNode::Opaque {
                 description,
@@ -637,6 +661,10 @@ fn is_masking(name: &str) -> bool {
     )
 }
 
+fn is_list_dtype(dtype: &str) -> bool {
+    dtype.starts_with("List(") || dtype.starts_with("Array(")
+}
+
 // Lookup tables and scalar settings do not participate in broadcasting.
 fn height_operands<'a>(name: &'a str, args: &'a [ExprId]) -> impl Iterator<Item = ExprId> + 'a {
     args.iter()
@@ -646,28 +674,25 @@ fn height_operands<'a>(name: &'a str, args: &'a [ExprId]) -> impl Iterator<Item 
             let broadcasts = match name {
                 "search_sorted" => index != 0,
                 "replace_strict" => index == 0 || index >= 3,
-                "replace"
-                | "shift"
-                | "shift_and_fill"
-                | "diff"
-                | "pct_change"
-                | "StringFunction.ContainsAny"
-                | "StringFunction.ReplaceMany"
-                | "StringFunction.ExtractMany"
-                | "StringFunction.FindMany" => index == 0,
+                "replace" | "shift" | "shift_and_fill" | "diff" | "pct_change" => index == 0,
                 _ => true,
             };
             broadcasts.then_some(arg)
         })
 }
 
-fn preserves_list_length(name: &str) -> bool {
+fn list_length_uses_only_shape(name: &str) -> bool {
     matches!(
         name,
         "ListFunction.Sort"
             | "ListFunction.Reverse"
             | "ListFunction.Diff"
+            | "ListFunction.Diff(drop)"
             | "ListFunction.Shift"
+            | "ListFunction.Slice"
+            | "ListFunction.Gather"
+            | "ListFunction.GatherEvery"
+            | "ListFunction.Sample"
             | "ListFunction.ToArray"
             | "ArrayFunction.Sort"
             | "ArrayFunction.Reverse"

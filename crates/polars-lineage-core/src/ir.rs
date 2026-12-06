@@ -81,6 +81,7 @@ pub enum JoinValidation {
     ManyToOne,
     OneToMany,
     OneToOne,
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

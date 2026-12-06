@@ -1,9 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pyo3::exceptions::PyNotImplementedError;
 use pyo3::prelude::*;
 
 use super::{plan_json::PlanWriter, FieldSchema, NodeId, PlanNode, Walker};
+
+const MAX_IPC_OCCURRENCES: usize = 100_000;
 
 pub(super) struct IpcScan {
     pub paths: Vec<String>,
@@ -66,18 +68,10 @@ impl Walker<'_, '_> {
     fn read_ipc_scans(&self, root: NodeId) -> PyResult<BTreeMap<NodeId, IpcScan>> {
         // The visitor resolves IPC schemas but omits the scan options. Recover
         // the paths in DSL order, independently of the join validation budget.
-        let mut visits = Vec::new();
-        let complete = self.visit_plan_occurrences(root, |id, node, _| {
-            if let Err(error) = node {
-                if error.is_instance_of::<PyNotImplementedError>(self.nt.py())
-                    && error.value(self.nt.py()).str()?.to_str()? == "ipc scan"
-                {
-                    visits.push(id);
-                }
-            }
-            Ok(true)
-        })?;
-        if !complete {
+        let Some(visits) = self.ipc_occurrences(root)? else {
+            return Ok(BTreeMap::new());
+        };
+        if visits.is_empty() {
             return Ok(BTreeMap::new());
         }
 
@@ -95,5 +89,52 @@ impl Walker<'_, '_> {
             return Ok(BTreeMap::new());
         }
         Ok(visits.into_iter().zip(scans).collect())
+    }
+
+    fn ipc_occurrences(&self, root: NodeId) -> PyResult<Option<Vec<NodeId>>> {
+        let py = self.nt.py();
+        let mut nodes: BTreeMap<NodeId, (bool, Vec<NodeId>)> = BTreeMap::new();
+        let mut contains_ipc = BTreeMap::new();
+        let mut active = BTreeSet::new();
+        let mut pending = vec![(root, false)];
+        // Check each IR node once, including nodes below source tags so the
+        // remaining occurrences still match their order in the serialized DSL.
+        while let Some((id, leaving)) = pending.pop() {
+            if leaving {
+                let (is_ipc, inputs) = &nodes[&id];
+                contains_ipc.insert(id, *is_ipc || inputs.iter().any(|id| contains_ipc[id]));
+                active.remove(&id);
+            } else if !contains_ipc.contains_key(&id) {
+                if !active.insert(id) {
+                    return Ok(None);
+                }
+                self.nt.call_method1("set_node", (id,))?;
+                let node = self.nt.call_method0("view_current_node");
+                let is_ipc = match &node {
+                    Err(error) if error.is_instance_of::<PyNotImplementedError>(py) => {
+                        error.value(py).str()?.to_str()? == "ipc scan"
+                    }
+                    _ => false,
+                };
+                let inputs = self.occurrence_inputs(&node)?;
+                pending.push((id, true));
+                pending.extend(inputs.iter().rev().map(|&input| (input, false)));
+                nodes.insert(id, (is_ipc, inputs));
+            }
+        }
+
+        let mut occurrences = Vec::new();
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            let (is_ipc, inputs) = &nodes[&id];
+            if *is_ipc {
+                if occurrences.len() == MAX_IPC_OCCURRENCES {
+                    return Ok(None);
+                }
+                occurrences.push(id);
+            }
+            pending.extend(inputs.iter().rev().copied().filter(|id| contains_ipc[id]));
+        }
+        Ok(Some(occurrences))
     }
 }

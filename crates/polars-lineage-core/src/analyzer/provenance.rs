@@ -162,6 +162,11 @@ impl Provenance {
     }
 
     pub fn into_list_value(mut self) -> Self {
+        if self.members.is_some() {
+            let mut value = self.output_value();
+            value.members = None;
+            return value;
+        }
         match self.list_length.take() {
             Some(length) => Self::merge([self, length.as_ref().clone()]),
             None => self,

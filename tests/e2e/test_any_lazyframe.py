@@ -779,6 +779,11 @@ def test_sql_cte_join_and_case(event_for):
                     for table, field in (("orders", "amount"), ("customers", "region"))
                     for subtype in ("AGGREGATION", "CONDITIONAL", "FILTER")
                 },
+                *{
+                    effect(table, "customer", subtype)
+                    for table in ("orders", "customers")
+                    for subtype in ("JOIN", "AGGREGATION", "CONDITIONAL")
+                },
             },
         },
         dataset={
@@ -928,7 +933,12 @@ def test_source_destination_and_job_tags_preserve_collected_values(event_for):
                 for name, field in [("orders", "qty"), ("rates", "rate")]
                 for subtype in ["TRANSFORMATION", "AGGREGATION"]
             }
-            | {effect("orders", "qty", subtype) for subtype in ["FILTER", "AGGREGATION"]},
+            | {effect("orders", "qty", subtype) for subtype in ["FILTER", "AGGREGATION"]}
+            | {
+                effect(table, "key", subtype)
+                for table in ("orders", "rates")
+                for subtype in ("JOIN", "AGGREGATION")
+            },
         },
         dataset={
             effect("orders", "qty", "FILTER"),

@@ -786,7 +786,7 @@ def test_validated_left_join_count_follows_left_height(
     assert sources == (
         {("left", "*")}
         if fixed_left_height
-        else {("left", "*"), ("right", "*"), ("right", "items")}
+        else {("left", "*"), ("left", "k"), ("right", "*"), ("right", "k"), ("right", "items")}
     )
 
 
@@ -800,8 +800,10 @@ def test_nested_left_join_validations_stay_with_their_join(validate_event: Any) 
     facet = _validated_facet(query, validate_event)
     assert {(dep["name"], dep["field"]) for dep in facet["fields"]["len"]["inputFields"]} == {
         ("left", "*"),
+        ("left", "k"),
         ("middle", "*"),
         ("middle", "items"),
+        ("middle", "k"),
     }
 
 
@@ -1015,7 +1017,9 @@ def test_join_recovery_skips_serialization_over_total_scan_budget(
     assert calls == 0
     assert {(dep["name"], dep["field"]) for dep in facet["fields"]["len"]["inputFields"]} == {
         ("left", "*"),
+        ("left", "k"),
         ("right", "*"),
+        ("right", "k"),
     }
 
 
@@ -1052,7 +1056,9 @@ def test_join_recovery_detects_cycle_below_tagged_cache() -> None:
     assert calls == 1
     assert {(dep["name"], dep["field"]) for dep in facet["fields"]["len"]["inputFields"]} == {
         ("left", "*"),
+        ("left", "k"),
         ("right", "*"),
+        ("right", "k"),
     }
 
 
@@ -1072,7 +1078,9 @@ def test_join_validations_follow_branch_order(combine: str, validate_event: Any)
     facet = _validated_facet(joined.select(pl.len()), validate_event)
     assert {(dep["name"], dep["field"]) for dep in facet["fields"]["len"]["inputFields"]} == {
         ("left", "*"),
+        ("left", "k"),
         ("other", "*"),
+        ("other", "k"),
     }
 
 
@@ -1247,13 +1255,35 @@ def test_validated_join_inside_shared_cache(validate_event: Any) -> None:
     assert {dep["name"] for dep in facet["fields"]["len"]["inputFields"]} == {"left"}
 
 
-@pytest.mark.parametrize("kind", ["empty_strings", "shared_scan", "bytes_csv"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "empty_strings",
+        "nested_list",
+        "nested_array",
+        "nested_struct",
+        "array_of_lists",
+        "shared_scan",
+        "bytes_csv",
+    ],
+)
 def test_join_recovery_skips_oversized_or_opaque_scan_occurrences(
     kind: str, monkeypatch: pytest.MonkeyPatch, validate_event: Any
 ) -> None:
     if kind == "empty_strings":
         empty = pl.DataFrame({"k": [""] * 100_000})
         assert empty.estimated_size() == 0
+        left = empty.lazy()
+    elif kind in {"nested_list", "nested_array", "nested_struct", "array_of_lists"}:
+        strings = [""] * 100_000
+        value, dtype = {
+            "nested_list": (strings, pl.List(pl.String)),
+            "nested_array": (strings, pl.Array(pl.String, len(strings))),
+            "nested_struct": ({"inner": strings}, pl.Struct({"inner": pl.List(pl.String)})),
+            "array_of_lists": ([strings], pl.Array(pl.List(pl.String), 1)),
+        }[kind]
+        empty = pl.DataFrame({"k": [1], "v": pl.Series([value], dtype=dtype)})
+        assert empty.estimated_size() < 64
         left = empty.lazy()
     elif kind == "shared_scan":
         cached = pl.LazyFrame({"k": [1] * 6_000}).cache()
@@ -1277,6 +1307,18 @@ def test_join_recovery_skips_oversized_or_opaque_scan_occurrences(
     assert {dep["name"] for dep in facet["fields"]["len"]["inputFields"]} == {"left", "right"}
 
 
+def test_small_nested_frame_allows_join_validation_recovery(validate_event: Any) -> None:
+    dtype = pl.Array(pl.Struct({"s": pl.List(pl.String)}), 1)
+    values = pl.Series("v", [[{"s": [""]}]], dtype=dtype)
+    left = pl.DataFrame({"k": [1], "v": values}).lazy().lineage.add_source(name="left")
+    right = pl.LazyFrame({"k": [1]}).lineage.add_source(name="right")
+    query = left.join(right, on="k", how="left", validate="m:1").select(pl.len())
+    facet = _validated_facet(query, validate_event)
+    assert {(dep["name"], dep["field"]) for dep in facet["fields"]["len"]["inputFields"]} == {
+        ("left", "*")
+    }
+
+
 @pytest.mark.parametrize("depth", [0, 200])
 def test_ipc_identity_survives_large_neighboring_scan(
     depth: int, tmp_path: Path, validate_event: Any
@@ -1291,4 +1333,210 @@ def test_ipc_identity_survives_large_neighboring_scan(
     facet = _validated_facet(query, validate_event)
     assert {(dep["name"], dep["field"]) for dep in facet["fields"]["v"]["inputFields"]} == {
         (str(path), "k")
+    }
+
+
+@pytest.mark.parametrize("op", ["extract_many", "find_many"])
+def test_string_pattern_columns_broadcast_scalar_receivers(op: str, validate_event: Any) -> None:
+    frame = pl.LazyFrame({"items": [[1, 2], [3]], "patterns": [["x"], ["y"]]}).explode("items")
+    query = frame.select(getattr(pl.lit("xyz").str, op)(pl.col("patterns"))).select(pl.len())
+    assert query.collect().item() == 3
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "len")} == {
+        "*",
+        "items",
+    }
+
+
+@pytest.mark.parametrize(
+    ("receiver", "fill", "n", "count", "inputs"),
+    [
+        (pl.len(), pl.lit(0), pl.lit(1), 2, set()),
+        (pl.col("x"), pl.lit(0), pl.lit(1), 4, {"*", "items"}),
+        (pl.len(), pl.len(), pl.col("n").first(), 3, {"items", "n"}),
+    ],
+)
+def test_extend_constant_height_uses_receiver_height_and_extension_count(
+    receiver: pl.Expr, fill: pl.Expr, n: pl.Expr, count: int, inputs: set[str], validate_event: Any
+) -> None:
+    frame = pl.LazyFrame({"items": [[1, 2], [3]], "x": [1, 2], "n": [2, 1]}).explode("items")
+    query = frame.select(receiver.extend_constant(fill, n)).select(pl.len())
+    assert query.collect().item() == count
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "len")} == inputs
+
+
+@pytest.mark.parametrize("size", [1, 3])
+def test_list_equality_consumes_length_provenance(size: int, validate_event: Any) -> None:
+    frame = pl.LazyFrame({"items": [list(range(size))]}).explode("items").with_columns(u=pl.lit(2))
+    query = frame.select(matches=pl.col("u").implode() == pl.lit([2]))
+    assert query.collect().item() == (size == 1)
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "matches")} == {
+        "*",
+        "items",
+    }
+
+
+@pytest.mark.parametrize("operation", ["value", "length", "explode"])
+@pytest.mark.parametrize("choice", ["when", "coalesce", "fill_null"])
+def test_list_choices_keep_length_provenance(
+    operation: str, choice: str, validate_event: Any
+) -> None:
+    frame = pl.LazyFrame({"items": [[1, 2], [3]], "p": [True, False]})
+    frame = frame.explode("items").with_columns(u=pl.lit(2))
+    values = pl.col("u").implode()
+    alternate = pl.lit([2])
+    chosen = {
+        "when": pl.when(pl.col("p").first()).then(values).otherwise(alternate),
+        "coalesce": pl.coalesce(values, alternate),
+        "fill_null": values.fill_null(alternate),
+    }[choice]
+    query = frame.select(xs=chosen)
+    field = "xs"
+    expected = {"*", "items"}
+    if choice == "when":
+        expected.add("p")
+    if operation == "length":
+        query = query.select(pl.col("xs").list.len())
+        assert query.collect().item() == 3
+    elif operation == "explode":
+        field = "len"
+        query = query.explode("xs").select(pl.len())
+        assert query.collect().item() == 3
+    else:
+        assert query.collect().row(0) == ([2, 2, 2],)
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), field)} == expected
+
+
+@pytest.mark.parametrize(
+    ("operation", "z", "length"),
+    [
+        ("shift", None, None),
+        ("shift", 1, 2),
+        ("head", 1, 1),
+        ("tail", 1, 1),
+        ("slice", 1, 1),
+        ("gather", 1, 1),
+        ("gather_every", 2, 1),
+    ],
+)
+def test_list_length_uses_length_controls_without_element_values(
+    operation: str, z: int | None, length: int | None, validate_event: Any
+) -> None:
+    frame = pl.LazyFrame({"x": [5, 6], "z": pl.Series([z, z], dtype=pl.Int64)})
+    xs = pl.col("x").implode()
+    control = pl.col("z").first()
+    if operation == "slice":
+        selected = xs.list.slice(control, 1)
+    elif operation == "gather":
+        selected = xs.list.gather(control.implode())
+    else:
+        selected = getattr(xs.list, operation)(control)
+    query = frame.select(selected.list.len())
+    assert query.collect().item() == length
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "x")} == {"*", "z"}
+
+
+@pytest.mark.parametrize("operation", ["get", "gather", "gather_every", "slice", "head", "tail"])
+@pytest.mark.parametrize("empty_as_null", [False, True])
+def test_positional_selection_uses_exploded_and_filtered_rows(
+    operation: str, empty_as_null: bool, validate_event: Any
+) -> None:
+    x = pl.col("x")
+    expr = {
+        "get": x.get(1),
+        "gather": x.gather([1]),
+        "gather_every": x.gather_every(2, offset=1),
+        "slice": x.slice(1, 1),
+        "head": x.head(2),
+        "tail": x.tail(3),
+    }[operation]
+    results = []
+    for size in (1, 3):
+        frame = pl.LazyFrame({"items": [list(range(size)), [7]], "x": [1, 2], "keep": [True, True]})
+        query = (
+            frame.filter("keep")
+            .explode("items", empty_as_null=empty_as_null, keep_nulls=True)
+            .select(expr)
+        )
+        results.append(query.collect()["x"].to_list())
+        assert {step[0] for step in _steps(_validated_facet(query, validate_event), "x")} == {
+            "x",
+            "items",
+            "keep",
+        }
+    assert results[0] != results[1]
+
+
+@pytest.mark.parametrize(
+    ("how", "counts"),
+    [("inner", (1, 0)), ("semi", (1, 0)), ("anti", (0, 1)), ("full", (1, 2)), ("where", (0, 1))],
+)
+def test_join_count_depends_on_matches_between_fixed_height_inputs(
+    how: Any, counts: tuple[int, int], validate_event: Any
+) -> None:
+    left = pl.LazyFrame({"k": [1]}).lineage.add_source(name="left").select(pl.col("k").first())
+    for key, count in zip((1, 2), counts, strict=True):
+        right = (
+            pl.LazyFrame({"k": [key]}).lineage.add_source(name="right").select(pl.col("k").first())
+        )
+        joined = (
+            left.join_where(right, pl.col("k") < pl.col("k_right"))
+            if how == "where"
+            else left.join(right, on="k", how=how)
+        )
+        query = joined.select(pl.len())
+        assert query.collect().item() == count
+        facet = _validated_facet(query, validate_event)
+        deps = facet["fields"]["len"]["inputFields"]
+        assert {(dep["name"], dep["field"]) for dep in deps} == {("left", "k"), ("right", "k")}
+        assert {
+            (step["type"], step["subtype"])
+            for dep in deps
+            for step in dep["transformations"]
+        } == {("INDIRECT", "JOIN")}
+
+
+@pytest.mark.parametrize("how", ["left", "right"])
+@pytest.mark.parametrize("backing", ["over_budget", "memory", "parquet"])
+def test_join_count_confidence_reflects_validation_recovery(
+    how: Any, backing: str, tmp_path: Path, validate_event: Any
+) -> None:
+    left = pl.LazyFrame({"k": range(16_385 if backing == "over_budget" else 2)})
+    left = left.lineage.add_source(name="left")
+    right = pl.LazyFrame({"k": [1, 2]})
+    if backing == "parquet":
+        path = tmp_path / "right.parquet"
+        right.collect().write_parquet(path)
+        right = pl.scan_parquet(path)
+        right_name = str(path)
+    else:
+        right = right.lineage.add_source(name="right")
+        right_name = "right"
+    validation: Any = "m:1" if how == "left" and backing == "over_budget" else "m:m"
+    query = left.join(right, on="k", how=how, validate=validation).select(pl.len())
+    assert query.collect().item() == (16_385 if how == "left" and backing == "over_budget" else 2)
+    data = json.loads(query.lineage.to_json())["fields"]["len"]
+    assert data["confidence"] == ("inferred" if backing == "over_budget" else "exact")
+    facet = _validated_facet(query, validate_event)
+    assert {(dep["name"], dep["field"]) for dep in facet["fields"]["len"]["inputFields"]} == {
+        ("left", "*"),
+        ("left", "k"),
+        (right_name, "*"),
+        (right_name, "k"),
+    }
+
+
+def test_ipc_identity_survives_large_neighboring_shared_plan(
+    tmp_path: Path, validate_event: Any
+) -> None:
+    path = tmp_path / "values.ipc"
+    pl.DataFrame({"k": [1]}).write_ipc(path)
+    frame = pl.LazyFrame({"k": [2]})
+    for _ in range(16):
+        cached = frame.cache()
+        frame = pl.concat([cached, cached])
+    query = pl.concat([frame.lineage.add_source(name="shared"), pl.scan_ipc(path)])
+    facet = _validated_facet(query, validate_event)
+    assert {(dep["name"], dep["field"]) for dep in facet["fields"]["k"]["inputFields"]} == {
+        ("shared", "k"),
+        (str(path), "k"),
     }

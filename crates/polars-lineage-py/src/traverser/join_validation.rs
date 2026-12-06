@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use pyo3::prelude::*;
 
-use super::{item, kind, plan_json::PlanWriter, JoinValidation, NodeId, Walker};
+use super::{item, kind, plan_json::PlanWriter, string, JoinValidation, NodeId, Object, Walker};
 
 const SCAN_BYTE_BUDGET: usize = 256 * 1024;
 
@@ -24,7 +24,7 @@ impl Walker<'_, '_> {
             .unwrap()
             .get(&id)
             .copied()
-            .unwrap_or_default())
+            .unwrap_or(JoinValidation::Unknown))
     }
 
     fn read_join_validations(&self) -> PyResult<BTreeMap<NodeId, JoinValidation>> {
@@ -42,7 +42,9 @@ impl Walker<'_, '_> {
                         // Serialized rows have overhead even when their values are empty.
                         let floor = height.saturating_mul(width.max(1)).saturating_mul(16);
                         bytes = bytes.saturating_add(size.max(floor));
-                        if bytes > SCAN_BYTE_BUDGET {
+                        if bytes > SCAN_BYTE_BUDGET
+                            || (height != 0 && !charge_nested_columns(&df, &mut bytes)?)
+                        {
                             return Ok(false);
                         }
                     }
@@ -92,11 +94,75 @@ impl Walker<'_, '_> {
                 .entry(id)
                 .and_modify(|previous| {
                     if *previous != validation {
-                        *previous = JoinValidation::ManyToMany;
+                        *previous = JoinValidation::Unknown;
                     }
                 })
                 .or_insert(validation);
         }
         Ok(result)
     }
+}
+
+fn charge_nested_columns(df: &Object<'_>, bytes: &mut usize) -> PyResult<bool> {
+    let polars = df.py().import("polars")?;
+    let mut columns: Vec<Object<'_>> = df.call_method0("get_columns")?.extract()?;
+    while let Some(column) = columns.pop() {
+        let height: usize = column.call_method0("len")?.extract()?;
+        if height == 0 {
+            continue;
+        }
+        let dtype = column.call_method0("dtype")?;
+        let base = string(&dtype.call_method0("base_type")?)?;
+        let count = match base.as_str() {
+            "Object" | "Unknown" => return Ok(false),
+            "Struct" => {
+                let width = dtype.getattr("fields")?.len()?;
+                *bytes = bytes.saturating_add(height.saturating_mul(width).saturating_mul(16));
+                if *bytes > SCAN_BYTE_BUDGET {
+                    return Ok(false);
+                }
+                let fields: Vec<Object<'_>> = column
+                    .call_method0("struct_unnest")?
+                    .call_method0("get_columns")?
+                    .extract()?;
+                columns.extend(fields);
+                continue;
+            }
+            "Array" => height.saturating_mul(dtype.getattr("size")?.extract()?),
+            "List" => {
+                // list.len reads the Arrow offsets without visiting the child values.
+                polars
+                    .getattr("Series")?
+                    .call_method1("_from_pyseries", (&column,))?
+                    .getattr("list")?
+                    .call_method0("len")?
+                    .call_method1("cast", (polars.getattr("UInt64")?,))?
+                    .call_method0("sum")?
+                    .extract()?
+            }
+            _ => continue,
+        };
+        *bytes = bytes.saturating_add(count.saturating_mul(16));
+        if *bytes > SCAN_BYTE_BUDGET {
+            return Ok(false);
+        }
+        if count == 0 {
+            continue;
+        }
+        let inner = string(&dtype.getattr("inner")?.call_method0("base_type")?)?;
+        match inner.as_str() {
+            "Object" | "Unknown" => return Ok(false),
+            "List" | "Array" | "Struct" => {
+                // Nested scalars come back as Series backed by slices of the child arrays.
+                for index in (0..height).rev() {
+                    let child = column.call_method1("get_index", (index,))?;
+                    if !child.is_none() {
+                        columns.push(child.getattr("_s")?);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(true)
 }
