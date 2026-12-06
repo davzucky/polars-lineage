@@ -380,6 +380,9 @@ pub enum ExprNode {
         preserves_rows: bool,
     },
     Len,
+    Inferred {
+        expr: ExprId,
+    },
     Opaque {
         description: String,
         referenced_columns: Vec<String>,

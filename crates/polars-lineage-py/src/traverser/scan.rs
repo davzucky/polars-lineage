@@ -3,12 +3,12 @@ use std::collections::BTreeMap;
 use pyo3::exceptions::PyNotImplementedError;
 use pyo3::prelude::*;
 
-use super::{dsl_nodes, FieldSchema, NodeId, PlanNode, Walker};
+use super::{plan_json::PlanWriter, FieldSchema, NodeId, PlanNode, Walker};
 
 pub(super) struct IpcScan {
-    paths: Vec<String>,
-    row_index: Option<String>,
-    include_file_paths: Option<String>,
+    pub paths: Vec<String>,
+    pub row_index: Option<String>,
+    pub include_file_paths: Option<String>,
 }
 
 impl Walker<'_, '_> {
@@ -64,65 +64,36 @@ impl Walker<'_, '_> {
     }
 
     fn read_ipc_scans(&self, root: NodeId) -> PyResult<BTreeMap<NodeId, IpcScan>> {
-        // Polars 2.2 resolves IPC schemas but its node visitor rejects the scan type.
-        // Read the original scan options from the DSL. Pair scans in plan traversal
-        // order, including occurrences below source tags and shared cache nodes.
-        let plan = self.serialized_plan()?;
-        let mut scans = Vec::new();
-        for (kind, node) in dsl_nodes(&plan) {
-            if kind == "PipeWithSchema" {
-                // The callback can reorder or replace inputs during IR conversion.
-                return Ok(BTreeMap::new());
-            }
-            if kind == "Scan"
-                && node["scan_type"].get("Ipc").is_some()
-                && node["sources"]["Paths"].is_array()
-            {
-                scans.push(node);
-            }
-        }
-
+        // The visitor resolves IPC schemas but omits the scan options. Recover
+        // the paths in DSL order, independently of the join validation budget.
         let mut visits = Vec::new();
-        let mut pending = vec![root];
-        while let Some(id) = pending.pop() {
-            self.nt.call_method1("set_node", (id,))?;
-            if let Err(error) = self.nt.call_method0("view_current_node") {
+        let complete = self.visit_plan_occurrences(root, |id, node, _| {
+            if let Err(error) = node {
                 if error.is_instance_of::<PyNotImplementedError>(self.nt.py())
                     && error.value(self.nt.py()).str()?.to_str()? == "ipc scan"
                 {
                     visits.push(id);
                 }
             }
-            let inputs: Vec<NodeId> = self.nt.call_method0("get_inputs")?.extract()?;
-            pending.extend(inputs.into_iter().rev());
+            Ok(true)
+        })?;
+        if !complete {
+            return Ok(BTreeMap::new());
         }
 
+        let py = self.nt.py();
+        let writer = Py::new(py, PlanWriter::for_ipc())?;
+        self.frame
+            .getattr("_ldf")?
+            .call_method1("serialize_json", (writer.bind(py),))?;
+        let Some(scans) = writer.borrow_mut(py).take_ipc_scans() else {
+            return Ok(BTreeMap::new());
+        };
         // A DSL rewrite can change the number of scan occurrences. In that case
         // leave the opaque scan in place rather than attaching an unrelated path.
         if visits.len() != scans.len() {
             return Ok(BTreeMap::new());
         }
-        Ok(visits
-            .into_iter()
-            .zip(scans)
-            .filter_map(|(id, scan)| {
-                let paths = scan["sources"]["Paths"]
-                    .as_array()?
-                    .iter()
-                    .map(|path| path["inner"].as_str().map(str::to_owned))
-                    .collect::<Option<_>>()?;
-                let options = &scan["unified_scan_args"];
-                Some((
-                    id,
-                    IpcScan {
-                        paths,
-                        row_index: options["row_index"]["name"].as_str().map(str::to_owned),
-                        include_file_paths: options["include_file_paths"]
-                            .as_str()
-                            .map(str::to_owned),
-                    },
-                ))
-            })
-            .collect())
+        Ok(visits.into_iter().zip(scans).collect())
     }
 }

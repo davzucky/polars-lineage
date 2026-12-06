@@ -1,23 +1,35 @@
-//! Read only join options from Polars' serialized DSL.
+//! Stream join options or IPC paths from Polars' serialized DSL.
 
 use polars_lineage_core::ir::JoinValidation;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::mem;
 
-use super::JoinOptions;
+use super::{join_validation::JoinOptions, scan::IpcScan};
+
+const MAX_SERIALIZED_BYTES: usize = 1024 * 1024;
 
 #[pyclass]
 #[derive(Default)]
-pub(super) struct JoinWriter {
+pub(super) struct PlanWriter {
     parser: Parser,
     failed: bool,
+    bytes_seen: usize,
 }
 
 #[pymethods]
-impl JoinWriter {
+impl PlanWriter {
     fn write(&mut self, data: &[u8]) -> PyResult<usize> {
-        self.failed |= self.parser.write(data).is_none();
+        self.bytes_seen = self.bytes_seen.saturating_add(data.len());
+        if !self.parser.read_scans && self.bytes_seen > MAX_SERIALIZED_BYTES {
+            self.failed = true;
+            return Err(PyValueError::new_err(
+                "Polars join plan exceeds the JSON byte budget",
+            ));
+        }
+        if !self.failed {
+            self.failed = self.parser.write(data).is_none();
+        }
         if self.failed {
             return Err(PyValueError::new_err(
                 "invalid or unsupported Polars plan JSON",
@@ -27,12 +39,42 @@ impl JoinWriter {
     }
 }
 
-impl JoinWriter {
+impl PlanWriter {
+    pub(super) fn for_ipc() -> Self {
+        Self {
+            parser: Parser {
+                read_scans: true,
+                ..Parser::default()
+            },
+            ..Self::default()
+        }
+    }
+
     pub(super) fn take_joins(&mut self) -> Option<Vec<(JoinOptions, JoinValidation)>> {
         if self.failed {
             return None;
         }
-        self.parser.finish()
+        self.parser.finish_joins()
+    }
+
+    pub(super) fn take_ipc_scans(&mut self) -> Option<Vec<IpcScan>> {
+        if self.failed {
+            return None;
+        }
+        self.parser.finish()?;
+        Some(
+            mem::take(&mut self.parser.scans)
+                .into_iter()
+                .filter_map(|scan| {
+                    scan.is_ipc.then(|| IpcScan {
+                        paths: scan.paths.unwrap_or_default(),
+                        row_index: scan.row_index,
+                        include_file_paths: scan.include_file_paths,
+                    })
+                })
+                .filter(|scan| !scan.paths.is_empty())
+                .collect(),
+        )
     }
 }
 
@@ -47,12 +89,30 @@ enum Slot {
     How(usize),
     Suffix(usize),
     Validation(usize),
+    Scan(usize),
+    Sources(usize),
+    Paths(usize),
+    Path(usize),
+    ScanType(usize),
+    ScanArgs(usize),
+    RowIndex(usize),
+    ScanString(usize, ScanField),
 }
 
 impl Slot {
     fn needs_string(self) -> bool {
-        matches!(self, Self::How(_) | Self::Suffix(_) | Self::Validation(_))
+        matches!(
+            self,
+            Self::How(_) | Self::Suffix(_) | Self::Validation(_) | Self::ScanString(..)
+        )
     }
+}
+
+#[derive(Clone, Copy)]
+enum ScanField {
+    Path,
+    RowIndex,
+    IncludeFilePaths,
 }
 
 enum State {
@@ -79,7 +139,37 @@ enum Lex {
         capture: bool,
         escape: bool,
         hex: u8,
+        utf8: Utf8,
     },
+}
+
+#[derive(Default)]
+struct Utf8 {
+    bytes: [u8; 4],
+    len: usize,
+    width: usize,
+}
+
+impl Utf8 {
+    fn push(&mut self, byte: u8) -> Option<()> {
+        if self.len == 0 {
+            self.width = match byte {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => return None,
+            };
+        } else if !(0x80..=0xbf).contains(&byte) {
+            return None;
+        }
+        self.bytes[self.len] = byte;
+        self.len += 1;
+        if self.len == self.width {
+            std::str::from_utf8(&self.bytes[..self.len]).ok()?;
+            self.len = 0;
+        }
+        Some(())
+    }
 }
 
 #[derive(Default)]
@@ -89,10 +179,20 @@ struct Join {
     validation: Option<JoinValidation>,
 }
 
+#[derive(Default)]
+struct Scan {
+    is_ipc: bool,
+    paths: Option<Vec<String>>,
+    row_index: Option<String>,
+    include_file_paths: Option<String>,
+}
+
 struct Parser {
     // Each entry is the next grammar state after finishing a nested value.
     stack: Vec<State>,
     joins: Vec<Join>,
+    read_scans: bool,
+    scans: Vec<Scan>,
     lex: Lex,
     token: Vec<u8>,
 }
@@ -102,6 +202,8 @@ impl Default for Parser {
         Self {
             stack: vec![State::Value(Slot::Plan)],
             joins: Vec::new(),
+            read_scans: false,
+            scans: Vec::new(),
             lex: Lex::Start,
             token: Vec::new(),
         }
@@ -116,6 +218,7 @@ impl Parser {
                     capture,
                     escape,
                     hex,
+                    utf8,
                 } => {
                     if *capture {
                         self.token.push(byte);
@@ -132,6 +235,8 @@ impl Parser {
                             b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
                             _ => return None,
                         }
+                    } else if utf8.len != 0 || !byte.is_ascii() {
+                        utf8.push(byte)?;
                     } else {
                         match byte {
                             b'"' => {
@@ -178,6 +283,7 @@ impl Parser {
                         capture,
                         escape: false,
                         hex: 0,
+                        utf8: Utf8::default(),
                     };
                 }
                 b'-' | b'0'..=b'9' | b't' | b'f' | b'n' => {
@@ -232,7 +338,18 @@ impl Parser {
 
         match token {
             Punctuation(b'{') => self.stack.push(State::Key(
-                if matches!(slot, Plan | Node(_) | Options(_) | Args(_)) {
+                if matches!(
+                    slot,
+                    Plan | Node(_)
+                        | Options(_)
+                        | Args(_)
+                        | Scan(_)
+                        | Sources(_)
+                        | Path(_)
+                        | ScanType(_)
+                        | ScanArgs(_)
+                        | RowIndex(_)
+                ) {
                     slot
                 } else {
                     Skip
@@ -240,10 +357,22 @@ impl Parser {
                 true,
             )),
             Punctuation(b'[') => self.stack.push(State::ArrayItem(
-                if matches!(slot, Plans) { Plan } else { Skip },
+                match slot {
+                    Plans => Plan,
+                    Paths(id) => {
+                        self.scans[id].paths = Some(Vec::new());
+                        Path(id)
+                    }
+                    _ => Skip,
+                },
                 true,
             )),
             String(value) => match slot {
+                ScanString(id, field) => match field {
+                    ScanField::Path => self.scans[id].paths.as_mut()?.push(value?),
+                    ScanField::RowIndex => self.scans[id].row_index = value,
+                    ScanField::IncludeFilePaths => self.scans[id].include_file_paths = value,
+                },
                 How(id) => self.joins[id].how = value,
                 Suffix(id) => self.joins[id].suffix = value,
                 Validation(id) => {
@@ -268,7 +397,24 @@ impl Parser {
 
         Some(match (slot, key) {
             (Plan, "PipeWithSchema") => return None, // The callback can replace or reorder inputs.
-            (Plan, "Join") => {
+            (Plan, "Scan") if self.read_scans => {
+                let index = self.scans.len();
+                self.scans.push(self::Scan::default());
+                Scan(index)
+            }
+            (Scan(id), "sources") => Sources(id),
+            (Sources(id), "Paths") => Paths(id),
+            (Path(id), "inner") => ScanString(id, ScanField::Path),
+            (Scan(id), "scan_type") => ScanType(id),
+            (ScanType(id), "Ipc") => {
+                self.scans[id].is_ipc = true;
+                Skip
+            }
+            (Scan(id), "unified_scan_args") => ScanArgs(id),
+            (ScanArgs(id), "row_index") => RowIndex(id),
+            (RowIndex(id), "name") => ScanString(id, ScanField::RowIndex),
+            (ScanArgs(id), "include_file_paths") => ScanString(id, ScanField::IncludeFilePaths),
+            (Plan, "Join") if !self.read_scans => {
                 let index = self.joins.len();
                 // Reserve the parent before its children. Polars writes their options last.
                 self.joins.push(Join::default());
@@ -287,13 +433,15 @@ impl Parser {
         })
     }
 
-    fn finish(&mut self) -> Option<Vec<(JoinOptions, JoinValidation)>> {
+    fn finish(&mut self) -> Option<()> {
         if matches!(self.lex, Lex::Atom) {
             self.finish_atom()?;
         }
-        if !self.stack.is_empty() || !matches!(self.lex, Lex::Start) {
-            return None;
-        }
+        (self.stack.is_empty() && matches!(self.lex, Lex::Start)).then_some(())
+    }
+
+    fn finish_joins(&mut self) -> Option<Vec<(JoinOptions, JoinValidation)>> {
+        self.finish()?;
         mem::take(&mut self.joins)
             .into_iter()
             .filter(|join| matches!(join.how.as_deref(), Some("Left" | "Right")))
@@ -334,7 +482,7 @@ mod tests {
             stream.write(b"}}").unwrap();
         }
         assert_eq!(
-            stream.finish().unwrap(),
+            stream.finish_joins().unwrap(),
             vec![
                 (
                     JoinOptions {
@@ -355,6 +503,38 @@ mod tests {
     }
 
     #[test]
+    fn ignored_strings_require_valid_utf8_across_writes() {
+        for (text, valid) in [
+            ("€🦀".as_bytes(), true),
+            (b"\xff", false),
+            (b"\xe2\x82", false),
+            (b"\xc0\xaf", false),
+            (b"\xed\xa0\x80", false),
+            (b"\xf4\x90\x80\x80", false),
+        ] {
+            let mut stream = Parser::default();
+            let result = br#"{"Join":{"input_left":{"Scan":{"ignored":""#
+                .iter()
+                .chain(text)
+                .chain(br#""}},"options":{"args":{"how":"Left","suffix":"","validation":"ManyToOne"}}}}"#)
+                .try_for_each(|byte| stream.write(std::slice::from_ref(byte)))
+                .and_then(|()| stream.finish_joins());
+            assert_eq!(result.is_some(), valid, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn join_writer_enforces_total_byte_limit() {
+        let mut writer = PlanWriter::default();
+        let chunk = [b' '; 8 * 1024];
+        for _ in 0..128 {
+            assert_eq!(writer.write(&chunk).unwrap(), chunk.len());
+        }
+        assert!(writer.write(b" ").is_err());
+        assert!(writer.take_joins().is_none());
+    }
+
+    #[test]
     fn invalid_and_unreliable_plans_are_rejected() {
         for input in [
             r#"{"DataFrameScan":{"df":[1,]}}"#,
@@ -370,7 +550,7 @@ mod tests {
             let mut stream = Parser::default();
             assert!(stream
                 .write(input.as_bytes())
-                .and_then(|()| stream.finish())
+                .and_then(|()| stream.finish_joins())
                 .is_none());
         }
     }

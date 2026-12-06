@@ -1,5 +1,6 @@
 import json
 from datetime import date, datetime, time
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +64,10 @@ def test_aggregation_row_influences_and_masking() -> None:
     assert _steps(facet, "total") == {
         ("amount", "DIRECT", "AGGREGATION", False),
         ("amount", "DIRECT", "TRANSFORMATION", True),
+        ("include", "INDIRECT", "FILTER", False),
+        ("include", "INDIRECT", "AGGREGATION", False),
+        ("id", "INDIRECT", "FILTER", False),
+        ("id", "INDIRECT", "AGGREGATION", False),
     }
     assert _steps(facet, "group") == {("group", "DIRECT", "IDENTITY", False)}
 
@@ -271,6 +276,8 @@ def test_scalar_reduction_can_consume_an_explode_without_changing_height(
     assert _steps(facet, "items") == {
         ("items", "DIRECT", "TRANSFORMATION", False),
         ("items", "DIRECT", "AGGREGATION", False),
+        ("items", "INDIRECT", None, False),
+        ("items", "INDIRECT", "AGGREGATION", False),
     }
     assert _dataset_steps(facet) == set()
     assert _steps(_validated_facet(query.select(pl.len()), validate_event), "len") == set()
@@ -1088,4 +1095,200 @@ def test_window_with_row_preserving_explode_keeps_multiplicity(validate_event: A
         "*",
         "g",
         "items",
+    }
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pl.len().replace(1, 2),
+        pl.len().replace_strict({3: 2}),
+        pl.len().degrees(),
+        pl.len().cut([1, 2]),
+        pl.len().qcut([0.5]),
+        pl.len().peak_max(),
+        pl.len().cast(pl.String).cast(pl.Categorical).cat.len_bytes(),
+        pl.len().cast(pl.String).cast(pl.Binary).bin.size(),
+        pl.col("items").search_sorted(pl.len()),
+    ],
+)
+def test_polars_functions_keep_scalar_projection_height(expr: pl.Expr, validate_event: Any) -> None:
+    frame = pl.LazyFrame({"items": [[1, 2], [3]]}).explode("items")
+    query = frame.select(expr).select(pl.len())
+    assert query.collect().item() == 1
+    assert not _steps(_validated_facet(query, validate_event), "len")
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pl.len().replace_strict({0: 1}, default=pl.col("items")),
+        pl.lit([1, 2]).list.shift(pl.col("items")),
+        pl.lit([1, 2]).list.to_array(2).arr.shift(pl.col("items")),
+        pl.len().is_in(pl.col("items").cast(pl.List(pl.UInt32))),
+    ],
+)
+def test_function_arguments_that_broadcast_supply_height(
+    expr: pl.Expr, validate_event: Any
+) -> None:
+    frame = pl.LazyFrame({"items": [[1, 2], [3]]}).explode("items")
+    query = frame.select(expr).select(pl.len())
+    assert query.collect().item() == 3
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "len")} == {
+        "*", "items"
+    }
+
+
+def test_reductions_avoid_redundant_source_wildcards(validate_event: Any) -> None:
+    frame = pl.LazyFrame({"a": [1, 2, 3]})
+    a = pl.col("a")
+    query = frame.select(total=a.sum(), mean=a.mean(), minimum=a.min(), maximum=a.max())
+    facet = _validated_facet(query, validate_event)
+    for field in ("total", "mean", "minimum", "maximum"):
+        assert _steps(facet, field) == {("a", "DIRECT", "AGGREGATION", False)}
+
+
+@pytest.mark.parametrize("size", [1, 3])
+def test_multiplicity_sensitive_aggregations(size: int, validate_event: Any) -> None:
+    frame = pl.LazyFrame({"items": [list(range(size))]}).explode(
+        "items", empty_as_null=True, keep_nulls=True
+    )
+    u = pl.col("u")
+    query = frame.with_columns(u=pl.lit(2)).select(
+        product=u.product(), total=u.sum(), mean=u.mean(), minimum=u.min()
+    )
+    assert query.collect().row(0) == (2**size, 2 * size, 2.0, 2)
+    facet = _validated_facet(query, validate_event)
+    for field in ("product", "total", "mean"):
+        assert {step[0] for step in _steps(facet, field)} == {"*", "items"}
+        assert {step[1] for step in _steps(facet, field)} == {"INDIRECT"}
+    assert {step[0] for step in _steps(facet, "minimum")} == {"*"}
+
+
+@pytest.mark.parametrize("method", ["cum_sum", "cum_prod", "rolling_sum", "rank", "shift"])
+@pytest.mark.parametrize("window", [False, True])
+def test_order_sensitive_keys_keep_explode_multiplicity(
+    method: str, window: bool, validate_event: Any
+) -> None:
+    for size in (1, 3):
+        frame = pl.LazyFrame({"items": [list(range(size)), [7]]}).explode(
+            "items", empty_as_null=True, keep_nulls=True
+        )
+        u = pl.col("u")
+        frame = frame.with_columns(u=pl.lit(2))
+        key = getattr(u, method)(2 if method == "rolling_sum" else 1) if method in {
+            "rolling_sum", "shift"
+        } else getattr(u, method)()
+        if window:
+            grouped = frame.select(u.first().over(key, mapping_strategy="explode"))
+        else:
+            grouped = frame.with_columns(k=key).group_by("k").agg()
+        query = grouped.select(pl.len())
+        expected = 2 if method in {"rolling_sum", "shift"} else size + 1 if method.startswith(
+            "cum_"
+        ) else 1
+        assert query.collect().item() == expected
+        assert {step[0] for step in _steps(_validated_facet(query, validate_event), "len")} == {
+            "*", "items"
+        }
+
+
+def test_list_length_dependencies_are_exported_and_survive_cast(validate_event: Any) -> None:
+    frame = pl.LazyFrame({"items": [[1, 2], [3]]}).explode("items").with_columns(u=pl.lit(1))
+    for expr, expected in [
+        (pl.col("u").implode(), [1, 1, 1]),
+        (pl.col("u").implode().cast(pl.List(pl.UInt8)).list.len(), 3),
+        (pl.col("u").implode().cast(pl.Array(pl.UInt8, 3)).arr.len(), 3),
+    ]:
+        query = frame.select(expr)
+        assert query.collect().row(0) == (expected,)
+        steps = _steps(_validated_facet(query, validate_event), "u")
+        assert {step[0] for step in steps} == {"*", "items"}
+        assert {step[1] for step in steps} == {"INDIRECT"}
+
+
+@pytest.mark.parametrize(
+    "op", ["sort", "reverse", "inline_reverse", "shift", "top_k_by", "unnest", "struct_field"]
+)
+def test_list_length_excludes_element_values_after_preserving_ops(
+    op: str, validate_event: Any
+) -> None:
+    x = pl.col("x")
+    source = pl.LazyFrame({"x": [7, 3, 7], "key": [3, 4, 5]})
+    frame = source.select(x.implode(), pl.col("key").first())
+    if op == "unnest":
+        frame = frame.select(pl.struct(x).alias("s")).unnest("s")
+    elif op == "inline_reverse":
+        frame = source.select(x.implode().list.reverse())
+    else:
+        frame = frame.select(
+            x={
+                "sort": x.list.sort(),
+                "reverse": x.list.reverse(),
+                "shift": x.list.shift(1),
+                "top_k_by": x.top_k_by("key", 1),
+                "struct_field": pl.struct(x).struct.field("x"),
+            }[op]
+        )
+    query = frame.select(x.list.len())
+    assert query.collect().item() == 3
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "x")} == (
+        {"*", "key"} if op == "top_k_by" else {"*"}
+    )
+
+
+def test_validated_join_inside_shared_cache(validate_event: Any) -> None:
+    left = pl.LazyFrame({"k": [1, 2]}).lineage.add_source(name="left")
+    right = pl.LazyFrame({"k": [1, 2]}).lineage.add_source(name="right")
+    joined = left.join(right, on="k", how="left", validate="m:1").cache()
+    query = pl.concat([joined, joined]).select(pl.len())
+    assert query.collect().item() == 4
+    facet = _validated_facet(query, validate_event)
+    assert {dep["name"] for dep in facet["fields"]["len"]["inputFields"]} == {"left"}
+
+
+@pytest.mark.parametrize("kind", ["empty_strings", "shared_scan", "bytes_csv"])
+def test_join_recovery_skips_oversized_or_opaque_scan_occurrences(
+    kind: str, monkeypatch: pytest.MonkeyPatch, validate_event: Any
+) -> None:
+    if kind == "empty_strings":
+        empty = pl.DataFrame({"k": [""] * 100_000})
+        assert empty.estimated_size() == 0
+        left = empty.lazy()
+    elif kind == "shared_scan":
+        cached = pl.LazyFrame({"k": [1] * 6_000}).cache()
+        left = pl.concat([cached] * 4)
+    else:
+        left = pl.scan_csv(BytesIO(b"k\n1\n"))
+    left = left.lineage.add_source(name="left")
+    right = pl.LazyFrame({"k": [""] if kind == "empty_strings" else [1]})
+    right = right.lineage.add_source(name="right")
+    query = left.join(right, on="k", how="left", validate="m:1").select(pl.len())
+    calls = 0
+
+    def serialize_json(_ldf: Any, _writer: Any) -> None:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("over-budget join reached serialization")
+
+    monkeypatch.setattr(type(query._ldf), "serialize_json", serialize_json)
+    facet = _validated_facet(query, validate_event)
+    assert calls == 0
+    assert {dep["name"] for dep in facet["fields"]["len"]["inputFields"]} == {"left", "right"}
+
+
+@pytest.mark.parametrize("depth", [0, 200])
+def test_ipc_identity_survives_large_neighboring_scan(
+    depth: int, tmp_path: Path, validate_event: Any
+) -> None:
+    path = tmp_path / "values.ipc"
+    pl.DataFrame({"k": [1]}).write_ipc(path)
+    left = pl.LazyFrame({"k": range(40_000)}).lineage.add_source(name="left")
+    right = pl.scan_ipc(path).with_columns(v=pl.col("k"))
+    for _ in range(depth):
+        right = right.select("k", "v")
+    query = left.join(right, on="k", how="left", validate="m:1").select("v")
+    facet = _validated_facet(query, validate_event)
+    assert {(dep["name"], dep["field"]) for dep in facet["fields"]["v"]["inputFields"]} == {
+        (str(path), "k")
     }

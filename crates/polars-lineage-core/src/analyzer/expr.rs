@@ -133,10 +133,15 @@ impl<'a> Expressions<'a> {
                     ..
                 } => {
                     if *explode_mapping {
+                        presence.push(self.many(partition_by).indirect(
+                            crate::model::TransformationSubtype::Window,
+                            "window partition",
+                        ));
                         let inner = &self.window_heights[&id];
                         if inner.is_fixed() {
-                            // Each group contributes a fixed number of rows, even if
-                            // upstream operations duplicated rows inside that group.
+                            // Duplicates within a group do not change its result length.
+                            // The partition expressions below were evaluated against the
+                            // full input, so they can still depend on those duplicates.
                             height.inherits_presence = true;
                         } else {
                             height.inherits_input = true;
@@ -147,10 +152,6 @@ impl<'a> Expressions<'a> {
                                 "window ordering",
                             ));
                         }
-                        presence.push(self.many(partition_by).indirect(
-                            crate::model::TransformationSubtype::Window,
-                            "window partition",
-                        ));
                     } else {
                         height.inherits_input = true;
                     }
@@ -205,8 +206,10 @@ impl<'a> Expressions<'a> {
                     args,
                     height: behavior,
                 } => {
-                    if *behavior != FunctionHeight::Generating {
-                        pending.extend(args);
+                    if *behavior != FunctionHeight::Generating
+                        || matches!(name.as_str(), "argwhere" | "arg_where")
+                    {
+                        pending.extend(height_operands(name, args));
                     }
                     if !matches!(
                         behavior,
@@ -227,8 +230,13 @@ impl<'a> Expressions<'a> {
                 Opaque { .. } => {
                     height.inherits_input = true;
                     height.may_drop_rows = true;
+                    value_controls.push(
+                        self.get(id)
+                            .indirect(FilterEffect, "opaque expression row cardinality"),
+                    );
                 }
                 Alias { .. }
+                | Inferred { .. }
                 | BinaryExpr { .. }
                 | Cast { .. }
                 | Ternary { .. }
@@ -251,6 +259,7 @@ impl<'a> Expressions<'a> {
             ExprNode::Column(_)
             | ExprNode::Literal { .. }
             | ExprNode::Alias { .. }
+            | ExprNode::Inferred { .. }
             | ExprNode::Cast { .. }
             | ExprNode::BinaryExpr { .. }
             | ExprNode::Ternary { .. }
@@ -273,33 +282,36 @@ impl<'a> Expressions<'a> {
         &self,
         values: Provenance,
         name: &str,
-        args: &[ExprId],
+        operands: impl IntoIterator<Item = ExprId>,
         counts_duplicates: bool,
     ) -> Result<Provenance, LineageError> {
-        let height = self.projection_height(args.iter().copied())?;
-        let mut rows = height.rows(self.row_sources);
-        let controls = if counts_duplicates {
+        let height = self.projection_height(operands)?;
+        let rows = height.rows(self.row_sources);
+        let mut controls = if counts_duplicates {
             rows.all()
         } else {
-            if name == "n_unique" {
-                rows.presence = rows.presence.without_covered_row_counts(&values);
-            }
             rows.presence
         };
-        Ok(Provenance::merge([
-            values,
-            controls.indirect(Aggregation, &format!("{name} input row count")),
-        ]))
+        // These count-like outputs already expose the source row count explicitly.
+        if !matches!(name, "count" | "null_count" | "BooleanFunction.IsEmpty") {
+            controls = controls.without_covered_row_counts(&values);
+        }
+        Ok(
+            values
+                .with_control(&controls.indirect(Aggregation, &format!("{name} input row count"))),
+        )
     }
 
-    fn select_values(&self, expr: ExprId, description: &str, control: Provenance) -> Provenance {
-        let value = self.get(expr);
-        let length = value
-            .list_length
-            .as_deref()
-            .map(|length| Provenance::merge([length.clone(), control.clone()]));
-        Provenance::merge([value.direct(Transformation, description, false), control])
-            .with_list_length(length)
+    fn select_values(
+        &self,
+        expr: ExprId,
+        subtype: crate::model::TransformationSubtype,
+        description: &str,
+        control: Provenance,
+    ) -> Provenance {
+        self.get(expr)
+            .transform_values(subtype, description)
+            .with_control(&control)
     }
 
     fn children(&self, id: ExprId) -> Result<Vec<ExprId>, LineageError> {
@@ -312,6 +324,7 @@ impl<'a> Expressions<'a> {
         Ok(match expr {
             Column(_) | Literal { .. } | Len | Opaque { .. } => vec![],
             Alias { expr, .. }
+            | Inferred { expr }
             | Cast { expr, .. }
             | StructField { expr, .. }
             | Sort { expr }
@@ -354,25 +367,60 @@ impl<'a> Expressions<'a> {
             ExprNode::Literal { .. } => Provenance::default(),
             ExprNode::Len => self.row_sources.all(),
             ExprNode::Alias { expr, .. } => return Ok(Rc::clone(&self.memo[expr])),
+            ExprNode::Inferred { expr } => {
+                let mut inferred = self.get(*expr);
+                inferred.inferred = true;
+                inferred
+            }
             ExprNode::BinaryExpr { left, op, right } => {
                 self.many(&[*left, *right])
                     .direct(Transformation, op, false)
             }
             ExprNode::Cast { expr, dtype } => {
-                self.get(*expr)
-                    .direct(Transformation, &format!("cast to {dtype}"), false)
+                let value = self.get(*expr);
+                let description = format!("cast to {dtype}");
+                if dtype.starts_with("List(") || dtype.starts_with("Array(") {
+                    value.transform_struct(&description)
+                } else {
+                    value
+                        .into_list_value()
+                        .direct(Transformation, &description, false)
+                }
             }
-            ExprNode::Function { name, args, .. } => {
-                if let ("ListFunction.Length", [expr]) = (name.as_str(), args.as_slice()) {
-                    self.get(*expr)
+            ExprNode::Function { name, args, height } => {
+                let first = args.first().map(|&id| self.get(id));
+                if matches!(
+                    name.as_str(),
+                    "ListFunction.Length" | "ArrayFunction.Length"
+                ) {
+                    first
+                        .unwrap_or_default()
                         .list_length()
                         .direct(Transformation, name, false)
                 } else {
-                    let values =
+                    let length = first
+                        .as_ref()
+                        .and_then(|value| value.list_length.as_deref())
+                        .filter(|_| preserves_list_length(name))
+                        .map(|length| {
+                            if matches!(name.as_str(), "shift" | "shift_and_fill") {
+                                Provenance::merge([
+                                    length.clone(),
+                                    self.many(&args[1..]).indirect(Filter, name),
+                                ])
+                            } else {
+                                length.clone()
+                            }
+                        });
+                    let values = if length.is_some() {
+                        self.many(args)
+                    } else {
                         Provenance::merge(args.iter().map(|&arg| self.get(arg).into_list_value()))
-                            .direct(Transformation, name, is_masking(name));
-                    if name == "cum_count" {
-                        self.with_operand_height(values, name, args, true)?
+                    }
+                    .direct(Transformation, name, is_masking(name))
+                    .with_list_length(length);
+                    if *height == FunctionHeight::Preserving || name == "diff" {
+                        self.with_operand_height(values, name, args.iter().copied(), true)?
                     } else {
                         values
                     }
@@ -396,30 +444,69 @@ impl<'a> Expressions<'a> {
                 .get(*expr)
                 .struct_field(name, &format!("StructFunction.FieldByName({name})")),
             ExprNode::Agg { name, args } => {
-                let values = self.many(args).direct(Aggregation, name, is_masking(name));
                 if name == "implode" {
                     let height = self.projection_height(args.iter().copied())?;
                     let size = height
                         .rows(self.row_sources)
                         .all()
                         .indirect(None, "implode list length");
+                    let values =
+                        Provenance::merge(args.iter().map(|&arg| self.get(arg).into_list_value()))
+                            .direct(Aggregation, name, is_masking(name));
                     values.with_list_length(Some(size))
-                } else if let ("first" | "last", [expr]) = (name.as_str(), args.as_slice()) {
-                    values.with_list_length(self.get(*expr).list_length.as_deref().cloned())
-                } else if matches!(
-                    name.as_str(),
-                    "count" | "null_count" | "BooleanFunction.IsEmpty" | "n_unique"
-                ) {
-                    let counts_duplicates = matches!(name.as_str(), "count" | "null_count");
-                    self.with_operand_height(values, name, args, counts_duplicates)?
                 } else {
-                    values
+                    let operands = if matches!(name.as_str(), "quantile" | "index_of") {
+                        // The requested quantile or search value does not supply rows.
+                        &args[..args.len().min(1)]
+                    } else {
+                        args
+                    };
+                    let values = match (name.as_str(), args.as_slice()) {
+                        (
+                            "first" | "last" | "first_non_null" | "last_non_null" | "item",
+                            [expr],
+                        ) => self.select_values(*expr, Aggregation, name, Provenance::default()),
+                        _ => Provenance::merge(
+                            args.iter().map(|&arg| self.get(arg).into_list_value()),
+                        )
+                        .direct(Aggregation, name, is_masking(name)),
+                    };
+                    let counts_duplicates = !matches!(
+                        name.as_str(),
+                        "min"
+                            | "max"
+                            | "nan_min"
+                            | "nan_max"
+                            | "n_unique"
+                            | "approx_n_unique"
+                            | "first"
+                            | "last"
+                            | "first_non_null"
+                            | "last_non_null"
+                            | "BooleanFunction.Any"
+                            | "BooleanFunction.All"
+                            | "BooleanFunction.IsEmpty"
+                            | "BooleanFunction.HasNulls"
+                            | "BitwiseFunction.And"
+                            | "BitwiseFunction.Or"
+                    );
+                    self.with_operand_height(
+                        values,
+                        name,
+                        operands.iter().copied(),
+                        counts_duplicates,
+                    )?
                 }
             }
-            ExprNode::MinMaxBy { name, expr, by } => Provenance::merge([
-                self.get(*expr).direct(Aggregation, name, false),
-                self.get(*by).indirect(Sort, name),
-            ]),
+            ExprNode::MinMaxBy { name, expr, by } => {
+                let values = self.select_values(
+                    *expr,
+                    Aggregation,
+                    name,
+                    self.get(*by).indirect(Sort, name),
+                );
+                self.with_operand_height(values, name, [*expr, *by], false)?
+            }
             ExprNode::Ternary {
                 predicate,
                 truthy,
@@ -455,36 +542,44 @@ impl<'a> Expressions<'a> {
                     .map(|length| Provenance::merge([length, partition.clone(), ordering.clone()]));
 
                 if value.has_identity() {
-                    value = value.direct(Transformation, "window function", false);
+                    value = value.transform_values(Transformation, "window function");
                 }
-                Provenance::merge([value, partition, ordering]).with_list_length(length)
-            }
-            ExprNode::Sort { expr } => {
-                let value = self.get(*expr);
-                let length = value.list_length.as_deref().cloned();
                 value
-                    .direct(Transformation, "sort", false)
+                    .with_control(&Provenance::merge([partition, ordering]))
                     .with_list_length(length)
             }
-            ExprNode::SortBy { expr, by } => {
-                self.select_values(*expr, "sort by", self.many(by).indirect(Sort, "sort by"))
+            ExprNode::Sort { expr } => {
+                let values =
+                    self.select_values(*expr, Transformation, "sort", Provenance::default());
+                self.with_operand_height(values, "sort", [*expr], true)?
             }
-            ExprNode::TopKBy { expr, k, by } => Provenance::merge([
-                self.get(*expr).direct(
+            ExprNode::SortBy { expr, by } => {
+                let values = self.select_values(
+                    *expr,
                     Transformation,
-                    if by.is_empty() { "top_k" } else { "top k by" },
-                    false,
-                ),
-                self.get(*k).indirect(Filter, "top k limit"),
-                self.many(by).indirect(Sort, "top k ranking"),
-            ]),
+                    "sort by",
+                    self.many(by).indirect(Sort, "sort by"),
+                );
+                self.with_operand_height(values, "sort by", [*expr], true)?
+            }
+            ExprNode::TopKBy { expr, k, by } => self.select_values(
+                *expr,
+                Transformation,
+                if by.is_empty() { "top_k" } else { "top k by" },
+                Provenance::merge([
+                    self.get(*k).indirect(Filter, "top k limit"),
+                    self.many(by).indirect(Sort, "top k ranking"),
+                ]),
+            ),
             ExprNode::Filter { input, by } => self.select_values(
                 *input,
+                Transformation,
                 "filter values",
                 self.get(*by).indirect(Filter, "filter predicate"),
             ),
             ExprNode::Gather { expr, idx, .. } => self.select_values(
                 *expr,
+                Transformation,
                 "gather",
                 self.get(*idx).indirect(Filter, "gather indices"),
             ),
@@ -494,6 +589,7 @@ impl<'a> Expressions<'a> {
                 length,
             } => self.select_values(
                 *input,
+                Transformation,
                 "slice",
                 self.many(&[*offset, *length])
                     .indirect(Filter, "slice bounds"),
@@ -538,5 +634,50 @@ fn is_masking(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "hash" | "n_unique" | "count" | "len" | "null_count" | "approx_n_unique"
+    )
+}
+
+// Lookup tables and scalar settings do not participate in broadcasting.
+fn height_operands<'a>(name: &'a str, args: &'a [ExprId]) -> impl Iterator<Item = ExprId> + 'a {
+    args.iter()
+        .copied()
+        .enumerate()
+        .filter_map(move |(index, arg)| {
+            let broadcasts = match name {
+                "search_sorted" => index != 0,
+                "replace_strict" => index == 0 || index >= 3,
+                "replace"
+                | "shift"
+                | "shift_and_fill"
+                | "diff"
+                | "pct_change"
+                | "StringFunction.ContainsAny"
+                | "StringFunction.ReplaceMany"
+                | "StringFunction.ExtractMany"
+                | "StringFunction.FindMany" => index == 0,
+                _ => true,
+            };
+            broadcasts.then_some(arg)
+        })
+}
+
+fn preserves_list_length(name: &str) -> bool {
+    matches!(
+        name,
+        "ListFunction.Sort"
+            | "ListFunction.Reverse"
+            | "ListFunction.Diff"
+            | "ListFunction.Shift"
+            | "ListFunction.ToArray"
+            | "ArrayFunction.Sort"
+            | "ArrayFunction.Reverse"
+            | "ArrayFunction.Shift"
+            | "ArrayFunction.ToList"
+            | "reverse"
+            | "shift"
+            | "shift_and_fill"
+            | "shuffle"
+            | "set_sorted"
+            | "rechunk"
     )
 }

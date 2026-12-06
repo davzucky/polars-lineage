@@ -460,6 +460,7 @@ def test_group_by_masks_count_and_hash(event_for):
             "region": {dep("orders", "region")},
             "total": {dep("orders", "amount", "AGGREGATION")},
             "hashed": {
+                dep("orders", "*", None, kind="INDIRECT", masking=True),
                 dep("orders", "amount", "TRANSFORMATION", masking=True),
                 dep("orders", "amount", "AGGREGATION", masking=True),
             },
@@ -926,7 +927,8 @@ def test_source_destination_and_job_tags_preserve_collected_values(event_for):
                 dep(name, field, subtype)
                 for name, field in [("orders", "qty"), ("rates", "rate")]
                 for subtype in ["TRANSFORMATION", "AGGREGATION"]
-            },
+            }
+            | {effect("orders", "qty", subtype) for subtype in ["FILTER", "AGGREGATION"]},
         },
         dataset={
             effect("orders", "qty", "FILTER"),

@@ -92,7 +92,7 @@ pub(super) fn map_columns(
             }
             for field in schema {
                 if let Some(values) = children.remove(&field.name) {
-                    output.insert(field.name.clone(), Provenance::merge(values));
+                    output.insert(field.name.clone(), Provenance::merge_choices(values));
                 } else if !output.contains_key(&field.name) {
                     let mut parents = unspecified
                         .iter()

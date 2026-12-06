@@ -150,6 +150,7 @@ pub fn analyze_with_output(
             .columns
             .iter()
             .map(|(name, value)| {
+                let value = value.output_value();
                 let confidence = if value.inferred {
                     Confidence::Inferred
                 } else {

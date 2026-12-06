@@ -76,6 +76,20 @@ impl Provenance {
         self
     }
 
+    pub fn output_value(&self) -> Self {
+        let mut fields = vec![self];
+        let mut parts = vec![self.clone()];
+        while let Some(field) = fields.pop() {
+            if let Some(length) = &field.list_length {
+                parts.push(length.as_ref().clone().indirect(None, "list length"));
+            }
+            if let Some(members) = &field.members {
+                fields.extend(members.values());
+            }
+        }
+        Self::merge(parts)
+    }
+
     pub fn dependencies(&self) -> Vec<InputFieldDep> {
         let mut deps: Vec<_> = self
             .paths
@@ -104,10 +118,15 @@ impl Provenance {
             .filter(|path| path.kind == Direct)
             .map(|path| &path.source.dataset)
             .collect();
-        self.paths.retain(|path, _| {
-            path.kind != Direct
-                || path.source.field != "*"
-                || !value_datasets.contains(&path.source.dataset)
+        self.paths.retain(|path, steps| {
+            if path.kind == Direct && path.source.field == "*" {
+                return !value_datasets.contains(&path.source.dataset);
+            }
+            // A predicate inside the operand is already an indirect dependency.
+            !values
+                .paths
+                .get(path)
+                .is_some_and(|existing| steps.is_subset(existing))
         });
         self
     }
@@ -195,22 +214,49 @@ impl Provenance {
             .transform_struct(description)
     }
 
-    pub fn transform_struct(mut self, description: &str) -> Self {
+    pub fn transform_struct(self, description: &str) -> Self {
+        self.transform_values(TransformationSubtype::Transformation, description)
+    }
+
+    pub fn transform_values(mut self, subtype: TransformationSubtype, description: &str) -> Self {
         let members = self.members.take();
         let list_length = self.list_length.take();
-        let mut value = self.direct(TransformationSubtype::Transformation, description, false);
+        let mut value = self.direct(subtype.clone(), description, false);
         value.members = members.map(|fields| {
             Rc::new(
                 fields
                     .iter()
                     .map(|(name, field)| {
-                        (name.clone(), field.clone().transform_struct(description))
+                        (
+                            name.clone(),
+                            field.clone().transform_values(subtype.clone(), description),
+                        )
                     })
                     .collect(),
             )
         });
         value.list_length = list_length;
         value
+    }
+
+    pub fn with_control(mut self, control: &Self) -> Self {
+        if control.is_empty() {
+            return self;
+        }
+        let members = self.members.take();
+        let length = self.list_length.take();
+        let mut value = Self::merge([self, control.clone()]);
+        value.members = members.map(|fields| {
+            Rc::new(
+                fields
+                    .iter()
+                    .map(|(name, field)| (name.clone(), field.clone().with_control(control)))
+                    .collect(),
+            )
+        });
+        value.with_list_length(
+            length.map(|length| Self::merge([length.as_ref().clone(), control.clone()])),
+        )
     }
 
     fn apply(

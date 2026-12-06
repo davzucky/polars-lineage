@@ -113,7 +113,7 @@ impl<'py> Walker<'_, 'py> {
             stack.extend(children.into_iter().rev());
         }
         for (description, ids) in opaque {
-            self.finish_opaque(&description, &output_name, scope, ids)?;
+            self.finish_opaque(&description, &output_name, scope, ids, &mut next)?;
         }
         Ok(NamedExpr {
             output_name,
@@ -189,6 +189,7 @@ impl<'py> Walker<'_, 'py> {
         output_name: &str,
         scope: &[FieldSchema],
         ids: Vec<ExprId>,
+        next: &mut ExprId,
     ) -> PyResult<()> {
         if self.explain_plan.is_none() {
             let kwargs = PyDict::new(self.frame.py());
@@ -202,6 +203,8 @@ impl<'py> Walker<'_, 'py> {
         }
         let markers: &[&str] = match error {
             "anonymousfunction" => &[".python_udf("],
+            "binary expr" => &[".bin."],
+            "categorical expr" => &[".cat."],
             "fold" => &[".fold("],
             "cum_fold" => &[".cum_fold("],
             "reduce" => &[".reduce("],
@@ -224,10 +227,32 @@ impl<'py> Walker<'_, 'py> {
             ids.len(),
         );
         for (i, id) in ids.into_iter().enumerate() {
-            let (marker, referenced_columns) = match recovered.as_ref() {
+            let (marker, referenced_columns, display) = match recovered.as_ref() {
                 Some(operands) => operands[i].clone(),
-                None => (None, scope.iter().map(|field| field.name.clone()).collect()),
+                None => (
+                    None,
+                    scope.iter().map(|field| field.name.clone()).collect(),
+                    None,
+                ),
             };
+            if let Some(display) = display {
+                let mut nodes = Vec::new();
+                if let Some(root) = recover_builtin(&display, scope, &mut nodes, 0) {
+                    let offset = *next;
+                    *next += nodes.len();
+                    for (index, mut node) in nodes.into_iter().enumerate() {
+                        visit_children(&mut node, |child| *child += offset);
+                        self.exprs.insert(index + offset, node);
+                    }
+                    self.exprs.insert(
+                        id,
+                        ExprNode::Inferred {
+                            expr: root + offset,
+                        },
+                    );
+                    continue;
+                }
+            }
             let description = match marker {
                 Some(".list.eval(") => "opaque_udf:list.eval",
                 Some(".arr.eval(" | ".array.eval(") => "opaque_udf:arr.eval",
@@ -329,6 +354,13 @@ fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                     k: *k,
                     by: Vec::new(),
                 },
+                ("ListFunction.Diff", _) if item::<String>(&data, 2)? == "drop" => {
+                    ExprNode::Function {
+                        name: "ListFunction.Diff(drop)".into(),
+                        args,
+                        height: FunctionHeight::Elementwise,
+                    }
+                }
                 ("ArrayFunction.Explode", [expr]) => ExprNode::Explode {
                     expr: *expr,
                     preserves_rows: item::<bool>(&data, 1)? && item::<bool>(&data, 2)?,
@@ -359,6 +391,7 @@ fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                     | "arg_max"
                     | "entropy"
                     | "corr"
+                    | "cov"
                     | "StringFunction.ConcatVertical"
                     | "BitwiseFunction.And"
                     | "BitwiseFunction.Or"
@@ -414,41 +447,87 @@ fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
 fn function_height(name: &str, data: &Object<'_>) -> PyResult<FunctionHeight> {
     use FunctionHeight::*;
 
+    // The visitor emits typed built-ins, with scalar reductions and the dedicated
+    // Filter, Sort, Gather, Slice and Explode nodes handled by read_expr.
+    // Classify the exceptions to broadcasting here.
     let height = match name {
-        "degrees" | "radians" | "abs" | "negate" | "sign" | "sqrt" | "cbrt" | "exp" | "log" | "log1p" | "log10"
-            | "floor" | "ceil" | "round" | "round_sig_figs" | "clip" | "hash"
-            | "BooleanFunction.Not" | "BooleanFunction.IsNull" | "BooleanFunction.IsNotNull"
-            | "BooleanFunction.IsFinite" | "BooleanFunction.IsInfinite"
-            | "BooleanFunction.IsNan" | "BooleanFunction.IsNotNan"
-            | "sin" | "cos" | "tan" | "arcsin" | "arccos" | "arctan" | "arctan2"
-            | "sinh" | "cosh" | "tanh" | "arcsinh" | "arccosh" | "arctanh"
-            | "coalesce" | "fill_null" | "fill_nan" | "sum_horizontal" | "mean_horizontal"
-            | "min_horizontal" | "max_horizontal"
-            | "BooleanFunction.IsBetween" | "BooleanFunction.IsIn" | "BooleanFunction.IsClose"
-            | "BooleanFunction.AllHorizontal" | "BooleanFunction.AnyHorizontal"
-            | "pow" | "repeat_by" | "as_list" | "as_struct" | "to_physical" | "truncate"
-            // Plural ranges emit one list per broadcast element. Explode reads the list values.
-            | "RangeFunction.IntRanges" | "RangeFunction.DateRanges"
-            | "RangeFunction.DatetimeRanges" | "RangeFunction.TimeRanges"
-            | "RangeFunction.LinearSpaces" => Elementwise,
+        "RangeFunction.IntRange"
+        | "RangeFunction.DateRange"
+        | "RangeFunction.DatetimeRange"
+        | "RangeFunction.TimeRange"
+        | "RangeFunction.LinearSpace"
+        | "repeat"
+        | "argwhere"
+        | "arg_where" => Generating,
         "diff" if item::<String>(data, 1)? == "drop" => Changing,
-        "rechunk" | "reverse" | "shift" | "shift_and_fill" | "diff" | "pct_change"
-        | "cum_count" | "cum_sum" | "cum_prod" | "cum_min" | "cum_max" | "cum_sum_reverse"
-        | "fill_null_with_strategy" | "shuffle" | "set_sorted" | "interpolate" | "interpolate_by" | "rank"
-        | "rle_id" | "arg_sort" | "BooleanFunction.IsUnique" | "BooleanFunction.IsDuplicated"
-        | "BooleanFunction.IsFirstDistinct" | "BooleanFunction.IsLastDistinct" => Preserving,
-        "RangeFunction.IntRange" | "RangeFunction.DateRange" | "RangeFunction.DatetimeRange"
-        | "RangeFunction.TimeRange" | "RangeFunction.LinearSpace" | "repeat" => Generating,
-        "drop_nulls" | "drop_nans" | "unique" | "unique_stable" | "mode" | "value_counts"
-        | "rle" | "arg_unique" | "argwhere" | "reshape" | "gather_every" | "concat"
-        | "extend_constant" | "sample" | "hist" | "ArrayFunction.Explode" | "ListFunction.Explode" => Changing,
-        _ => match name.split_once('.') {
-            // Scalar reductions and explode are decoded before reaching this classifier.
-            Some(("EwmFunction", _)) => Preserving,
-            Some(("ArrayFunction" | "ListFunction" | "StringFunction" | "BinaryFunction"
-                | "TemporalFunction" | "BitwiseFunction" | "StructFunction", _)) => Elementwise,
-            _ => Unknown,
-        },
+        "drop_nulls"
+        | "drop_nans"
+        | "unique"
+        | "unique_stable"
+        | "mode"
+        | "value_counts"
+        | "unique_counts"
+        | "rle"
+        | "arg_unique"
+        | "reshape"
+        | "gather"
+        | "gather_every"
+        | "slice"
+        | "head"
+        | "tail"
+        | "concat"
+        | "extend_constant"
+        | "sample"
+        | "sample_n"
+        | "sample_frac"
+        | "hist"
+        | "top_k"
+        | "bottom_k"
+        | "top_k_by"
+        | "bottom_k_by"
+        | "explode"
+        | "ArrayFunction.Explode"
+        | "ListFunction.Explode" => Changing,
+        "ffi_plugin" | "Opaque" | "map_batches" | "map_elements" => Unknown,
+        "reverse"
+        | "shift"
+        | "shift_and_fill"
+        | "diff"
+        | "pct_change"
+        | "qcut"
+        | "bin_quantiles"
+        | "bin_quantiles_uniform"
+        | "bin_ranks"
+        | "bin_ranks_uniform"
+        | "bin_intervals_uniform"
+        | "search_sorted"
+        | "shuffle"
+        | "fill_null_with_strategy"
+        | "interpolate"
+        | "interpolate_by"
+        | "rank"
+        | "rle_id"
+        | "arg_sort"
+        | "peak_min"
+        | "peak_max"
+        | "BooleanFunction.IsUnique"
+        | "BooleanFunction.IsDuplicated"
+        | "BooleanFunction.IsFirstDistinct"
+        | "BooleanFunction.IsLastDistinct" => Preserving,
+        _ if [
+            "cum_",
+            "rolling_",
+            "ewm_",
+            "RollingFunction.",
+            "RollingFunctionBy.",
+            "EwmFunction.",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix)) =>
+        {
+            Preserving
+        }
+        _ => Elementwise,
     };
     Ok(height)
 }
@@ -458,6 +537,7 @@ fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut ExprId)) {
     match expr {
         Column(_) | Literal { .. } | Len | Opaque { .. } => {}
         Alias { expr, .. }
+        | Inferred { expr }
         | Cast { expr, .. }
         | StructField { expr, .. }
         | Sort { expr }
@@ -520,7 +600,7 @@ fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut ExprId)) {
     }
 }
 
-type Operand<'a> = (Option<&'a str>, Vec<String>);
+type Operand<'a> = (Option<&'a str>, Vec<String>, Option<String>);
 
 fn explained_operands<'a>(
     plan: &str,
@@ -596,7 +676,9 @@ fn explained_operands<'a>(
                 .and_then(|(_, alias)| quoted(alias).filter(|(_, end)| &alias[*end..] == ")"))
                 .map(|(name, _)| name);
             let matches = alias.as_deref().or_else(|| {
-                if output_name == "literal" && candidate.starts_with("dyn ") {
+                if candidate.starts_with("len()") {
+                    Some("len")
+                } else if output_name == "literal" && columns.is_empty() {
                     Some("literal")
                 } else {
                     columns.first().map(String::as_str)
@@ -611,14 +693,17 @@ fn explained_operands<'a>(
             }
             let mut operands = opaque_operands(candidate, markers);
             if operands.len() != count {
-                operands = vec![(None, columns); count];
+                operands = vec![(None, columns, None); count];
             }
             if let Some(existing) = &mut recovered {
-                for ((marker, columns), (new_marker, new_columns)) in
+                for ((marker, columns, display), (new_marker, new_columns, new_display)) in
                     existing.iter_mut().zip(operands)
                 {
                     if *marker != new_marker {
                         *marker = None;
+                    }
+                    if *display != new_display {
+                        *display = None;
                     }
                     columns.extend(new_columns);
                 }
@@ -628,7 +713,7 @@ fn explained_operands<'a>(
         }
     }
     if let Some(operands) = &mut recovered {
-        for (_, columns) in operands {
+        for (_, columns, _) in operands {
             columns.sort_unstable();
             columns.dedup();
         }
@@ -738,12 +823,137 @@ fn opaque_operands<'a>(expr: &str, markers: &'a [&'a str]) -> Vec<Operand<'a>> {
     calls
         .into_iter()
         .map(|(_, start, marker_pos, marker, end)| {
+            let display = end.map(|end| &expr[start..end]);
+            let recover = matches!(
+                marker,
+                ".cat." | ".bin." | ".list.eval(" | ".array.eval(" | ".arr.eval("
+            );
             (
                 Some(marker),
-                named_columns(&expr[start..end.unwrap_or(marker_pos)]),
+                named_columns(display.unwrap_or(&expr[start..marker_pos])),
+                display.filter(|_| recover).map(str::to_owned),
             )
         })
         .collect()
+}
+
+// Polars exposes these built-ins in explain(), but its visitor omits their
+// operands. Recover only displayed expressions whose operands can be identified.
+fn recover_builtin(
+    display: &str,
+    scope: &[FieldSchema],
+    nodes: &mut Vec<ExprNode>,
+    depth: usize,
+) -> Option<ExprId> {
+    if depth == 64 {
+        return None;
+    }
+    let display = display.trim();
+    let node = if display == "len()" {
+        ExprNode::Len
+    } else if let Some((name, _)) = display
+        .strip_prefix("col(")
+        .and_then(quoted)
+        .filter(|(_, end)| display.get(4 + end..) == Some(")"))
+    {
+        scope
+            .iter()
+            .any(|field| field.name == name)
+            .then_some(ExprNode::Column(name))?
+    } else if is_display_scalar(display) {
+        ExprNode::Literal {
+            value: display.into(),
+            dtype: String::new(),
+            is_series: false,
+        }
+    } else {
+        let mut nesting = 0usize;
+        let mut open = None;
+        for (position, ch) in punctuation(display) {
+            match ch {
+                '(' | '[' | '{' => {
+                    if nesting == 0 {
+                        open = (ch == '(').then_some(position);
+                    }
+                    nesting += 1;
+                }
+                ')' | ']' | '}' => nesting = nesting.checked_sub(1)?,
+                _ => {}
+            }
+        }
+        let open = open?;
+        let (receiver, method) = display[..open].rsplit_once('.')?;
+        let arguments = display[open + 1..].strip_suffix(')')?;
+        let (receiver, namespace) = receiver
+            .rsplit_once('.')
+            .filter(|(_, suffix)| matches!(*suffix, "bin" | "cat" | "list" | "arr" | "array"))
+            .map_or((receiver, ""), |(receiver, namespace)| {
+                (receiver, namespace)
+            });
+        let expr = recover_builtin(receiver, scope, nodes, depth + 1)?;
+
+        match (namespace, method, arguments) {
+            ("", "cast" | "strict_cast", dtype) => ExprNode::Cast {
+                expr,
+                dtype: dtype.into(),
+            },
+            ("", "alias", name) if quoted(name).is_some_and(|(_, end)| end == name.len()) => {
+                return Some(expr)
+            }
+            (
+                "",
+                "implode" | "first" | "last" | "min" | "max" | "sum" | "mean" | "median"
+                | "product" | "count" | "null_count" | "n_unique",
+                "",
+            ) => ExprNode::Agg {
+                name: method.into(),
+                args: vec![expr],
+            },
+            ("list" | "arr" | "array", "eval", "element().reverse()") => ExprNode::Function {
+                name: if namespace == "list" {
+                    "ListFunction.Reverse"
+                } else {
+                    "ArrayFunction.Reverse"
+                }
+                .into(),
+                args: vec![expr],
+                height: FunctionHeight::Elementwise,
+            },
+            ("bin" | "cat", _, arguments) => {
+                let mut args = vec![expr];
+                if !arguments.is_empty() {
+                    let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                    if !rest.is_empty() {
+                        return None;
+                    }
+                    for arg in parts {
+                        args.push(recover_builtin(arg, scope, nodes, depth + 1)?);
+                    }
+                }
+                ExprNode::Function {
+                    name: format!("{namespace}.{method}"),
+                    args,
+                    height: FunctionHeight::Elementwise,
+                }
+            }
+            _ => return None,
+        }
+    };
+    let id = nodes.len();
+    nodes.push(node);
+    Some(id)
+}
+
+fn is_display_scalar(display: &str) -> bool {
+    let text = display.strip_prefix('b').unwrap_or(display);
+    if quoted(text).is_some_and(|(_, end)| end == text.len()) {
+        return true;
+    }
+    let value = display
+        .strip_prefix("dyn ")
+        .and_then(|typed| typed.split_once(": "))
+        .map_or(display, |(_, value)| value);
+    matches!(value, "null" | "true" | "false") || value.parse::<f64>().is_ok()
 }
 
 fn quoted(text: &str) -> Option<(String, usize)> {

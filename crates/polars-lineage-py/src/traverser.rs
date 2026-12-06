@@ -2,6 +2,7 @@
 
 mod expr;
 mod join_validation;
+mod plan_json;
 mod scan;
 
 use self::scan::IpcScan;
@@ -110,19 +111,41 @@ struct PendingNode<'py> {
 }
 
 impl<'py> Walker<'_, 'py> {
-    fn serialized_plan(&self) -> PyResult<Value> {
-        if !self.within_serialization_budget()? {
-            return Err(PyValueError::new_err(
-                "Polars plan exceeds the serialization budget",
-            ));
+    fn visit_plan_occurrences(
+        &self,
+        root: NodeId,
+        mut visit: impl FnMut(NodeId, &PyResult<Object<'py>>, &[NodeId]) -> PyResult<bool>,
+    ) -> PyResult<bool> {
+        const MAX_PLAN_VISITS: usize = 100_000;
+
+        let mut pending = vec![(root, false)];
+        let mut visiting = BTreeSet::new();
+        let mut visits = 0;
+        while let Some((id, leaving)) = pending.pop() {
+            if leaving {
+                visiting.remove(&id);
+                continue;
+            }
+            visits += 1;
+            if visits > MAX_PLAN_VISITS || !visiting.insert(id) {
+                return Ok(false);
+            }
+            self.nt.call_method1("set_node", (id,))?;
+            let node = self.nt.call_method0("view_current_node");
+            let inputs = match &node {
+                Ok(node) if kind(node)? == "Join" => {
+                    vec![attr(node, "input_left")?, attr(node, "input_right")?]
+                }
+                _ => self.nt.call_method0("get_inputs")?.extract()?,
+            };
+            if !visit(id, &node, &inputs)? {
+                return Ok(false);
+            }
+            // The DSL serializes each occurrence, including shared subplans in caches.
+            pending.push((id, true));
+            pending.extend(inputs.into_iter().rev().map(|input| (input, false)));
         }
-        let buffer = self.nt.py().import("io")?.getattr("BytesIO")?.call0()?;
-        self.frame
-            .getattr("_ldf")?
-            .call_method1("serialize_json", (&buffer,))?;
-        let bytes = buffer.call_method0("getvalue")?;
-        serde_json::from_slice(bytes.extract()?)
-            .map_err(|error| PyValueError::new_err(error.to_string()))
+        Ok(true)
     }
 
     fn walk(&mut self, root: NodeId, registry: &Bound<'py, PyDict>) -> PyResult<()> {
@@ -709,33 +732,6 @@ impl<'py> Walker<'_, 'py> {
             schema,
         })
     }
-}
-
-fn dsl_nodes(plan: &Value) -> impl Iterator<Item = (&str, &Value)> {
-    let mut pending = vec![plan];
-    std::iter::from_fn(move || {
-        while let Some(plan) = pending.pop() {
-            let Some((kind, node)) = plan.as_object().and_then(|plan| plan.iter().next()) else {
-                continue;
-            };
-            for key in [
-                "contexts",
-                "inputs",
-                "input_right",
-                "input_left",
-                "input",
-                "dsl",
-            ] {
-                match &node[key] {
-                    Value::Array(inputs) => pending.extend(inputs.iter().rev()),
-                    input if input.is_object() => pending.push(input),
-                    _ => {}
-                }
-            }
-            return Some((kind.as_str(), node));
-        }
-        None
-    })
 }
 
 fn sink_target(value: &Value) -> (Option<String>, Option<String>) {
