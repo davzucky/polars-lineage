@@ -538,7 +538,7 @@ impl Analyzer<'_> {
                 base.and_then(|spec| spec.namespace.as_deref()),
             )
         } else {
-            self.base_destination(root)?
+            self.base_destination(root, output)?
         };
         if let Some(name) = &output.name {
             id.name.clone_from(name);
@@ -549,7 +549,11 @@ impl Analyzer<'_> {
         Ok(id)
     }
 
-    fn base_destination(&self, root: &PlanNode) -> Result<DatasetId, LineageError> {
+    fn base_destination(
+        &self,
+        root: &PlanNode,
+        output: &OutputOverrides,
+    ) -> Result<DatasetId, LineageError> {
         if let Some(spec) = &self.plan.destination {
             return Ok(dataset_spec(spec));
         }
@@ -561,15 +565,20 @@ impl Analyzer<'_> {
             return Ok(parse_dataset_uri(Some(uri), "output", None));
         }
         for candidates in [&self.sinks, &self.tagged_destinations] {
-            if candidates.len() > 1 {
+            let mut candidates = candidates.iter();
+            let Some(id) = candidates.next() else {
+                continue;
+            };
+            if candidates.any(|candidate| {
+                (output.name.is_none() && candidate.name != id.name)
+                    || (output.namespace.is_none() && candidate.namespace != id.namespace)
+            }) {
                 return Err(LineageError::InvalidNode {
                     node: self.plan.root,
                     reason: "multiple implicit destinations; supply a plan destination",
                 });
             }
-            if let Some(id) = candidates.first() {
-                return Ok(id.clone());
-            }
+            return Ok(id.clone());
         }
         Ok(parse_dataset_uri(None, "output", None))
     }

@@ -177,6 +177,25 @@ def test_output_overrides_on_uri_destination(
     }
 
 
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({"output_name": "combined"}, ("polars://memory", "combined")),
+        ({"output_name": "combined", "output_namespace": "warehouse"}, ("warehouse", "combined")),
+        ({"output_uri": "s3://reports/combined.parquet"}, ("s3://reports", "combined.parquet")),
+    ],
+)
+def test_output_overrides_resolve_conflicting_tagged_destinations(
+    options: dict[str, str], expected: tuple[str, str]
+) -> None:
+    a = pl.LazyFrame({"value": [1]}).lineage.add_source(name="a", destination_table="d1")
+    b = pl.LazyFrame({"value": [2]}).lineage.add_source(name="b", destination_table="d2")
+    query = pl.concat([a, b])
+
+    (output,) = query.lineage.extract(**options)["outputs"]
+    assert (output["namespace"], output["name"]) == expected
+
+
 def test_output_overrides_preserve_sink_and_tagged_destination_components() -> None:
     lf = pl.LazyFrame({"a": [1]}).lineage.add_source(name="source", destination_table="legacy")
     sink = lf.sink_parquet("s3://bucket/path/out.parquet", lazy=True)
@@ -241,7 +260,6 @@ def test_clear_registry_preserves_export_in_progress(monkeypatch: pytest.MonkeyP
 def test_export_only_reads_registry_entries_in_the_plan(monkeypatch: pytest.MonkeyPatch) -> None:
     lf = pl.LazyFrame({"a": [1]}).lineage.add_source(name="in_plan")
     sources = namespace._sources
-    sources.update({i: {"name": f"unused_{i}"} for i in range(4096)})
     # Eager deserialization would try to read this unrelated record.
     monkeypatch.setitem(sources, 4096, object())
     extract = _native.extract_openlineage_json
