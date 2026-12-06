@@ -1,29 +1,30 @@
+[build-system]
+requires = ["maturin>=1.8,<2.0"]
+build-backend = "maturin"
+
 [project]
 name = "polars-lineage"
-version = "0.1.7"
-description = "Extract column-level lineage from Polars LazyFrame transformations."
-readme = { file = "README.md", content-type = "text/markdown" }
-authors = [
-    { name = "David Zucker", email = "david@programmableproduction.com" }
-]
+version = "2.0.0"
+description = "Column-level lineage for Polars query plans."
+readme = "README.md"
+authors = [{ name = "David Zucker", email = "david@programmableproduction.com" }]
 requires-python = ">=3.12"
-dependencies = [
-    "polars>=1.38.1",
-    "pydantic>=2.11",
-    "pyyaml>=6.0.3",
-]
-
-[build-system]
-requires = ["uv_build>=0.10.4,<0.11.0"]
-build-backend = "uv_build"
+dependencies = ["polars>=2.0.0"]
 
 [dependency-groups]
 dev = [
-    "mypy>=1.19.1",
-    "pytest>=9.0.2",
-    "ruff>=0.15.1",
-    "types-pyyaml>=6.0.12.20250915",
+    "pytest>=9.0",
+    "ruff>=0.15",
+    "mypy>=1.19",
+    "jsonschema>=4.23",
+    "maturin>=1.8",
 ]
+
+[tool.maturin]
+manifest-path = "crates/polars-lineage-py/Cargo.toml"
+python-source = "python"
+module-name = "polars_lineage._native"
+features = ["pyo3/extension-module"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -34,10 +35,7 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "I"]
 
-[tool.ruff.lint.per-file-ignores]
-"tests/unit/test_explain_tree_extractor.py" = ["E501"]
-
 [tool.mypy]
-python_version = "3.12"
 strict = true
+mypy_path = "python"
 packages = ["polars_lineage"]

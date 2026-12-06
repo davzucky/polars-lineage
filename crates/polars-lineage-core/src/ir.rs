@@ -1,0 +1,310 @@
+//! Canonical query plan and expression arenas populated by an upstream adapter.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+pub type NodeId = usize;
+pub type ExprId = usize;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanGraph {
+    pub root: NodeId,
+    pub nodes: BTreeMap<NodeId, PlanNode>,
+    pub exprs: BTreeMap<ExprId, ExprNode>,
+    pub source_tags: BTreeMap<u128, SourceTag>,
+    pub destination: Option<DatasetSpec>,
+    pub job: Option<JobSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldSchema {
+    pub name: String,
+    pub dtype: String,
+    #[serde(default)]
+    pub children: Vec<FieldSchema>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceTag {
+    pub name: String,
+    pub uri: Option<String>,
+    pub namespace: Option<String>,
+    pub destination: Option<DatasetSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatasetSpec {
+    pub namespace: Option<String>,
+    pub name: String,
+    pub uri: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobSpec {
+    pub namespace: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedExpr {
+    pub output_name: String,
+    pub expr: ExprId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+    Semi,
+    Anti,
+    Cross,
+    AsOf,
+    IeJoin,
+    Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MapFunctionKind {
+    Unpivot {
+        index: Vec<String>,
+        on: Vec<String>,
+        variable_name: String,
+        value_name: String,
+    },
+    Explode {
+        columns: Vec<String>,
+    },
+    Unnest {
+        columns: Vec<String>,
+    },
+    Rename {
+        existing: Vec<String>,
+        new_names: Vec<String>,
+    },
+    RowIndex {
+        name: String,
+        offset: u32,
+    },
+    Rechunk,
+    Other {
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlanNode {
+    Scan {
+        paths: Vec<String>,
+        scan_type: String,
+        schema: Vec<FieldSchema>,
+        predicate: Option<NamedExpr>,
+        row_index: Option<String>,
+    },
+    DataFrameScan {
+        scan_id: usize,
+        schema: Vec<FieldSchema>,
+        projection: Option<Vec<String>>,
+        selection: Option<NamedExpr>,
+    },
+    PythonScan {
+        source_name: Option<String>,
+        schema: Vec<FieldSchema>,
+        predicate: Option<NamedExpr>,
+    },
+    Select {
+        input: NodeId,
+        exprs: Vec<NamedExpr>,
+        schema: Vec<FieldSchema>,
+    },
+    HStack {
+        input: NodeId,
+        exprs: Vec<NamedExpr>,
+        schema: Vec<FieldSchema>,
+    },
+    SimpleProjection {
+        input: NodeId,
+        columns: Vec<String>,
+        schema: Vec<FieldSchema>,
+    },
+    Filter {
+        input: NodeId,
+        predicate: NamedExpr,
+        schema: Vec<FieldSchema>,
+    },
+    Join {
+        input_left: NodeId,
+        input_right: NodeId,
+        /// For as-of joins, put the primary key before any "by" keys.
+        left_on: Vec<NamedExpr>,
+        /// For as-of joins, put the primary key before any "by" keys.
+        right_on: Vec<NamedExpr>,
+        join_type: JoinKind,
+        suffix: String,
+        predicate: Option<NamedExpr>,
+        coalesce: Option<bool>,
+        schema: Vec<FieldSchema>,
+    },
+    GroupBy {
+        input: NodeId,
+        /// Include the index and any boundary expressions materialized by
+        /// dynamic and rolling groups, even when Polars omits them from its keys.
+        keys: Vec<NamedExpr>,
+        aggs: Vec<NamedExpr>,
+        schema: Vec<FieldSchema>,
+    },
+    Union {
+        inputs: Vec<NodeId>,
+        schema: Vec<FieldSchema>,
+    },
+    HConcat {
+        inputs: Vec<NodeId>,
+        schema: Vec<FieldSchema>,
+    },
+    MergeSorted {
+        input_left: NodeId,
+        input_right: NodeId,
+        key: String,
+        schema: Vec<FieldSchema>,
+    },
+    Distinct {
+        input: NodeId,
+        subset: Option<Vec<String>>,
+        schema: Vec<FieldSchema>,
+    },
+    Sort {
+        input: NodeId,
+        by: Vec<NamedExpr>,
+        schema: Vec<FieldSchema>,
+    },
+    Slice {
+        input: NodeId,
+        offset: i64,
+        len: Option<usize>,
+        schema: Vec<FieldSchema>,
+    },
+    Cache {
+        input: NodeId,
+        cache_id: u128,
+        schema: Vec<FieldSchema>,
+    },
+    MapFunction {
+        input: NodeId,
+        function: MapFunctionKind,
+        schema: Vec<FieldSchema>,
+    },
+    Reduce {
+        input: NodeId,
+        exprs: Vec<NamedExpr>,
+        schema: Vec<FieldSchema>,
+    },
+    Sink {
+        input: NodeId,
+        target_uri: Option<String>,
+        format: Option<String>,
+        schema: Vec<FieldSchema>,
+    },
+    Opaque {
+        inputs: Vec<NodeId>,
+        description: String,
+        schema: Vec<FieldSchema>,
+    },
+}
+
+impl PlanNode {
+    /// Declared output schema, except in-memory scans which may also have a projection.
+    pub fn schema(&self) -> &[FieldSchema] {
+        match self {
+            Self::Scan { schema, .. }
+            | Self::DataFrameScan { schema, .. }
+            | Self::PythonScan { schema, .. }
+            | Self::Select { schema, .. }
+            | Self::HStack { schema, .. }
+            | Self::SimpleProjection { schema, .. }
+            | Self::Filter { schema, .. }
+            | Self::Join { schema, .. }
+            | Self::GroupBy { schema, .. }
+            | Self::Union { schema, .. }
+            | Self::HConcat { schema, .. }
+            | Self::MergeSorted { schema, .. }
+            | Self::Distinct { schema, .. }
+            | Self::Sort { schema, .. }
+            | Self::Slice { schema, .. }
+            | Self::Cache { schema, .. }
+            | Self::MapFunction { schema, .. }
+            | Self::Reduce { schema, .. }
+            | Self::Sink { schema, .. }
+            | Self::Opaque { schema, .. } => schema,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExprNode {
+    Column(String),
+    Literal {
+        value: String,
+        dtype: String,
+    },
+    Alias {
+        expr: ExprId,
+        name: String,
+    },
+    BinaryExpr {
+        left: ExprId,
+        op: String,
+        right: ExprId,
+    },
+    Cast {
+        expr: ExprId,
+        dtype: String,
+    },
+    Agg {
+        name: String,
+        args: Vec<ExprId>,
+    },
+    Ternary {
+        predicate: ExprId,
+        truthy: ExprId,
+        falsy: ExprId,
+    },
+    Window {
+        function: ExprId,
+        partition_by: Vec<ExprId>,
+        order_by: Vec<ExprId>,
+    },
+    Function {
+        name: String,
+        args: Vec<ExprId>,
+    },
+    Sort {
+        expr: ExprId,
+    },
+    SortBy {
+        expr: ExprId,
+        by: Vec<ExprId>,
+    },
+    Filter {
+        input: ExprId,
+        by: ExprId,
+    },
+    Gather {
+        expr: ExprId,
+        idx: ExprId,
+    },
+    Slice {
+        input: ExprId,
+        offset: ExprId,
+        length: ExprId,
+    },
+    Explode {
+        expr: ExprId,
+    },
+    Len,
+    Opaque {
+        description: String,
+        referenced_columns: Vec<String>,
+    },
+}

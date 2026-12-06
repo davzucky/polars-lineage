@@ -1,0 +1,809 @@
+use crate::model::{Confidence, TransformationSubtype::*, TransformationType::*};
+use crate::{analyze, LineageError};
+
+use super::*;
+
+#[test]
+fn scan_registers_each_unique_path_and_filters_without_sourcing_row_index() {
+    let out = analyze(&plan(
+        [PlanNode::Scan {
+            paths: vec![
+                "s3://bucket/z".into(),
+                "s3://bucket/a".into(),
+                "s3://bucket/z".into(),
+            ],
+            scan_type: "parquet".into(),
+            schema: schema(&["row", "value"]),
+            predicate: Some(named("predicate", 0)),
+            row_index: Some("row".into()),
+        }],
+        [col("value")],
+    ))
+    .unwrap();
+    assert_eq!(out.inputs.len(), 2);
+    assert_eq!(out.inputs[0].id.namespace, "s3://bucket");
+    assert_eq!(out.inputs[0].schema, schema(&["value"]));
+    assert_eq!(refs(deps(&out, "value")), [("a", "value"), ("z", "value")]);
+    assert!(deps(&out, "row").is_empty());
+    assert_eq!(refs(&out.dataset_lineage), [("a", "value"), ("z", "value")]);
+    assert!(has(&out.dataset_lineage[0], Indirect, Filter));
+}
+
+#[test]
+fn dataframe_projection_keeps_physical_schema_and_hidden_selection_columns() {
+    let out = analyze(&plan(
+        [PlanNode::DataFrameScan {
+            scan_id: 19,
+            schema: schema(&["a", "b", "c"]),
+            projection: Some(vec!["c".into(), "a".into()]),
+            selection: Some(named("predicate", 0)),
+        }],
+        [col("b")],
+    ))
+    .unwrap();
+    assert_eq!(out.inputs[0].id.namespace, "polars://memory");
+    assert_eq!(out.inputs[0].id.name, "dataframe_19");
+    assert_eq!(out.inputs[0].schema, schema(&["a", "b", "c"]));
+    assert_eq!(out.output.schema, schema(&["c", "a"]));
+    assert_eq!(refs(&out.dataset_lineage), [("dataframe_19", "b")]);
+}
+
+#[test]
+fn python_scan_supports_named_and_unnamed_inputs() {
+    for (name, expected) in [(Some("connector".into()), "connector"), (None, "scan_0")] {
+        let out = analyze(&plan(
+            [PlanNode::PythonScan {
+                source_name: name,
+                schema: schema(&["a"]),
+                predicate: Some(named("predicate", 0)),
+            }],
+            [col("a")],
+        ))
+        .unwrap();
+        assert_eq!(out.inputs[0].id.namespace, "polars://python");
+        assert_eq!(out.inputs[0].id.name, expected);
+        assert!(has(&out.dataset_lineage[0], Indirect, Filter));
+    }
+}
+
+#[test]
+fn hstack_uses_original_scope_then_projection_and_slice_are_passthrough() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["a", "b"]),
+            PlanNode::HStack {
+                input: 0,
+                exprs: vec![named("a", 1), named("copy", 0)],
+                schema: schema(&["a", "b", "copy"]),
+            },
+            PlanNode::SimpleProjection {
+                input: 1,
+                columns: vec!["copy".into(), "a".into()],
+                schema: schema(&["copy", "a"]),
+            },
+            PlanNode::Slice {
+                input: 2,
+                offset: -3,
+                len: Some(3),
+                schema: schema(&["copy", "a"]),
+            },
+        ],
+        [col("a"), col("b")],
+    ))
+    .unwrap();
+    assert_eq!(refs(deps(&out, "a")), [("dataframe_0", "b")]);
+    assert_eq!(refs(deps(&out, "copy")), [("dataframe_0", "a")]);
+    assert_eq!(out.fields.len(), 2);
+    assert!(out.dataset_lineage.is_empty());
+}
+
+#[test]
+fn reduce_does_not_keep_other_input_columns() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["a", "b"]),
+            PlanNode::Reduce {
+                input: 0,
+                exprs: vec![named("total", 1)],
+                schema: schema(&["total"]),
+            },
+        ],
+        [
+            col("a"),
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![0],
+            },
+        ],
+    ))
+    .unwrap();
+    assert_eq!(out.fields.len(), 1);
+    assert!(has(&deps(&out, "total")[0], Direct, Aggregation));
+}
+
+#[test]
+fn filter_sort_distinct_keep_separate_dataset_roles_after_projection() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["a", "b"]),
+            PlanNode::Filter {
+                input: 0,
+                predicate: named("predicate", 0),
+                schema: schema(&["a", "b"]),
+            },
+            PlanNode::Sort {
+                input: 1,
+                by: vec![named("key", 0)],
+                schema: schema(&["a", "b"]),
+            },
+            PlanNode::Distinct {
+                input: 2,
+                subset: Some(vec!["b".into()]),
+                schema: schema(&["a", "b"]),
+            },
+            PlanNode::Select {
+                input: 3,
+                exprs: vec![named("b", 1)],
+                schema: schema(&["b"]),
+            },
+        ],
+        [col("a"), col("b")],
+    ))
+    .unwrap();
+    assert_eq!(
+        refs(&out.dataset_lineage),
+        [("dataframe_0", "a"), ("dataframe_0", "b")]
+    );
+    assert!(has(&out.dataset_lineage[0], Indirect, Filter));
+    assert!(has(&out.dataset_lineage[0], Indirect, Sort));
+    assert!(has(&out.dataset_lineage[1], Indirect, Filter));
+    assert!(has(&deps(&out, "b")[0], Direct, Identity));
+}
+
+#[test]
+fn distinct_without_subset_depends_on_all_columns() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["a", "b"]),
+            PlanNode::Distinct {
+                input: 0,
+                subset: None,
+                schema: schema(&["a", "b"]),
+            },
+        ],
+        [],
+    ))
+    .unwrap();
+    assert_eq!(
+        refs(&out.dataset_lineage),
+        [("dataframe_0", "a"), ("dataframe_0", "b")]
+    );
+    assert!(out.dataset_lineage.iter().all(|d| has(d, Indirect, Filter)));
+}
+
+#[test]
+fn group_by_keeps_direct_keys_and_aggregations_and_indirect_grouping() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["a", "b", "c"]),
+            PlanNode::GroupBy {
+                input: 0,
+                keys: vec![named("a", 0), named("computed", 3)],
+                aggs: vec![named("sum", 4)],
+                schema: schema(&["a", "computed", "sum"]),
+            },
+        ],
+        [
+            col("a"),
+            col("b"),
+            col("c"),
+            ExprNode::Cast {
+                expr: 1,
+                dtype: "Int32".into(),
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![2],
+            },
+        ],
+    ))
+    .unwrap();
+    assert!(has(&deps(&out, "a")[0], Direct, Identity));
+    assert!(has(&deps(&out, "computed")[0], Direct, Transformation));
+    assert!(has(&deps(&out, "sum")[0], Direct, Aggregation));
+    assert_eq!(
+        refs(&out.dataset_lineage),
+        [("dataframe_0", "a"), ("dataframe_0", "b")]
+    );
+    assert!(out
+        .dataset_lineage
+        .iter()
+        .all(|dep| has(dep, Indirect, GroupBy)));
+}
+
+#[test]
+fn diagonal_union_merges_common_fields_and_keeps_branch_specific_fields() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["a", "b"]),
+            memory(1, &["a", "c"]),
+            PlanNode::Union {
+                inputs: vec![1, 0],
+                schema: schema(&["a", "b", "c"]),
+            },
+        ],
+        [],
+    ))
+    .unwrap();
+    assert_eq!(
+        refs(deps(&out, "a")),
+        [("dataframe_0", "a"), ("dataframe_1", "a")]
+    );
+    assert_eq!(refs(deps(&out, "b")), [("dataframe_0", "b")]);
+    assert_eq!(refs(deps(&out, "c")), [("dataframe_1", "c")]);
+}
+
+#[test]
+fn horizontal_concat_maps_columns_and_rejects_ambiguous_names() {
+    let mut graph = plan(
+        [
+            memory(0, &["a"]),
+            memory(1, &["b"]),
+            PlanNode::HConcat {
+                inputs: vec![1, 0],
+                schema: schema(&["b", "a"]),
+            },
+        ],
+        [],
+    );
+    let out = analyze(&graph).unwrap();
+    assert_eq!(refs(deps(&out, "a")), [("dataframe_0", "a")]);
+    assert_eq!(refs(deps(&out, "b")), [("dataframe_1", "b")]);
+    graph.nodes.insert(1, memory(1, &["a", "b"]));
+    assert_eq!(
+        analyze(&graph),
+        Err(LineageError::AmbiguousColumn {
+            node: 2,
+            column: "a".into()
+        })
+    );
+}
+
+#[test]
+fn merge_sorted_tracks_both_key_sources_and_both_value_sources() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["a", "b"]),
+            memory(1, &["a", "b"]),
+            PlanNode::MergeSorted {
+                input_left: 0,
+                input_right: 1,
+                key: "a".into(),
+                schema: schema(&["a", "b"]),
+            },
+        ],
+        [],
+    ))
+    .unwrap();
+    assert_eq!(
+        refs(deps(&out, "b")),
+        [("dataframe_0", "b"), ("dataframe_1", "b")]
+    );
+    assert_eq!(
+        refs(&out.dataset_lineage),
+        [("dataframe_0", "a"), ("dataframe_1", "a")]
+    );
+    assert!(out
+        .dataset_lineage
+        .iter()
+        .all(|dep| has(dep, Indirect, Sort)));
+}
+
+fn tag() -> SourceTag {
+    SourceTag {
+        name: "fallback".into(),
+        uri: Some("postgres://db/app.public.orders".into()),
+        namespace: Some("warehouse".into()),
+        destination: Some(DatasetSpec {
+            namespace: Some("tag".into()),
+            name: "implicit".into(),
+            uri: None,
+        }),
+    }
+}
+
+#[test]
+fn tagged_cache_is_a_leaf_even_with_a_cycle_under_it() {
+    let mut graph = plan(
+        [PlanNode::Cache {
+            input: 0,
+            cache_id: u128::MAX,
+            schema: schema(&["a"]),
+        }],
+        [],
+    );
+    assert_eq!(analyze(&graph), Err(LineageError::PlanCycle(0)));
+    graph.source_tags.insert(u128::MAX, tag());
+    let out = analyze(&graph).unwrap();
+    assert_eq!(out.inputs.len(), 1);
+    assert_eq!(out.inputs[0].id.namespace, "warehouse");
+    assert_eq!(refs(deps(&out, "a")), [("app.public.orders", "a")]);
+    assert_eq!(out.output.id.name, "implicit");
+    assert_eq!(out.output.id.namespace, "tag");
+
+    let json = serde_json::to_string(&graph).unwrap();
+    assert_eq!(serde_json::from_str::<PlanGraph>(&json).unwrap(), graph);
+}
+
+#[test]
+fn untagged_caches_share_provenance_across_a_deep_diamond() {
+    let mut graph = plan(
+        [
+            memory(0, &["a"]),
+            PlanNode::Filter {
+                input: 0,
+                predicate: named("a", 0),
+                schema: schema(&["a"]),
+            },
+            PlanNode::Cache {
+                input: 1,
+                cache_id: 2,
+                schema: schema(&["a"]),
+            },
+        ],
+        [col("a")],
+    );
+    for id in 3..36 {
+        graph.nodes.insert(
+            id,
+            PlanNode::Union {
+                inputs: vec![id - 1, id - 1],
+                schema: schema(&["a"]),
+            },
+        );
+        graph.root = id;
+    }
+    let out = analyze(&graph).unwrap();
+    assert_eq!(out.inputs.len(), 1);
+    assert_eq!(refs(deps(&out, "a")), [("dataframe_0", "a")]);
+    assert_eq!(out.dataset_lineage.len(), 1);
+    assert_eq!(out.dataset_lineage[0].transformations.len(), 1);
+}
+
+#[test]
+fn unreachable_bad_nodes_are_ignored_and_missing_reachable_nodes_fail() {
+    let mut graph = plan([memory(0, &["a"])], []);
+    graph.nodes.insert(
+        2,
+        PlanNode::Cache {
+            input: 1,
+            cache_id: 0,
+            schema: schema(&["a"]),
+        },
+    );
+    assert!(analyze(&graph).is_ok());
+    graph.root = 2;
+    assert_eq!(analyze(&graph), Err(LineageError::MissingNode(1)));
+}
+
+fn map(function: MapFunctionKind, names: &[&str]) -> PlanNode {
+    PlanNode::MapFunction {
+        input: 0,
+        function,
+        schema: schema(names),
+    }
+}
+
+#[test]
+fn unpivot_maps_keys_values_and_variable_names() {
+    for on in [vec!["a".into(), "b".into()], vec![]] {
+        let out = analyze(&plan(
+            [
+                memory(0, &["id", "a", "b"]),
+                map(
+                    MapFunctionKind::Unpivot {
+                        index: vec!["id".into()],
+                        on,
+                        variable_name: "variable".into(),
+                        value_name: "value".into(),
+                    },
+                    &["id", "variable", "value"],
+                ),
+            ],
+            [],
+        ))
+        .unwrap();
+        assert!(has(&deps(&out, "id")[0], Direct, Identity));
+        for (name, kind) in [("variable", Indirect), ("value", Direct)] {
+            assert_eq!(
+                refs(deps(&out, name)),
+                [("dataframe_0", "a"), ("dataframe_0", "b")]
+            );
+            assert!(deps(&out, name)
+                .iter()
+                .all(|dep| has(dep, kind, Transformation)));
+        }
+    }
+}
+
+#[test]
+fn explode_transforms_only_exploded_columns() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["a", "b"]),
+            map(
+                MapFunctionKind::Explode {
+                    columns: vec!["a".into()],
+                },
+                &["a", "b"],
+            ),
+        ],
+        [],
+    ))
+    .unwrap();
+    assert!(has(&deps(&out, "a")[0], Direct, Transformation));
+    assert!(has(&deps(&out, "b")[0], Direct, Identity));
+}
+
+#[test]
+fn unnest_maps_each_field_to_its_own_struct() {
+    let mut fields = schema(&["struct_a", "struct_b", "keep"]);
+    fields[0].children = schema(&["child_a"]);
+    fields[1].children = schema(&["child_b"]);
+    let out = analyze(&plan(
+        [
+            PlanNode::DataFrameScan {
+                scan_id: 0,
+                schema: fields,
+                projection: None,
+                selection: None,
+            },
+            map(
+                MapFunctionKind::Unnest {
+                    columns: vec!["struct_a".into(), "struct_b".into()],
+                },
+                &["child_a", "child_b", "keep"],
+            ),
+        ],
+        [],
+    ))
+    .unwrap();
+    assert_eq!(refs(deps(&out, "child_a")), [("dataframe_0", "struct_a")]);
+    assert_eq!(refs(deps(&out, "child_b")), [("dataframe_0", "struct_b")]);
+    assert!(has(&deps(&out, "child_a")[0], Direct, Transformation));
+    assert!(has(&deps(&out, "keep")[0], Direct, Identity));
+}
+
+#[test]
+fn unnest_without_child_schema_infers_provenance() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["struct"]),
+            map(
+                MapFunctionKind::Unnest {
+                    columns: vec!["struct".into()],
+                },
+                &["child"],
+            ),
+        ],
+        [],
+    ))
+    .unwrap();
+    assert_eq!(refs(deps(&out, "child")), [("dataframe_0", "struct")]);
+    assert_eq!(out.fields["child"].confidence, Confidence::Inferred);
+}
+
+#[test]
+fn rename_can_swap_names_without_clobbering_provenance() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["a", "b", "c"]),
+            map(
+                MapFunctionKind::Rename {
+                    existing: vec!["a".into(), "b".into()],
+                    new_names: vec!["b".into(), "a".into()],
+                },
+                &["b", "a", "c"],
+            ),
+        ],
+        [],
+    ))
+    .unwrap();
+    assert_eq!(refs(deps(&out, "a")), [("dataframe_0", "b")]);
+    assert_eq!(refs(deps(&out, "b")), [("dataframe_0", "a")]);
+    assert!(has(&deps(&out, "b")[0], Direct, Identity));
+}
+
+#[test]
+fn row_index_is_generated_and_rechunk_keeps_input_values() {
+    let mut rechunk = map(MapFunctionKind::Rechunk, &["row", "a"]);
+    let PlanNode::MapFunction { input, .. } = &mut rechunk else {
+        unreachable!()
+    };
+    *input = 1;
+    let out = analyze(&plan(
+        [
+            memory(0, &["a"]),
+            map(
+                MapFunctionKind::RowIndex {
+                    name: "row".into(),
+                    offset: 4,
+                },
+                &["row", "a"],
+            ),
+            rechunk,
+        ],
+        [],
+    ))
+    .unwrap();
+    assert!(deps(&out, "row").is_empty());
+    assert!(has(&deps(&out, "a")[0], Direct, Identity));
+}
+
+#[test]
+fn opaque_node_matches_existing_columns_and_infers_all_sources_for_new_fields() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["a", "b"]),
+            memory(1, &["a", "c"]),
+            PlanNode::Opaque {
+                inputs: vec![0, 1],
+                description: "my UDF".into(),
+                schema: schema(&["a", "new"]),
+            },
+        ],
+        [],
+    ))
+    .unwrap();
+    assert_eq!(
+        refs(deps(&out, "a")),
+        [("dataframe_0", "a"), ("dataframe_1", "a")]
+    );
+    assert_eq!(
+        refs(deps(&out, "new")),
+        [
+            ("dataframe_0", "a"),
+            ("dataframe_0", "b"),
+            ("dataframe_1", "a"),
+            ("dataframe_1", "c"),
+        ]
+    );
+    for name in ["a", "new"] {
+        assert_eq!(out.fields[name].confidence, Confidence::Inferred);
+        assert!(deps(&out, name).iter().all(|dep| {
+            has(dep, Direct, Transformation)
+                && dep.transformations[0].description == "inferred: my UDF"
+        }));
+    }
+}
+
+#[test]
+fn unknown_map_uses_opaque_inference() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["original"]),
+            map(MapFunctionKind::Other { name: "udf".into() }, &["new"]),
+        ],
+        [],
+    ))
+    .unwrap();
+    assert_eq!(out.fields["new"].confidence, Confidence::Inferred);
+    assert_eq!(refs(deps(&out, "new")), [("dataframe_0", "original")]);
+}
+
+#[test]
+fn sink_sets_output_and_explicit_destination_overrides_it() {
+    let mut graph = plan(
+        [
+            memory(0, &["a"]),
+            PlanNode::Sink {
+                input: 0,
+                target_uri: Some("gs://out/a.parquet".into()),
+                format: Some("Parquet".into()),
+                schema: schema(&["a"]),
+            },
+        ],
+        [],
+    );
+    let out = analyze(&graph).unwrap();
+    assert_eq!(out.output.id.namespace, "gs://out");
+    assert_eq!(out.output.id.name, "a.parquet");
+    assert_eq!(out.job.namespace, out.output.id.namespace);
+    assert_eq!(out.job.name, out.output.id.name);
+    graph.destination = Some(DatasetSpec {
+        namespace: Some("custom".into()),
+        name: "output".into(),
+        uri: None,
+    });
+    graph.job = Some(JobSpec {
+        namespace: "jobs".into(),
+        name: "daily".into(),
+    });
+    let out = analyze(&graph).unwrap();
+    assert_eq!(out.output.id.namespace, "custom");
+    assert_eq!(out.output.id.name, "output");
+    assert_eq!(out.job.name, "daily");
+    assert!(has(&deps(&out, "a")[0], Direct, Identity));
+}
+
+#[test]
+fn union_keeps_identity_when_another_branch_masks_the_same_source() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["ssn"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("ssn", 1)],
+                schema: schema(&["ssn"]),
+            },
+            PlanNode::Union {
+                inputs: vec![0, 1],
+                schema: schema(&["ssn"]),
+            },
+        ],
+        [
+            col("ssn"),
+            ExprNode::Function {
+                name: "hash".into(),
+                args: vec![0],
+            },
+        ],
+    ))
+    .unwrap();
+    let dep = &deps(&out, "ssn")[0];
+    assert!(dep
+        .transformations
+        .iter()
+        .any(|t| t.subtype == Identity && !t.masking));
+    assert!(dep
+        .transformations
+        .iter()
+        .any(|t| t.subtype == Transformation && t.masking));
+}
+
+#[test]
+fn control_paths_keep_masking_through_a_later_dataset_effect() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["a", "b"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("filtered", 3)],
+                schema: schema(&["filtered"]),
+            },
+            PlanNode::Sort {
+                input: 1,
+                by: vec![named("filtered", 4)],
+                schema: schema(&["filtered"]),
+            },
+        ],
+        [
+            col("a"),
+            col("b"),
+            ExprNode::Function {
+                name: "hash".into(),
+                args: vec![1],
+            },
+            ExprNode::Filter { input: 0, by: 2 },
+            col("filtered"),
+        ],
+    ))
+    .unwrap();
+    let masked = &out.dataset_lineage[1];
+    assert_eq!(masked.field, "b");
+    assert!(masked
+        .transformations
+        .iter()
+        .all(|step| step.r#type == Indirect && step.masking));
+    assert!(has(masked, Indirect, Filter));
+    assert!(has(masked, Indirect, Sort));
+}
+
+#[test]
+fn unnest_of_a_generated_struct_can_have_inferred_empty_fields() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["a"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("struct", 0)],
+                schema: schema(&["struct"]),
+            },
+            PlanNode::MapFunction {
+                input: 1,
+                function: MapFunctionKind::Unnest {
+                    columns: vec!["struct".into()],
+                },
+                schema: schema(&["child"]),
+            },
+        ],
+        [literal()],
+    ))
+    .unwrap();
+    assert!(deps(&out, "child").is_empty());
+    assert_eq!(out.fields["child"].confidence, Confidence::Inferred);
+}
+
+#[test]
+fn materialized_dynamic_boundaries_resolve_to_the_grouping_index() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["time", "value"]),
+            PlanNode::GroupBy {
+                input: 0,
+                keys: vec![
+                    named("time", 0),
+                    named("_lower_boundary", 2),
+                    named("_upper_boundary", 3),
+                ],
+                aggs: vec![named("sum", 4)],
+                schema: schema(&["time", "_lower_boundary", "_upper_boundary", "sum"]),
+            },
+        ],
+        [
+            col("time"),
+            col("value"),
+            ExprNode::Function {
+                name: "lower boundary".into(),
+                args: vec![0],
+            },
+            ExprNode::Function {
+                name: "upper boundary".into(),
+                args: vec![0],
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![1],
+            },
+        ],
+    ))
+    .unwrap();
+    assert!(has(&deps(&out, "time")[0], Direct, Identity));
+    assert_eq!(
+        refs(deps(&out, "_upper_boundary")),
+        [("dataframe_0", "time")]
+    );
+    assert!(has(
+        &deps(&out, "_lower_boundary")[0],
+        Direct,
+        Transformation
+    ));
+    assert_eq!(refs(&out.dataset_lineage), [("dataframe_0", "time")]);
+    assert!(has(&out.dataset_lineage[0], Indirect, GroupBy));
+}
+
+#[test]
+fn deep_plan_and_expression_chains_do_not_use_the_thread_stack() {
+    let depth = 2048;
+    let mut graph = plan([memory(0, &["a"])], [col("a")]);
+    for id in 1..depth {
+        graph.nodes.insert(
+            id,
+            PlanNode::Slice {
+                input: id - 1,
+                offset: 0,
+                len: Some(5),
+                schema: schema(&["a"]),
+            },
+        );
+        graph.exprs.insert(
+            id,
+            ExprNode::Alias {
+                expr: id - 1,
+                name: "a".into(),
+            },
+        );
+    }
+    graph.root = depth;
+    graph.nodes.insert(
+        depth,
+        PlanNode::Select {
+            input: depth - 1,
+            exprs: vec![named("a", depth - 1)],
+            schema: schema(&["a"]),
+        },
+    );
+    let result = analyze(&graph).unwrap();
+    assert_eq!(refs(deps(&result, "a")), [("dataframe_0", "a")]);
+    assert!(has(&deps(&result, "a")[0], Direct, Identity));
+}

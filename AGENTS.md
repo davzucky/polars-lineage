@@ -1,50 +1,19 @@
 # AGENTS
 
-Guidance for coding agents working in this repository.
+`polars-lineage` extracts column-level lineage from Polars plans and emits
+OpenLineage events and facets.
 
-## Project Overview
-
-- Project: `polars-lineage`
-- Purpose: Extract column-level lineage from Polars `LazyFrame` plans and emit OpenMetadata-shaped JSON payloads.
-- Package manager and task runner: `uv`
-- Test style: TDD (`red -> green -> refactor`), small incremental changes.
-
-## Core Rules
+## Core rules
 
 - Create a GitHub issue before starting a feature-sized change.
 - Prefer small commits and push frequently.
 - Run a review pass (sub-agent or equivalent) for non-trivial diffs.
-- Keep outputs deterministic (sorted, stable JSON shape/order).
+- Keep exports deterministic. Sort datasets and dependencies by identity and
+  preserve field order in dataset schema facets.
+- Use test-driven development for behavior changes.
 
-## Local Commands
+## Testing
 
-- Install/sync dependencies: `uv sync --dev`
-- Run tests: `uv run pytest`
-- Lint: `uv run ruff check .`
-- Type check: `uv run mypy`
-- Build package: `uv build`
-
-## Public API First
-
-Prefer validating behavior through the metadata-on-LazyFrame API when possible:
-
-- `import polars_lineage` (registers `LazyFrame.lineage`)
-- `lazyframe.lineage.add_source(name="...", uri="...")`
-- `lazyframe.lineage.extract()`
-
-## CLI Notes
-
-- CLI is currently removed in this PoC.
-
-## Join/Plan Constraints
-
-- Join plans require explicit `left` and `right` keys in `mapping.sources`.
-- Multiple joins in one parsed plan are currently rejected.
-- Ambiguous non-join overlapping columns are rejected with clear errors.
-
-## Directory Map
-
-- `src/polars_lineage/` - runtime package
-- `tests/unit/` - unit tests
-- `tests/e2e/` - end-to-end tests
-- `docs/` - design and implementation notes
+Use the commands in [README.md](README.md). Add Rust behavior tests through
+`polars_lineage_core::analyze` or the public exporters. The PyO3 crate adapts the
+Python package to the core. Keep the core independent of Python.

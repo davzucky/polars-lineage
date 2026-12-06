@@ -112,6 +112,9 @@ jobs:
       - name: Setup uv
         uses: astral-sh/setup-uv@v6
 
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -133,7 +136,7 @@ jobs:
         run: uv run pytest
 
       - name: Build
-        run: uv build
+        run: uv run maturin build --release --sdist --compatibility pypi --locked --out dist
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -193,7 +196,13 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
 
-      - name: Bump pyproject version
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Bump package versions and refresh lockfiles
         shell: bash
         run: |
           NEXT_VERSION="${{ needs.validate.outputs.next_version }}"
@@ -202,19 +211,19 @@ jobs:
           import re
           from pathlib import Path
 
-          path = Path("pyproject.toml")
-          text = path.read_text(encoding="utf-8")
           next_version = os.environ["NEXT_VERSION"]
-          updated, count = re.subn(
-              r'(?m)^version = "[^"]+"$',
-              f'version = "{next_version}"',
-              text,
-              count=1,
-          )
-          if count != 1:
-              raise SystemExit("Could not update project version in pyproject.toml")
-          path.write_text(updated, encoding="utf-8")
+          for path in map(Path, ("pyproject.toml", "Cargo.toml")):
+              updated, count = re.subn(
+                  r'(?m)^version = "[^"]+"$',
+                  f'version = "{next_version}"',
+                  path.read_text(encoding="utf-8"),
+              )
+              if count != 1:
+                  raise SystemExit(f"Expected exactly one version field in {path}")
+              path.write_text(updated, encoding="utf-8")
           PY
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo update --workspace
+          uv lock
 
       - name: Commit and push version bump
         shell: bash
@@ -225,7 +234,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add pyproject.toml
+          git add Cargo.toml Cargo.lock pyproject.toml uv.lock
           if git diff --cached --quiet; then
             echo "No changes to commit"
             exit 0
