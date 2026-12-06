@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 from jsonschema import Draft202012Validator, FormatChecker
+from polars_lineage.namespace import clear_registry
 from referencing import Registry, Resource
 
 SCHEMA_DIR = Path(__file__).parent / "schemas"
@@ -51,6 +52,13 @@ def assert_valid_openlineage_event(event: dict[str, Any]) -> None:
         _validate(dataset["facets"]["schema"], SCHEMA_FACET, "_schemaURL")
     for dataset in event["outputs"]:
         _validate(dataset["facets"]["columnLineage"], COLUMN_FACET, "_schemaURL")
+
+
+@pytest.fixture(autouse=True)
+def isolate_source_registry():
+    clear_registry()
+    yield
+    clear_registry()
 
 
 @pytest.fixture(scope="session")

@@ -34,3 +34,17 @@ def test_offline_validation_checks_event_and_each_facet(validate_event, malforme
         facet["fields"]["value"]["inputFields"][0]["transformations"][0]["masking"] = "false"
     with pytest.raises(ValidationError):
         validate_event(invalid)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("producer", "invalid uri"), ("eventTime", "2026-01-01T25:00:00Z")]
+)
+def test_offline_validation_rejects_malformed_formats(validate_event, field, value) -> None:
+    event = extract(pl.LazyFrame({"value": [1]}))
+    event[field] = value
+
+    with pytest.raises(ValidationError) as error:
+        validate_event(event)
+
+    assert error.value.validator == "format"
+    assert list(error.value.path) == [field]
