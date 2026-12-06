@@ -2,12 +2,14 @@ mod traverser;
 
 use std::collections::BTreeMap;
 
-use polars_lineage_core::ir::{DatasetSpec, SourceTag};
+use polars_lineage_core::analyzer::analyze_with_output;
+use polars_lineage_core::ir::{DatasetSpec, OutputOverrides};
 use polars_lineage_core::model::LineageResult;
 use polars_lineage_core::openlineage::{EventType, OpenLineageOptions};
-use polars_lineage_core::{analyze, export, openlineage};
+use polars_lineage_core::{export, openlineage};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 use url::Url;
 
 #[derive(FromPyObject)]
@@ -28,18 +30,6 @@ impl From<Destination> for DatasetSpec {
             namespace: spec.namespace,
         }
     }
-}
-
-#[derive(FromPyObject)]
-#[pyo3(from_item_all)]
-struct Source {
-    name: String,
-    #[pyo3(default)]
-    uri: Option<String>,
-    #[pyo3(default)]
-    namespace: Option<String>,
-    #[pyo3(default)]
-    destination: Option<Destination>,
 }
 
 type StringOptions = BTreeMap<String, Option<String>>;
@@ -83,29 +73,27 @@ fn producer_url(producer: &str) -> PyResult<Url> {
 
 fn lineage(
     traverser: &Bound<'_, PyAny>,
-    source_tags: BTreeMap<u128, Source>,
+    source_tags: &Bound<'_, PyDict>,
     destination: Option<Destination>,
     job: Option<StringOptions>,
     explain_plan: Option<String>,
+    output: Option<StringOptions>,
 ) -> PyResult<LineageResult> {
-    let tags = source_tags
-        .into_iter()
-        .map(|(id, source)| {
-            (
-                id,
-                SourceTag {
-                    name: source.name,
-                    uri: source.uri,
-                    namespace: source.namespace,
-                    destination: source.destination.map(Into::into),
-                },
-            )
-        })
-        .collect();
-    let plan = traverser::graph(traverser, tags, destination.map(Into::into), explain_plan)?;
+    let mut output = output.unwrap_or_default();
+    let output = OutputOverrides {
+        name: output.remove("name").flatten(),
+        uri: output.remove("uri").flatten(),
+        namespace: output.remove("namespace").flatten(),
+    };
+    let plan = traverser::graph(
+        traverser,
+        source_tags,
+        destination.map(Into::into),
+        explain_plan,
+    )?;
     traverser.py().detach(|| {
-        let mut result =
-            analyze(&plan).map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let mut result = analyze_with_output(&plan, &output)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
         if let Some(mut job) = job {
             if let Some(namespace) = job.remove("namespace").flatten() {
                 result.job.namespace = namespace;
@@ -124,49 +112,66 @@ fn core_version() -> &'static str {
 }
 
 #[pyfunction]
-#[pyo3(signature = (traverser, source_tags, destination=None, job=None, options=None, explain_plan=None))]
+#[pyo3(signature = (traverser, source_tags, destination=None, job=None, options=None, explain_plan=None, *, output=None))]
 fn extract_openlineage_json(
     traverser: &Bound<'_, PyAny>,
-    source_tags: BTreeMap<u128, Source>,
+    source_tags: &Bound<'_, PyDict>,
     destination: Option<Destination>,
     job: Option<StringOptions>,
     options: Option<StringOptions>,
     explain_plan: Option<String>,
+    output: Option<StringOptions>,
 ) -> PyResult<String> {
     let resolved = options
         .map(resolve_options)
         .transpose()?
         .unwrap_or_default();
-    let result = lineage(traverser, source_tags, destination, job, explain_plan)?;
+    let result = lineage(
+        traverser,
+        source_tags,
+        destination,
+        job,
+        explain_plan,
+        output,
+    )?;
     Ok(openlineage::to_run_event(&result, &resolved).to_string())
 }
 
 #[pyfunction]
-#[pyo3(signature = (traverser, source_tags, destination=None, job=None, producer=None, explain_plan=None))]
+#[pyo3(signature = (traverser, source_tags, destination=None, job=None, producer=None, explain_plan=None, *, output=None))]
 fn extract_column_lineage_facet_json(
     traverser: &Bound<'_, PyAny>,
-    source_tags: BTreeMap<u128, Source>,
+    source_tags: &Bound<'_, PyDict>,
     destination: Option<Destination>,
     job: Option<StringOptions>,
     producer: Option<&str>,
     explain_plan: Option<String>,
+    output: Option<StringOptions>,
 ) -> PyResult<String> {
     let producer = producer
         .map(producer_url)
         .transpose()?
         .unwrap_or_else(|| OpenLineageOptions::default().producer);
-    let result = lineage(traverser, source_tags, destination, job, explain_plan)?;
+    let result = lineage(
+        traverser,
+        source_tags,
+        destination,
+        job,
+        explain_plan,
+        output,
+    )?;
     Ok(openlineage::to_column_lineage_facet(&result, producer.as_str()).to_string())
 }
 
 #[pyfunction]
-#[pyo3(signature = (traverser, source_tags, destination=None, job=None, explain_plan=None))]
+#[pyo3(signature = (traverser, source_tags, destination=None, job=None, explain_plan=None, *, output=None))]
 fn extract_lineage_json(
     traverser: &Bound<'_, PyAny>,
-    source_tags: BTreeMap<u128, Source>,
+    source_tags: &Bound<'_, PyDict>,
     destination: Option<Destination>,
     job: Option<StringOptions>,
     explain_plan: Option<String>,
+    output: Option<StringOptions>,
 ) -> PyResult<String> {
     Ok(export::to_json(&lineage(
         traverser,
@@ -174,17 +179,19 @@ fn extract_lineage_json(
         destination,
         job,
         explain_plan,
+        output,
     )?))
 }
 
 #[pyfunction]
-#[pyo3(signature = (traverser, source_tags, destination=None, job=None, explain_plan=None))]
+#[pyo3(signature = (traverser, source_tags, destination=None, job=None, explain_plan=None, *, output=None))]
 fn extract_markdown(
     traverser: &Bound<'_, PyAny>,
-    source_tags: BTreeMap<u128, Source>,
+    source_tags: &Bound<'_, PyDict>,
     destination: Option<Destination>,
     job: Option<StringOptions>,
     explain_plan: Option<String>,
+    output: Option<StringOptions>,
 ) -> PyResult<String> {
     Ok(export::to_markdown(&lineage(
         traverser,
@@ -192,17 +199,19 @@ fn extract_markdown(
         destination,
         job,
         explain_plan,
+        output,
     )?))
 }
 
 #[pyfunction]
-#[pyo3(signature = (traverser, source_tags, destination=None, job=None, explain_plan=None))]
+#[pyo3(signature = (traverser, source_tags, destination=None, job=None, explain_plan=None, *, output=None))]
 fn extract_dot(
     traverser: &Bound<'_, PyAny>,
-    source_tags: BTreeMap<u128, Source>,
+    source_tags: &Bound<'_, PyDict>,
     destination: Option<Destination>,
     job: Option<StringOptions>,
     explain_plan: Option<String>,
+    output: Option<StringOptions>,
 ) -> PyResult<String> {
     Ok(export::to_dot(&lineage(
         traverser,
@@ -210,6 +219,7 @@ fn extract_dot(
         destination,
         job,
         explain_plan,
+        output,
     )?))
 }
 

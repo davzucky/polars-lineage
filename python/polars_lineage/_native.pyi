@@ -13,6 +13,11 @@ class DestinationSpec(TypedDict):
 class SourceTagRecord(DestinationSpec):
     destination: NotRequired[DestinationSpec | None]
 
+class OutputOverrides(TypedDict, total=False):
+    name: str | None
+    uri: str | None
+    namespace: str | None
+
 class JobSpec(TypedDict, total=False):
     namespace: str | None
     name: str | None
@@ -31,6 +36,8 @@ def extract_openlineage_json(
     job: JobSpec | None = None,
     options: EventOptions | None = None,
     explain_plan: str | None = None,
+    *,
+    output: OutputOverrides | None = None,
 ) -> str: ...
 def extract_column_lineage_facet_json(
     traverser: NodeTraverser | LazyFrame,
@@ -39,6 +46,8 @@ def extract_column_lineage_facet_json(
     job: JobSpec | None = None,
     producer: str | None = None,
     explain_plan: str | None = None,
+    *,
+    output: OutputOverrides | None = None,
 ) -> str: ...
 def extract_lineage_json(
     traverser: NodeTraverser | LazyFrame,
@@ -46,6 +55,8 @@ def extract_lineage_json(
     destination: DestinationSpec | None = None,
     job: JobSpec | None = None,
     explain_plan: str | None = None,
+    *,
+    output: OutputOverrides | None = None,
 ) -> str: ...
 def extract_markdown(
     traverser: NodeTraverser | LazyFrame,
@@ -53,6 +64,8 @@ def extract_markdown(
     destination: DestinationSpec | None = None,
     job: JobSpec | None = None,
     explain_plan: str | None = None,
+    *,
+    output: OutputOverrides | None = None,
 ) -> str: ...
 def extract_dot(
     traverser: NodeTraverser | LazyFrame,
@@ -60,5 +73,7 @@ def extract_dot(
     destination: DestinationSpec | None = None,
     job: JobSpec | None = None,
     explain_plan: str | None = None,
+    *,
+    output: OutputOverrides | None = None,
 ) -> str: ...
 def read_cache_id(traverser: NodeTraverser | LazyFrame) -> int: ...

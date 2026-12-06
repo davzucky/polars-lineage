@@ -13,7 +13,21 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 use serde_json::Value;
 
+use crate::Destination;
+
 type Object<'py> = Bound<'py, PyAny>;
+
+#[derive(FromPyObject)]
+#[pyo3(from_item_all)]
+struct Source {
+    name: String,
+    #[pyo3(default)]
+    uri: Option<String>,
+    #[pyo3(default)]
+    namespace: Option<String>,
+    #[pyo3(default)]
+    destination: Option<Destination>,
+}
 
 pub(crate) fn traverser<'py>(frame: &Object<'py>) -> PyResult<Object<'py>> {
     if frame.hasattr("get_node")? {
@@ -34,7 +48,7 @@ pub(crate) fn traverser<'py>(frame: &Object<'py>) -> PyResult<Object<'py>> {
 
 pub(crate) fn graph<'py>(
     frame: &Object<'py>,
-    source_tags: BTreeMap<u128, SourceTag>,
+    registry: &Bound<'py, PyDict>,
     destination: Option<DatasetSpec>,
     explain_plan: Option<String>,
 ) -> PyResult<PlanGraph> {
@@ -48,10 +62,10 @@ pub(crate) fn graph<'py>(
         exprs: BTreeMap::new(),
         next_synthetic_node: usize::MAX,
         explain_scope: None,
-        tagged_caches: source_tags.keys().copied().collect(),
+        source_tags: BTreeMap::new(),
         ipc_scans: None,
     };
-    let result = walker.walk(root, &source_tags);
+    let result = walker.walk(root, registry);
     let reset = walker.nt.call_method1("set_node", (root,));
     result?;
     reset?;
@@ -59,7 +73,7 @@ pub(crate) fn graph<'py>(
         root,
         nodes: walker.nodes,
         exprs: walker.exprs,
-        source_tags,
+        source_tags: walker.source_tags,
         destination,
         job: None,
     })
@@ -73,30 +87,34 @@ struct Walker<'a, 'py> {
     exprs: BTreeMap<ExprId, ExprNode>,
     next_synthetic_node: NodeId,
     explain_scope: Option<(&'static str, usize)>,
-    tagged_caches: BTreeSet<u128>,
+    source_tags: BTreeMap<u128, SourceTag>,
     ipc_scans: Option<BTreeMap<NodeId, IpcScan>>,
 }
 
 enum Visit<'py> {
     Enter(NodeId),
-    Leave {
-        id: NodeId,
-        schema: Vec<FieldSchema>,
-        node: Result<Object<'py>, PyErr>,
-        inputs: Vec<NodeId>,
-        explain_scope: Option<(&'static str, usize)>,
-    },
+    Leave(PendingNode<'py>),
+}
+
+struct PendingNode<'py> {
+    id: NodeId,
+    schema: Vec<FieldSchema>,
+    node: Result<Object<'py>, PyErr>,
+    inputs: Vec<NodeId>,
+    explain_scope: Option<(&'static str, usize)>,
 }
 
 impl<'py> Walker<'_, 'py> {
-    fn walk(&mut self, root: NodeId, tags: &BTreeMap<u128, SourceTag>) -> PyResult<()> {
+    fn walk(&mut self, root: NodeId, registry: &Bound<'py, PyDict>) -> PyResult<()> {
         let mut stack = vec![Visit::Enter(root)];
         let mut visiting = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        let mut postorder = Vec::new();
         let mut occurrences = BTreeMap::new();
         while let Some(visit) = stack.pop() {
             match visit {
                 Visit::Enter(id) => {
-                    if self.nodes.contains_key(&id) {
+                    if visited.contains(&id) {
                         continue;
                     }
 
@@ -107,8 +125,18 @@ impl<'py> Walker<'_, 'py> {
                     if let Ok(node) = &node {
                         let kind = kind(node)?;
                         if kind == "Cache" {
-                            let cache_id = attr(node, "id_")?;
-                            if tags.contains_key(&cache_id) {
+                            let cache_id: u128 = attr(node, "id_")?;
+                            if let Some(record) = registry.get_item(cache_id)? {
+                                let source: Source = record.extract()?;
+                                self.source_tags.insert(
+                                    cache_id,
+                                    SourceTag {
+                                        name: source.name,
+                                        uri: source.uri,
+                                        namespace: source.namespace,
+                                        destination: source.destination.map(Into::into),
+                                    },
+                                );
                                 self.nodes.insert(
                                     id,
                                     PlanNode::Cache {
@@ -117,6 +145,7 @@ impl<'py> Walker<'_, 'py> {
                                         schema,
                                     },
                                 );
+                                visited.insert(id);
                                 continue;
                             }
                         }
@@ -141,32 +170,40 @@ impl<'py> Walker<'_, 'py> {
                         )));
                     }
                     let inputs: Vec<NodeId> = self.nt.call_method0("get_inputs")?.extract()?;
-                    stack.push(Visit::Leave {
+                    stack.push(Visit::Leave(PendingNode {
                         id,
                         schema,
                         node,
                         inputs: inputs.clone(),
                         explain_scope,
-                    });
+                    }));
                     stack.extend(inputs.into_iter().rev().map(Visit::Enter));
                 }
-                Visit::Leave {
-                    id,
-                    schema,
-                    node,
-                    inputs,
-                    explain_scope,
-                } => {
-                    self.explain_scope = explain_scope;
-                    self.nt.call_method1("set_node", (id,))?;
-                    let plan = match node {
-                        Ok(node) => self.plan_node(id, &node, schema, inputs)?,
-                        Err(error) => self.opaque_node(root, id, &error, inputs, schema)?,
-                    };
-                    visiting.remove(&id);
-                    self.nodes.insert(id, plan);
+                Visit::Leave(node) => {
+                    visiting.remove(&node.id);
+                    visited.insert(node.id);
+                    postorder.push(node);
                 }
             }
+        }
+
+        // Opaque expressions can refer to the whole explain plan. Find all
+        // tagged cache boundaries before matching expressions by position.
+        for PendingNode {
+            id,
+            schema,
+            node,
+            inputs,
+            explain_scope,
+        } in postorder
+        {
+            self.explain_scope = explain_scope;
+            self.nt.call_method1("set_node", (id,))?;
+            let plan = match node {
+                Ok(node) => self.plan_node(id, &node, schema, inputs)?,
+                Err(error) => self.opaque_node(root, id, &error, inputs, schema)?,
+            };
+            self.nodes.insert(id, plan);
         }
         Ok(())
     }
