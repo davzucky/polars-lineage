@@ -45,7 +45,7 @@ fn literals_have_no_inputs_and_len_counts_source_rows() {
     };
     assert_eq!(
         (step.r#type, &step.subtype, step.masking),
-        (Direct, &Aggregation, true)
+        (Direct, &Some(Aggregation), true)
     );
 }
 
@@ -71,7 +71,7 @@ fn binary_and_cast_resolve_both_columns_without_identity_steps() {
         assert!(dep
             .transformations
             .iter()
-            .all(|t| t.r#type == Direct && t.subtype == Transformation));
+            .all(|t| t.r#type == Direct && t.subtype == Some(Transformation)));
         assert!(dep
             .transformations
             .iter()
@@ -104,7 +104,7 @@ fn aggregation_masking_is_limited_to_discarding_original_values() {
         let step = &deps(&out, "out")[0].transformations[0];
         assert_eq!(
             (&step.r#type, &step.subtype, step.masking),
-            (&Direct, &Aggregation, masking),
+            (&Direct, &Some(Aggregation), masking),
             "{name}"
         );
     }

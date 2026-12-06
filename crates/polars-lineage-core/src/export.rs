@@ -117,11 +117,10 @@ fn dependency_cells(dep: &InputFieldDep) -> (String, String, String) {
                 TransformationType::Indirect => "INDIRECT",
             };
             let masking = if step.masking { " (masked)" } else { "" };
-            format!(
-                "{kind} / {} ({}){masking}",
-                subtype_name(&step.subtype),
-                step.description
-            )
+            let subtype = step.subtype.as_ref().map_or_else(String::new, |subtype| {
+                format!(" / {}", subtype_name(subtype))
+            });
+            format!("{kind}{subtype} ({}){masking}", step.description)
         })
         .collect::<Vec<_>>()
         .join(", ");

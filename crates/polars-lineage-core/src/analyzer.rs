@@ -30,6 +30,7 @@ use TransformationSubtype::{
 struct NodeLineage {
     columns: Columns,
     dataset_lineage: Vec<InputFieldDep>,
+    // An empty source set also represents a height independent of the inputs.
     row_sources: Provenance,
 }
 
@@ -40,6 +41,7 @@ impl NodeLineage {
                 .iter()
                 .flat_map(|s| s.dataset_lineage.iter().cloned()),
         );
+        self.row_sources = Provenance::merge(inputs.iter().map(|s| s.row_sources.clone()));
     }
 
     fn add_dataset_lineage(
@@ -50,6 +52,15 @@ impl NodeLineage {
     ) {
         self.dataset_lineage
             .extend(value.indirect(subtype, description).dependencies());
+    }
+
+    fn add_explode_cardinality(&mut self, operand: Provenance) {
+        if operand.is_empty() {
+            return;
+        }
+        let cardinality = operand.indirect(None, "explode row cardinality");
+        self.dataset_lineage.extend(cardinality.dependencies());
+        self.row_sources = Provenance::merge([std::mem::take(&mut self.row_sources), cardinality]);
     }
 }
 
@@ -142,14 +153,7 @@ impl Analyzer<'_> {
             LineageError::PlanCycle,
         )?;
         for node in order {
-            let mut value = self.evaluate_node(node)?;
-            if value.row_sources.is_empty() {
-                value.row_sources = Provenance::merge(
-                    self.children(node)?
-                        .into_iter()
-                        .map(|child| self.memo[&child].row_sources.clone()),
-                );
-            }
+            let value = self.evaluate_node(node)?;
             self.memo.insert(node, Rc::new(value));
         }
         Ok(self.get(id))
@@ -349,17 +353,24 @@ impl Analyzer<'_> {
             | HStack { input, exprs, .. }
             | Reduce { input, exprs, .. } => {
                 let upstream = self.get(*input);
-                let exprs = self.expressions(id, &upstream).named(exprs)?;
+                let mut expressions = self.expressions(id, &upstream);
+                let columns = expressions.named(exprs)?;
                 let mut value = if matches!(node, HStack { .. }) {
                     upstream.as_ref().clone()
                 } else {
                     NodeLineage {
-                        columns: Columns::new(),
                         dataset_lineage: upstream.dataset_lineage.clone(),
                         ..NodeLineage::default()
                     }
                 };
-                value.columns.extend(exprs);
+                if matches!(node, Select { .. }) {
+                    let (inherit, exploded) = expressions.projection_height(exprs)?;
+                    if inherit {
+                        value.row_sources = upstream.row_sources.clone();
+                    }
+                    value.add_explode_cardinality(exploded);
+                }
+                value.columns.extend(columns);
                 value
             }
             SimpleProjection { input, columns, .. } => {
@@ -396,7 +407,7 @@ impl Analyzer<'_> {
                 let mut value = NodeLineage {
                     columns: keys.into_iter().chain(aggs).collect(),
                     dataset_lineage: upstream.dataset_lineage.clone(),
-                    ..NodeLineage::default()
+                    row_sources: upstream.row_sources.clone(),
                 };
                 value.add_dataset_lineage(key_deps, GroupEffect, "group by");
                 value
@@ -427,18 +438,14 @@ impl Analyzer<'_> {
                 let mut value = NodeLineage {
                     columns,
                     dataset_lineage: upstream.dataset_lineage.clone(),
-                    ..NodeLineage::default()
+                    row_sources: upstream.row_sources.clone(),
                 };
                 if let MapFunctionKind::Explode { columns } = function {
                     let exploded = columns
                         .iter()
                         .map(|name| column(&upstream.columns, id, name).cloned())
                         .collect::<Result<Vec<_>, _>>()?;
-                    let cardinality =
-                        Provenance::merge(exploded).indirect(Transform, "explode row cardinality");
-                    value.dataset_lineage.extend(cardinality.dependencies());
-                    value.row_sources =
-                        Provenance::merge([upstream.row_sources.clone(), cardinality]);
+                    value.add_explode_cardinality(Provenance::merge(exploded));
                 }
                 value
             }
@@ -514,7 +521,7 @@ impl Analyzer<'_> {
                         &field.name,
                         Transformation {
                             r#type: TransformationType::Direct,
-                            subtype: Identity,
+                            subtype: Some(Identity),
                             description: "identity".into(),
                             masking: false,
                         },
@@ -532,7 +539,7 @@ impl Analyzer<'_> {
                 "*",
                 Transformation {
                     r#type: TransformationType::Direct,
-                    subtype: TransformationSubtype::Aggregation,
+                    subtype: Some(TransformationSubtype::Aggregation),
                     description: "len".into(),
                     masking: true,
                 },

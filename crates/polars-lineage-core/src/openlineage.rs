@@ -144,12 +144,15 @@ fn input_fields(fields: &[InputFieldDep]) -> Vec<Value> {
             let transformations: Vec<_> = steps
                 .into_iter()
                 .map(|step| {
-                    json!({
+                    let mut value = json!({
                         "type": step.r#type,
-                        "subtype": subtype_name(&step.subtype),
                         "description": step.description,
                         "masking": step.masking,
-                    })
+                    });
+                    if let Some(subtype) = &step.subtype {
+                        value["subtype"] = json!(subtype_name(subtype));
+                    }
+                    value
                 })
                 .collect();
             json!({

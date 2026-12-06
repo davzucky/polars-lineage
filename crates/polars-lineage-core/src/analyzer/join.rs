@@ -161,7 +161,10 @@ impl Analyzer<'_> {
             let deps = self.expressions(id, &scope).value(predicate.expr)?;
             value.add_dataset_lineage(deps, Join, "join predicate");
         }
-        value.inherit(&[left, right]);
+        value.inherit(&[left.clone(), right]);
+        if *join_type == JoinKind::AsOf {
+            value.row_sources = left.row_sources.clone();
+        }
         Ok(value)
     }
 

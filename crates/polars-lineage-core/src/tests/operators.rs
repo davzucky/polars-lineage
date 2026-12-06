@@ -518,7 +518,12 @@ fn explode_cardinality_survives_projection_and_reaches_row_count() {
     assert_eq!(refs(len), [("dataframe_0", "*"), ("dataframe_0", "items")]);
     assert!(has(&len[0], Direct, Aggregation));
     assert_eq!(len[1], out.dataset_lineage[0]);
-    assert!(has(&len[1], Indirect, Transformation));
+    let [step] = len[1].transformations.as_slice() else {
+        panic!("expected one explode cardinality transformation");
+    };
+    assert_eq!(step.r#type, Indirect);
+    assert_eq!(step.subtype, None);
+    assert_eq!(step.description, "explode row cardinality");
 }
 
 #[test]
@@ -796,11 +801,11 @@ fn union_keeps_identity_when_another_branch_masks_the_same_source() {
     assert!(dep
         .transformations
         .iter()
-        .any(|t| t.subtype == Identity && !t.masking));
+        .any(|t| t.subtype == Some(Identity) && !t.masking));
     assert!(dep
         .transformations
         .iter()
-        .any(|t| t.subtype == Transformation && t.masking));
+        .any(|t| t.subtype == Some(Transformation) && t.masking));
 }
 
 #[test]
@@ -850,9 +855,9 @@ fn cast_preserves_each_masking_state_after_a_union() {
             ))
             .collect::<Vec<_>>(),
         [
-            (Direct, &Transformation, "cast to String", false),
-            (Direct, &Transformation, "cast to String", true),
-            (Direct, &Transformation, "hash", true),
+            (Direct, &Some(Transformation), "cast to String", false),
+            (Direct, &Some(Transformation), "cast to String", true),
+            (Direct, &Some(Transformation), "hash", true),
         ]
     );
 }

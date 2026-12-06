@@ -42,7 +42,8 @@ pub enum TransformationSubtype {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Transformation {
     pub r#type: TransformationType,
-    pub subtype: TransformationSubtype,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<TransformationSubtype>,
     pub description: String,
     pub masking: bool,
 }

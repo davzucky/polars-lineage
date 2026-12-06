@@ -278,6 +278,11 @@ pub enum ExprNode {
         name: String,
         args: Vec<ExprId>,
     },
+    MinMaxBy {
+        name: String,
+        expr: ExprId,
+        by: ExprId,
+    },
     Ternary {
         predicate: ExprId,
         truthy: ExprId,

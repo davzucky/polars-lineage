@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::ir::{ExprId, ExprNode, NamedExpr, NodeId};
@@ -58,6 +58,40 @@ impl<'a> Expressions<'a> {
         Ok(self.get(id))
     }
 
+    // Reductions supply a single value even if their operands have variable height.
+    // Walk the height-producing part of each evaluated expression.
+    pub fn projection_height(
+        &self,
+        exprs: &[NamedExpr],
+    ) -> Result<(bool, Provenance), LineageError> {
+        use ExprNode::*;
+
+        let mut inherits_input = false;
+        let mut exploded = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut pending: Vec<_> = exprs.iter().map(|expr| expr.expr).collect();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            match &self.arena[&id] {
+                Literal { .. } | Len | Agg { .. } | MinMaxBy { .. } => {}
+                Column(_) | Window { .. } | Opaque { .. } => inherits_input = true,
+                Explode { expr } => {
+                    inherits_input = true;
+                    exploded.push(self.get(*expr));
+                }
+                Gather { idx, .. } => pending.push(*idx),
+                Function { .. } | Filter { .. } | Slice { .. } | TopKBy { .. } => {
+                    inherits_input = true;
+                    pending.extend(self.children(id)?);
+                }
+                _ => pending.extend(self.children(id)?),
+            }
+        }
+        Ok((inherits_input, Provenance::merge(exploded)))
+    }
+
     fn get(&self, id: ExprId) -> Provenance {
         self.memo[&id].as_ref().clone()
     }
@@ -81,6 +115,7 @@ impl<'a> Expressions<'a> {
             | Sort { expr }
             | Explode { expr } => vec![*expr],
             Agg { args, .. } | Function { args, .. } => args.clone(),
+            MinMaxBy { expr, by, .. } => vec![*expr, *by],
             Struct { fields } => fields.iter().map(|field| field.expr).collect(),
             BinaryExpr { left, right, .. } => vec![*left, *right],
             Ternary {
@@ -148,6 +183,10 @@ impl<'a> Expressions<'a> {
             ExprNode::Agg { name, args } => {
                 self.many(args).direct(Aggregation, name, is_masking(name))
             }
+            ExprNode::MinMaxBy { name, expr, by } => Provenance::merge([
+                self.get(*expr).direct(Aggregation, name, false),
+                self.get(*by).indirect(Sort, name),
+            ]),
             ExprNode::Ternary {
                 predicate,
                 truthy,

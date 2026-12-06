@@ -92,7 +92,7 @@ impl Provenance {
         self.paths
             .values()
             .flatten()
-            .any(|step| step.r#type == Direct && step.subtype == Identity)
+            .any(|step| step.r#type == Direct && step.subtype == Some(Identity))
     }
 
     pub fn merge(parts: impl IntoIterator<Item = Self>) -> Self {
@@ -131,11 +131,11 @@ impl Provenance {
     }
 
     pub fn direct(self, subtype: TransformationSubtype, desc: &str, masking: bool) -> Self {
-        self.apply(Direct, subtype, desc, masking)
+        self.apply(Direct, Some(subtype), desc, masking)
     }
 
-    pub fn indirect(self, subtype: TransformationSubtype, desc: &str) -> Self {
-        self.apply(Indirect, subtype, desc, false)
+    pub fn indirect(self, subtype: impl Into<Option<TransformationSubtype>>, desc: &str) -> Self {
+        self.apply(Indirect, subtype.into(), desc, false)
     }
 
     pub fn struct_field(&self, name: &str, description: &str) -> Self {
@@ -144,7 +144,7 @@ impl Provenance {
             .and_then(|fields| fields.get(name))
             .cloned()
             .unwrap_or_else(|| Self {
-                inferred: true,
+                inferred: !self.is_empty(),
                 members: None,
                 ..self.clone()
             })
@@ -170,7 +170,7 @@ impl Provenance {
     fn apply(
         mut self,
         kind: TransformationType,
-        subtype: TransformationSubtype,
+        subtype: Option<TransformationSubtype>,
         description: &str,
         masking: bool,
     ) -> Self {
@@ -180,7 +180,7 @@ impl Provenance {
             // inherited from upstream expressions stay indirect.
             if kind == Indirect || path.kind == Direct {
                 steps.retain(|step| {
-                    step.r#type == Indirect || (kind == Direct && step.subtype != Identity)
+                    step.r#type == Indirect || (kind == Direct && step.subtype != Some(Identity))
                 });
                 path.kind = kind;
                 path.masking |= masking;

@@ -68,5 +68,5 @@ fn deps<'a>(result: &'a LineageResult, name: &str) -> &'a [InputFieldDep] {
 fn has(dep: &InputFieldDep, kind: TransformationType, subtype: TransformationSubtype) -> bool {
     dep.transformations
         .iter()
-        .any(|t| t.r#type == kind && t.subtype == subtype)
+        .any(|t| t.r#type == kind && t.subtype.as_ref() == Some(&subtype))
 }

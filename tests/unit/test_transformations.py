@@ -4,20 +4,20 @@ from typing import Any
 
 import polars as pl
 import pytest
-from polars_lineage import _native
+from polars_lineage import _native, extract
 
 
-def _steps(facet: dict[str, Any], field: str) -> set[tuple[str, str, str, bool]]:
+def _steps(facet: dict[str, Any], field: str) -> set[tuple[str, str, str | None, bool]]:
     return {
-        (dep["field"], step["type"], step["subtype"], step["masking"])
+        (dep["field"], step["type"], step.get("subtype"), step["masking"])
         for dep in facet["fields"][field]["inputFields"]
         for step in dep["transformations"]
     }
 
 
-def _dataset_steps(facet: dict[str, Any]) -> set[tuple[str, str, str]]:
+def _dataset_steps(facet: dict[str, Any]) -> set[tuple[str, str, str | None]]:
     return {
-        (dep["name"], dep["field"], step["subtype"])
+        (dep["name"], dep["field"], step.get("subtype"))
         for dep in facet.get("dataset", [])
         for step in dep["transformations"]
         if step["type"] == "INDIRECT"
@@ -203,21 +203,91 @@ def test_reshapes_keep_value_and_row_dependencies() -> None:
     assert ("dataframe_0", "id", "GROUP_BY") in _dataset_steps(pivoted)
 
 
+def _validated_facet(query: pl.LazyFrame, validate_event: Any) -> dict[str, Any]:
+    event = extract(query)
+    validate_event(event)
+    return event["outputs"][0]["facets"]["columnLineage"]
+
+
+@pytest.mark.parametrize("expression", [False, True])
 def test_explode_cardinality_is_retained_when_items_are_projected_out(
-    validate_column_facet: Any,
+    expression: bool,
+    validate_event: Any,
 ) -> None:
-    frame = pl.LazyFrame({"id": [1, 2], "items": [[1, 2], []]}).lineage.add_source(name="orders")
-    exploded = frame.explode("items")
-    count = exploded.select(pl.len()).lineage.column_lineage_facet()
-    ids = exploded.select("id").lineage.column_lineage_facet()
-    for facet in (count, ids):
-        validate_column_facet(facet)
-        assert _dataset_steps(facet) == {("orders", "items", "TRANSFORMATION")}
+    frame = pl.LazyFrame({"id": [1, 2], "items": [[1, 2], [3]]}).lineage.add_source(name="orders")
+    items = pl.col("items").explode()
+    if expression:
+        exploded = frame.select(items)
+        with_sibling = frame.select(items, id=pl.col("id").first())
+    else:
+        exploded = frame.explode("items")
+        with_sibling = exploded
+    count_query = exploded.select(pl.len())
+    assert count_query.collect().item() == 3
+    count = _validated_facet(count_query, validate_event)
+    values = _validated_facet(exploded, validate_event)
+    ids = _validated_facet(with_sibling.select("id"), validate_event)
+    for facet in (count, values, ids):
+        assert _dataset_steps(facet) == {("orders", "items", None)}
+        assert facet["dataset"][0]["transformations"] == [
+            {"type": "INDIRECT", "description": "explode row cardinality", "masking": False}
+        ]
     assert _steps(count, "len") == {
         ("*", "DIRECT", "AGGREGATION", True),
-        ("items", "INDIRECT", "TRANSFORMATION", False),
+        ("items", "INDIRECT", None, False),
     }
-    assert _steps(ids, "id") == {("id", "DIRECT", "IDENTITY", False)}
+    assert count["fields"]["len"]["inputFields"][1] == count["dataset"][0]
+    assert _steps(values, "items") == {("items", "DIRECT", "TRANSFORMATION", False)}
+    assert _steps(ids, "id") == {
+        ("id", "DIRECT", "AGGREGATION" if expression else "IDENTITY", False)
+    }
+
+
+@pytest.mark.parametrize("expr", [pl.len(), pl.col("items").sum().cast(pl.Int64)])
+def test_scalar_reduction_resets_exploded_height(expr: pl.Expr, validate_event: Any) -> None:
+    frame = pl.LazyFrame({"items": [[1, 2], [3]]}).lineage.add_source(name="orders")
+    inner = frame.explode("items").select(expr)
+    query = inner.select(pl.len())
+    assert query.collect().item() == 1
+    facet = _validated_facet(query, validate_event)
+    assert _steps(facet, "len") == set()
+    assert _dataset_steps(facet) == {("orders", "items", None)}
+
+
+def test_literal_only_projection_has_fixed_height(validate_event: Any) -> None:
+    frame = pl.LazyFrame({"id": [1, 2]})
+    query = frame.select(pl.lit(1)).select(pl.len())
+    assert query.collect().item() == 1
+    assert _steps(_validated_facet(query, validate_event), "len") == set()
+
+
+def test_scalar_reduction_can_consume_an_explode_without_changing_height(
+    validate_event: Any,
+) -> None:
+    frame = pl.LazyFrame({"items": [[1, 2], [3]]})
+    query = frame.select(pl.col("items").explode().sum())
+    facet = _validated_facet(query, validate_event)
+    assert _steps(facet, "items") == {
+        ("items", "DIRECT", "TRANSFORMATION", False),
+        ("items", "DIRECT", "AGGREGATION", False),
+    }
+    assert _dataset_steps(facet) == set()
+    assert _steps(_validated_facet(query.select(pl.len()), validate_event), "len") == set()
+
+
+def test_asof_row_count_follows_left_height(validate_event: Any) -> None:
+    left = pl.LazyFrame({"t": [1, 3]}).lineage.add_source(name="left")
+    right = pl.LazyFrame({"t": [1, 3], "items": [[1, 2], [3]]}).lineage.add_source(name="right")
+    query = left.join_asof(right.explode("items"), on="t").select(pl.len())
+    assert query.collect().item() == 2
+    facet = _validated_facet(query, validate_event)
+    assert [dep["name"] for dep in facet["fields"]["len"]["inputFields"]] == ["left"]
+    assert _steps(facet, "len") == {("*", "DIRECT", "AGGREGATION", True)}
+    assert _dataset_steps(facet) == {
+        ("left", "t", "JOIN"),
+        ("right", "t", "JOIN"),
+        ("right", "items", None),
+    }
 
 
 @pytest.mark.parametrize("separator", [None, "__"])
@@ -241,16 +311,28 @@ def test_unnest_infers_fields_when_member_provenance_was_lost(separator: str | N
     ],
 )
 def test_unnest_of_struct_with_fields_stays_inferred(
-    update: pl.Expr, expected: dict[str, set[str]]
+    update: pl.Expr, expected: dict[str, set[str]], validate_event: Any
 ) -> None:
     frame = pl.LazyFrame({"record": [{"a": 1}], "c": [2], "unused": [3]})
-    query = frame.with_columns(pl.col("record").struct.with_fields(update)).unnest(
-        "record", separator="__"
+    updated = frame.with_columns(pl.col("record").struct.with_fields(update))
+    unnested = updated.unnest("record", separator="__")
+    selected = updated.select(
+        **{name: pl.col("record").struct.field(name.removeprefix("record__")) for name in expected}
     )
-    fields = json.loads(query.lineage.to_json())["fields"]
-    for name, inputs in expected.items():
-        assert fields[name]["confidence"] == "inferred"
-        assert {dep["field"] for dep in fields[name]["input_fields"]} == inputs
+    for query in (unnested, selected):
+        _validated_facet(query, validate_event)
+        fields = json.loads(query.lineage.to_json())["fields"]
+        for name, inputs in expected.items():
+            assert fields[name]["confidence"] == "inferred"
+            assert {dep["field"] for dep in fields[name]["input_fields"]} == inputs
+
+
+def test_literal_struct_field_has_exact_empty_provenance(validate_event: Any) -> None:
+    query = pl.LazyFrame({"unused": [1]}).select(pl.lit({"a": 1}).struct.field("a"))
+    assert _steps(_validated_facet(query, validate_event), "a") == set()
+    field = json.loads(query.lineage.to_json())["fields"]["a"]
+    assert field["confidence"] == "exact"
+    assert field["input_fields"] == []
 
 
 def test_struct_members_tolerate_non_struct_dtype_from_visitor() -> None:
@@ -365,6 +447,80 @@ def test_function_reductions_are_aggregations() -> None:
         }
         for name in reductions
     }
+
+
+def test_scalar_function_and_horizontal_classifications(validate_event: Any) -> None:
+    frame = pl.LazyFrame(
+        {
+            "x": [1, 2],
+            "y": [4, 3],
+            "a": ["ab", "cd"],
+            "b": ["ef", "gh"],
+            "p": [True, False],
+            "q": [False, True],
+        }
+    )
+    x, y = pl.col("x"), pl.col("y")
+    scalar = frame.select(
+        corr=pl.corr(x, y),
+        cov=pl.cov(x, y),
+        joined=pl.col("a").str.join(","),
+        bit_and=x.bitwise_and(),
+        bit_or=x.bitwise_or(),
+        bit_xor=x.bitwise_xor(),
+        index=x.index_of(1),
+        sorted=x.is_sorted(),
+        empty=x.is_empty(),
+        has_nulls=x.has_nulls(),
+    )
+    facet = _validated_facet(scalar, validate_event)
+    assert (
+        _steps(facet, "corr")
+        == _steps(facet, "cov")
+        == {(name, "DIRECT", "AGGREGATION", False) for name in ("x", "y")}
+    )
+    assert _steps(facet, "joined") == {("a", "DIRECT", "AGGREGATION", False)}
+    for field in ("bit_and", "bit_or", "bit_xor", "index", "sorted", "empty", "has_nulls"):
+        assert _steps(facet, field) == {("x", "DIRECT", "AGGREGATION", False)}
+    assert _steps(_validated_facet(scalar.select(pl.len()), validate_event), "len") == set()
+
+    horizontal = frame.select(
+        any_h=pl.any_horizontal("p", "q"),
+        all_h=pl.all_horizontal("p", "q"),
+        concat=pl.concat_str("a", "b"),
+        and_h=x & y,
+        or_h=x | y,
+        xor_h=x ^ y,
+    )
+    facet = _validated_facet(horizontal, validate_event)
+    for field, sources in [
+        ("any_h", "pq"),
+        ("all_h", "pq"),
+        ("concat", "ab"),
+        ("and_h", "xy"),
+        ("or_h", "xy"),
+        ("xor_h", "xy"),
+    ]:
+        assert _steps(facet, field) == {
+            (name, "DIRECT", "TRANSFORMATION", False) for name in sources
+        }
+
+
+def test_min_and_max_by_keep_selection_key_indirect(validate_event: Any) -> None:
+    frame = pl.LazyFrame({"value": [10, 20], "score": [2, 1]})
+    value = pl.col("value")
+    query = frame.select(minimum=value.min_by("score"), maximum=value.max_by("score"))
+    assert query.collect().row(0) == (20, 10)
+    facet = _validated_facet(query, validate_event)
+    assert (
+        _steps(facet, "minimum")
+        == _steps(facet, "maximum")
+        == {
+            ("value", "DIRECT", "AGGREGATION", False),
+            ("score", "INDIRECT", "SORT", False),
+        }
+    )
+    assert _steps(_validated_facet(query.select(pl.len()), validate_event), "len") == set()
 
 
 def test_top_and_bottom_k_by_keep_ranking_keys_indirect() -> None:

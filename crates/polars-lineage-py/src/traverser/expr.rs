@@ -307,6 +307,11 @@ fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                     k: *k,
                     by: by.to_vec(),
                 },
+                ("min_by" | "max_by", [expr, by]) => ExprNode::MinMaxBy {
+                    name,
+                    expr: *expr,
+                    by: *by,
+                },
                 (
                     "nan_min"
                     | "nan_max"
@@ -320,8 +325,17 @@ fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                     | "arg_min"
                     | "arg_max"
                     | "entropy"
+                    | "corr"
+                    | "StringFunction.ConcatVertical"
+                    | "BitwiseFunction.And"
+                    | "BitwiseFunction.Or"
+                    | "BitwiseFunction.Xor"
+                    | "index_of"
                     | "BooleanFunction.Any"
-                    | "BooleanFunction.All",
+                    | "BooleanFunction.All"
+                    | "BooleanFunction.IsSorted"
+                    | "BooleanFunction.IsEmpty"
+                    | "BooleanFunction.HasNulls",
                     _,
                 ) => ExprNode::Agg { name, args },
                 _ => ExprNode::Function { name, args },
@@ -366,7 +380,12 @@ fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut ExprId)) {
         | Explode { expr } => visit(expr),
         Agg { args, .. } | Function { args, .. } => args.iter_mut().for_each(visit),
         Struct { fields } => fields.iter_mut().for_each(|field| visit(&mut field.expr)),
-        BinaryExpr { left, right, .. } => {
+        BinaryExpr { left, right, .. }
+        | MinMaxBy {
+            expr: left,
+            by: right,
+            ..
+        } => {
             visit(left);
             visit(right);
         }
