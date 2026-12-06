@@ -24,6 +24,8 @@ pub(super) struct Provenance {
     paths: BTreeMap<Path, BTreeSet<Transformation>>,
     pub inferred: bool,
     pub members: Option<Rc<Columns>>,
+    // Some(empty) means the list length is independent of input values.
+    pub list_length: Option<Rc<Self>>,
 }
 
 impl Provenance {
@@ -122,6 +124,31 @@ impl Provenance {
         result
     }
 
+    pub fn merge_choices(parts: impl IntoIterator<Item = Self>) -> Self {
+        let parts: Vec<_> = parts.into_iter().collect();
+        let length = parts
+            .iter()
+            .any(|part| part.list_length.is_some())
+            .then(|| Self::merge(parts.iter().map(Self::list_length)));
+        Self::merge(parts).with_list_length(length)
+    }
+
+    pub fn list_length(&self) -> Self {
+        self.list_length.as_deref().unwrap_or(self).clone()
+    }
+
+    pub fn with_list_length(mut self, length: Option<Self>) -> Self {
+        self.list_length = length.map(Rc::new);
+        self
+    }
+
+    pub fn into_list_value(mut self) -> Self {
+        match self.list_length.take() {
+            Some(length) => Self::merge([self, length.as_ref().clone()]),
+            None => self,
+        }
+    }
+
     fn merge_members(&self, other: &Self) -> Option<Rc<Columns>> {
         if self.is_empty() {
             return other.members.clone();
@@ -138,7 +165,7 @@ impl Provenance {
                 .map(|(name, field)| {
                     (
                         name.clone(),
-                        Self::merge([field.clone(), right[name].clone()]),
+                        Self::merge_choices([field.clone(), right[name].clone()]),
                     )
                 })
                 .collect(),
@@ -150,7 +177,8 @@ impl Provenance {
     }
 
     pub fn indirect(self, subtype: impl Into<Option<TransformationSubtype>>, desc: &str) -> Self {
-        self.apply(Indirect, subtype.into(), desc, false)
+        self.into_list_value()
+            .apply(Indirect, subtype.into(), desc, false)
     }
 
     pub fn struct_field(&self, name: &str, description: &str) -> Self {
@@ -161,13 +189,15 @@ impl Provenance {
             .unwrap_or_else(|| Self {
                 inferred: !self.is_empty(),
                 members: None,
-                ..self.clone()
+                list_length: None,
+                ..self.clone().into_list_value()
             })
             .transform_struct(description)
     }
 
     pub fn transform_struct(mut self, description: &str) -> Self {
         let members = self.members.take();
+        let list_length = self.list_length.take();
         let mut value = self.direct(TransformationSubtype::Transformation, description, false);
         value.members = members.map(|fields| {
             Rc::new(
@@ -179,6 +209,7 @@ impl Provenance {
                     .collect(),
             )
         });
+        value.list_length = list_length;
         value
     }
 
@@ -190,6 +221,7 @@ impl Provenance {
         masking: bool,
     ) -> Self {
         self.members = None;
+        self.list_length = None;
         for (mut path, mut steps) in std::mem::take(&mut self.paths) {
             // A later value transformation only changes value paths. Control dependencies
             // inherited from upstream expressions stay indirect.

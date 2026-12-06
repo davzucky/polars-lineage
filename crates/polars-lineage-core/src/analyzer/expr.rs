@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use crate::ir::{ExprId, ExprNode, NamedExpr, NodeId};
+use crate::ir::{ExprId, ExprNode, FunctionHeight, NamedExpr, NodeId};
 use crate::model::TransformationSubtype::{Filter as FilterEffect, *};
 use crate::LineageError;
 
@@ -10,11 +10,43 @@ use super::{postorder, RowSources};
 
 #[derive(Default)]
 pub(super) struct ProjectionHeight {
-    pub inherits_input: bool,
-    pub may_drop_rows: bool,
+    inherits_input: bool,
+    inherits_presence: bool,
+    may_drop_rows: bool,
+    has_series_literal: bool,
     pub effects: RowSources,
     // These controls are already reported on the projected value.
     pub value_controls: Provenance,
+}
+
+impl ProjectionHeight {
+    fn is_fixed(&self) -> bool {
+        !self.inherits_input
+            && !self.inherits_presence
+            && !self.may_drop_rows
+            && self.effects.multiplicity.is_empty()
+    }
+
+    pub fn rows(&self, input: &RowSources) -> RowSources {
+        let mut rows = if self.inherits_input {
+            input.clone()
+        } else if self.inherits_presence {
+            RowSources {
+                presence: input.presence.clone(),
+                ..RowSources::default()
+            }
+        } else {
+            RowSources::default()
+        };
+        rows.add_presence(self.effects.presence.clone());
+        rows.add_presence(self.value_controls.clone());
+        rows.multiplicity =
+            Provenance::merge([rows.multiplicity, self.effects.multiplicity.clone()]);
+        if self.may_drop_rows {
+            rows.include_multiplicity_in_presence();
+        }
+        rows
+    }
 }
 
 /// Expressions are scoped to a node's inputs. A shared expression ID can
@@ -23,8 +55,8 @@ pub(super) struct Expressions<'a> {
     pub arena: &'a BTreeMap<ExprId, ExprNode>,
     pub columns: &'a Columns,
     pub node: NodeId,
-    row_sources: Provenance,
-    grouped: bool,
+    row_sources: &'a RowSources,
+    window_heights: BTreeMap<ExprId, ProjectionHeight>,
     memo: BTreeMap<ExprId, Rc<Provenance>>,
 }
 
@@ -32,7 +64,7 @@ impl<'a> Expressions<'a> {
     pub fn new(
         arena: &'a BTreeMap<ExprId, ExprNode>,
         columns: &'a Columns,
-        row_sources: Provenance,
+        row_sources: &'a RowSources,
         node: NodeId,
     ) -> Self {
         Self {
@@ -40,14 +72,9 @@ impl<'a> Expressions<'a> {
             columns,
             node,
             row_sources,
-            grouped: false,
+            window_heights: BTreeMap::new(),
             memo: BTreeMap::new(),
         }
-    }
-
-    pub fn grouped(mut self) -> Self {
-        self.grouped = true;
-        self
     }
 
     pub fn named(
@@ -68,6 +95,10 @@ impl<'a> Expressions<'a> {
             LineageError::ExpressionCycle,
         )?;
         for expr in order {
+            if let ExprNode::Window { function, .. } = self.arena[&expr] {
+                let height = self.projection_height([function])?;
+                self.window_heights.insert(expr, height);
+            }
             let value = self.evaluate(expr)?;
             self.memo.insert(expr, value);
         }
@@ -92,34 +123,48 @@ impl<'a> Expressions<'a> {
             }
             match &self.arena[&id] {
                 // Reductions have a fixed height even when their value depends on input rows.
-                Literal { .. } | Len | Agg { .. } | MinMaxBy { .. } => {}
+                Literal { is_series, .. } => height.has_series_literal |= is_series,
+                Len | Agg { .. } | MinMaxBy { .. } => {}
                 Column(_) => height.inherits_input = true,
                 Window {
-                    function,
                     partition_by,
                     order_by,
                     explode_mapping,
+                    ..
                 } => {
-                    height.inherits_input = true;
                     if *explode_mapping {
-                        pending.push(*function);
-                        height.may_drop_rows = true;
+                        let inner = &self.window_heights[&id];
+                        if inner.is_fixed() {
+                            // Each group contributes a fixed number of rows, even if
+                            // upstream operations duplicated rows inside that group.
+                            height.inherits_presence = true;
+                        } else {
+                            height.inherits_input = true;
+                            presence.push(inner.effects.all());
+                            value_controls.push(inner.value_controls.clone());
+                            presence.push(self.many(order_by).indirect(
+                                crate::model::TransformationSubtype::Window,
+                                "window ordering",
+                            ));
+                        }
                         presence.push(self.many(partition_by).indirect(
                             crate::model::TransformationSubtype::Window,
                             "window partition",
                         ));
-                        presence.push(self.many(order_by).indirect(
-                            crate::model::TransformationSubtype::Window,
-                            "window ordering",
-                        ));
+                    } else {
+                        height.inherits_input = true;
                     }
+                    height.may_drop_rows |= explode_mapping;
                 }
                 Explode {
                     expr,
                     preserves_rows,
                 } => {
                     pending.push(*expr);
-                    let operand = self.get(*expr).indirect(None, "explode row cardinality");
+                    let operand = self
+                        .get(*expr)
+                        .list_length()
+                        .indirect(None, "explode row cardinality");
                     if *preserves_rows {
                         multiplicity.push(operand);
                     } else {
@@ -127,6 +172,7 @@ impl<'a> Expressions<'a> {
                         presence.push(operand);
                     }
                 }
+                Gather { scalar: true, .. } => {}
                 Gather { idx, .. } => {
                     pending.push(*idx);
                     height.may_drop_rows = true;
@@ -154,9 +200,18 @@ impl<'a> Expressions<'a> {
                             .indirect(FilterEffect, "slice bounds"),
                     );
                 }
-                Function { name, args } => {
-                    pending.extend(args);
-                    if !is_elementwise(name) {
+                Function {
+                    name,
+                    args,
+                    height: behavior,
+                } => {
+                    if *behavior != FunctionHeight::Generating {
+                        pending.extend(args);
+                    }
+                    if !matches!(
+                        behavior,
+                        FunctionHeight::Elementwise | FunctionHeight::Preserving
+                    ) {
                         height.may_drop_rows = true;
                         let controls = match (name.as_str(), args.as_slice()) {
                             ("repeat" | "RangeFunction.LinearSpace", [.., count]) => {
@@ -201,7 +256,7 @@ impl<'a> Expressions<'a> {
             | ExprNode::Ternary { .. }
             | ExprNode::Struct { .. }
             | ExprNode::StructField { .. } => true,
-            ExprNode::Function { name, .. } => is_elementwise(name),
+            ExprNode::Function { height, .. } => *height == FunctionHeight::Elementwise,
             _ => false,
         })
     }
@@ -212,6 +267,39 @@ impl<'a> Expressions<'a> {
 
     fn many(&self, ids: &[ExprId]) -> Provenance {
         Provenance::merge(ids.iter().map(|&id| self.get(id)))
+    }
+
+    fn with_operand_height(
+        &self,
+        values: Provenance,
+        name: &str,
+        args: &[ExprId],
+        counts_duplicates: bool,
+    ) -> Result<Provenance, LineageError> {
+        let height = self.projection_height(args.iter().copied())?;
+        let mut rows = height.rows(self.row_sources);
+        let controls = if counts_duplicates {
+            rows.all()
+        } else {
+            if name == "n_unique" {
+                rows.presence = rows.presence.without_covered_row_counts(&values);
+            }
+            rows.presence
+        };
+        Ok(Provenance::merge([
+            values,
+            controls.indirect(Aggregation, &format!("{name} input row count")),
+        ]))
+    }
+
+    fn select_values(&self, expr: ExprId, description: &str, control: Provenance) -> Provenance {
+        let value = self.get(expr);
+        let length = value
+            .list_length
+            .as_deref()
+            .map(|length| Provenance::merge([length.clone(), control.clone()]));
+        Provenance::merge([value.direct(Transformation, description, false), control])
+            .with_list_length(length)
     }
 
     fn children(&self, id: ExprId) -> Result<Vec<ExprId>, LineageError> {
@@ -250,7 +338,7 @@ impl<'a> Expressions<'a> {
             SortBy { expr, by } => std::iter::once(expr).chain(by).copied().collect(),
             TopKBy { expr, k, by } => [*expr, *k].into_iter().chain(by.iter().copied()).collect(),
             Filter { input, by } => vec![*input, *by],
-            Gather { expr, idx } => vec![*expr, *idx],
+            Gather { expr, idx, .. } => vec![*expr, *idx],
             Slice {
                 input,
                 offset,
@@ -264,7 +352,7 @@ impl<'a> Expressions<'a> {
         let result = match expr {
             ExprNode::Column(name) => column(self.columns, self.node, name)?.clone(),
             ExprNode::Literal { .. } => Provenance::default(),
-            ExprNode::Len => self.row_sources.clone(),
+            ExprNode::Len => self.row_sources.all(),
             ExprNode::Alias { expr, .. } => return Ok(Rc::clone(&self.memo[expr])),
             ExprNode::BinaryExpr { left, op, right } => {
                 self.many(&[*left, *right])
@@ -274,9 +362,21 @@ impl<'a> Expressions<'a> {
                 self.get(*expr)
                     .direct(Transformation, &format!("cast to {dtype}"), false)
             }
-            ExprNode::Function { name, args } => {
-                self.many(args)
-                    .direct(Transformation, name, is_masking(name))
+            ExprNode::Function { name, args, .. } => {
+                if let ("ListFunction.Length", [expr]) = (name.as_str(), args.as_slice()) {
+                    self.get(*expr)
+                        .list_length()
+                        .direct(Transformation, name, false)
+                } else {
+                    let values =
+                        Provenance::merge(args.iter().map(|&arg| self.get(arg).into_list_value()))
+                            .direct(Transformation, name, is_masking(name));
+                    if name == "cum_count" {
+                        self.with_operand_height(values, name, args, true)?
+                    } else {
+                        values
+                    }
+                }
             }
             ExprNode::Struct { fields } => {
                 let fields: Columns = fields
@@ -299,17 +399,19 @@ impl<'a> Expressions<'a> {
                 let values = self.many(args).direct(Aggregation, name, is_masking(name));
                 if name == "implode" {
                     let height = self.projection_height(args.iter().copied())?;
-                    let rows = height.inherits_input.then(|| self.row_sources.clone());
-                    let mut size = Provenance::merge(
-                        rows.into_iter()
-                            .chain([height.effects.all(), height.value_controls]),
-                    );
-                    if self.grouped && !values.is_empty() {
-                        // Polars also inserts implode for ordinary grouped column expressions.
-                        // Their value paths already identify the rows collected into each list.
-                        size = size.without_covered_row_counts(&values);
-                    }
-                    Provenance::merge([values, size.indirect(None, "implode list length")])
+                    let size = height
+                        .rows(self.row_sources)
+                        .all()
+                        .indirect(None, "implode list length");
+                    values.with_list_length(Some(size))
+                } else if let ("first" | "last", [expr]) = (name.as_str(), args.as_slice()) {
+                    values.with_list_length(self.get(*expr).list_length.as_deref().cloned())
+                } else if matches!(
+                    name.as_str(),
+                    "count" | "null_count" | "BooleanFunction.IsEmpty" | "n_unique"
+                ) {
+                    let counts_duplicates = matches!(name.as_str(), "count" | "null_count");
+                    self.with_operand_height(values, name, args, counts_duplicates)?
                 } else {
                     values
                 }
@@ -332,23 +434,41 @@ impl<'a> Expressions<'a> {
                 function,
                 partition_by,
                 order_by,
+                join_mapping,
                 ..
             } => {
                 let mut value = self.get(*function);
+                let partition = self.many(partition_by).indirect(Window, "window partition");
+                let ordering = self.many(order_by).indirect(Window, "window ordering");
+                let height = &self.window_heights[&id];
+                let length =
+                    if *join_mapping && (!height.is_fixed() || height.has_series_literal) {
+                        Some(
+                            height
+                                .rows(self.row_sources)
+                                .all()
+                                .indirect(None, "window list length"),
+                        )
+                    } else {
+                        value.list_length.as_deref().cloned()
+                    }
+                    .map(|length| Provenance::merge([length, partition.clone(), ordering.clone()]));
+
                 if value.has_identity() {
                     value = value.direct(Transformation, "window function", false);
                 }
-                Provenance::merge([
-                    value,
-                    self.many(partition_by).indirect(Window, "window partition"),
-                    self.many(order_by).indirect(Window, "window ordering"),
-                ])
+                Provenance::merge([value, partition, ordering]).with_list_length(length)
             }
-            ExprNode::Sort { expr } => self.get(*expr).direct(Transformation, "sort", false),
-            ExprNode::SortBy { expr, by } => Provenance::merge([
-                self.get(*expr).direct(Transformation, "sort by", false),
-                self.many(by).indirect(Sort, "sort by"),
-            ]),
+            ExprNode::Sort { expr } => {
+                let value = self.get(*expr);
+                let length = value.list_length.as_deref().cloned();
+                value
+                    .direct(Transformation, "sort", false)
+                    .with_list_length(length)
+            }
+            ExprNode::SortBy { expr, by } => {
+                self.select_values(*expr, "sort by", self.many(by).indirect(Sort, "sort by"))
+            }
             ExprNode::TopKBy { expr, k, by } => Provenance::merge([
                 self.get(*expr).direct(
                     Transformation,
@@ -358,24 +478,26 @@ impl<'a> Expressions<'a> {
                 self.get(*k).indirect(Filter, "top k limit"),
                 self.many(by).indirect(Sort, "top k ranking"),
             ]),
-            ExprNode::Filter { input, by } => Provenance::merge([
-                self.get(*input)
-                    .direct(Transformation, "filter values", false),
+            ExprNode::Filter { input, by } => self.select_values(
+                *input,
+                "filter values",
                 self.get(*by).indirect(Filter, "filter predicate"),
-            ]),
-            ExprNode::Gather { expr, idx } => Provenance::merge([
-                self.get(*expr).direct(Transformation, "gather", false),
+            ),
+            ExprNode::Gather { expr, idx, .. } => self.select_values(
+                *expr,
+                "gather",
                 self.get(*idx).indirect(Filter, "gather indices"),
-            ]),
+            ),
             ExprNode::Slice {
                 input,
                 offset,
                 length,
-            } => Provenance::merge([
-                self.get(*input).direct(Transformation, "slice", false),
+            } => self.select_values(
+                *input,
+                "slice",
                 self.many(&[*offset, *length])
                     .indirect(Filter, "slice bounds"),
-            ]),
+            ),
             ExprNode::Explode { expr, .. } => {
                 self.get(*expr).direct(Transformation, "explode", false)
             }
@@ -387,11 +509,10 @@ impl<'a> Expressions<'a> {
                     .iter()
                     .map(|name| column(self.columns, self.node, name).cloned())
                     .collect::<Result<Vec<_>, _>>()?;
-                let mut value = Provenance::merge(parts).direct(
-                    Transformation,
-                    &format!("inferred: {description}"),
-                    false,
-                );
+                let mut value = Provenance::merge(
+                    parts.into_iter().map(Provenance::into_list_value),
+                )
+                .direct(Transformation, &format!("inferred: {description}"), false);
                 value.inferred = true;
                 value
             }
@@ -417,40 +538,5 @@ fn is_masking(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "hash" | "n_unique" | "count" | "len" | "null_count" | "approx_n_unique"
-    )
-}
-
-fn is_elementwise(name: &str) -> bool {
-    // Array explode and vertical string concat are decoded as dedicated expressions.
-    // The other operations in these families work within each outer row.
-    if let Some((namespace, _)) = name.split_once('.') {
-        if matches!(
-            namespace,
-            "ArrayFunction" | "ListFunction" | "StringFunction" | "BinaryFunction"
-        ) {
-            return !matches!(
-                name,
-                "ArrayFunction.Explode" | "StringFunction.ConcatVertical"
-            );
-        }
-    }
-    matches!(
-        name,
-        "abs" | "negate" | "sign" | "sqrt" | "cbrt" | "exp" | "log" | "log1p" | "log10"
-            | "floor" | "ceil" | "round" | "round_sig_figs" | "clip" | "hash"
-            | "BooleanFunction.Not" | "BooleanFunction.IsNull" | "BooleanFunction.IsNotNull"
-            | "BooleanFunction.IsFinite" | "BooleanFunction.IsInfinite"
-            | "BooleanFunction.IsNan" | "BooleanFunction.IsNotNan"
-            | "sin" | "cos" | "tan" | "arcsin" | "arccos" | "arctan" | "arctan2"
-            | "sinh" | "cosh" | "tanh" | "arcsinh" | "arccosh" | "arctanh"
-            | "coalesce" | "fill_null" | "sum_horizontal" | "mean_horizontal"
-            | "min_horizontal" | "max_horizontal"
-            | "BooleanFunction.IsBetween" | "BooleanFunction.IsIn" | "BooleanFunction.IsClose"
-            | "BooleanFunction.AllHorizontal" | "BooleanFunction.AnyHorizontal"
-            | "pow" | "repeat_by" | "as_list" | "as_struct" | "to_physical" | "truncate"
-            // Plural ranges emit one list per broadcast element. Explode reads the list values.
-            | "RangeFunction.IntRanges" | "RangeFunction.DateRanges"
-            | "RangeFunction.DatetimeRanges" | "RangeFunction.TimeRanges"
-            | "RangeFunction.LinearSpaces"
     )
 }

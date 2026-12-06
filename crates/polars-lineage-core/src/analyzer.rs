@@ -10,8 +10,8 @@ use std::rc::Rc;
 
 use crate::error::LineageError;
 use crate::ir::{
-    DatasetSpec, FieldSchema, JobSpec, MapFunctionKind, NamedExpr, NodeId, OutputOverrides,
-    PlanGraph, PlanNode,
+    DatasetSpec, FieldSchema, GroupKind, JobSpec, MapFunctionKind, NamedExpr, NodeId,
+    OutputOverrides, PlanGraph, PlanNode,
 };
 use crate::model::{
     Confidence, DatasetId, DatasetInfo, InputFieldDep, LineageResult, OutputFieldLineage,
@@ -395,19 +395,10 @@ impl Analyzer<'_> {
                 if matches!(node, Select { .. }) {
                     let height =
                         expressions.projection_height(exprs.iter().map(|expr| expr.expr))?;
-                    if height.inherits_input {
-                        value.rows = upstream.rows.clone();
-                    }
                     value
                         .dataset_lineage
                         .extend(height.effects.all().dependencies());
-                    value.rows.add_presence(height.effects.presence);
-                    value.rows.add_presence(height.value_controls);
-                    value.rows.multiplicity =
-                        Provenance::merge([value.rows.multiplicity, height.effects.multiplicity]);
-                    if height.may_drop_rows {
-                        value.rows.include_multiplicity_in_presence();
-                    }
+                    value.rows = height.rows(&upstream.rows);
                 }
                 value.columns.extend(columns);
                 value
@@ -436,27 +427,41 @@ impl Analyzer<'_> {
                 value
             }
             PlanNode::GroupBy {
-                input, keys, aggs, ..
+                input,
+                kind,
+                keys,
+                aggs,
+                ..
             } => {
                 let upstream = self.get(*input);
                 let mut expressions = self.expressions(id, &upstream);
                 let keys = expressions.named(keys)?;
                 let drop_multiplicity = expressions.evaluated_elementwise();
-                let aggs = expressions.grouped().named(aggs)?;
+                let aggs = expressions.named(aggs)?;
                 let key_deps = Provenance::merge(keys.iter().map(|(_, value)| value.clone()));
                 let mut value = NodeLineage {
                     columns: keys.into_iter().chain(aggs).collect(),
                     dataset_lineage: upstream.dataset_lineage.clone(),
                     rows: upstream.rows.clone(),
                 };
-                if !drop_multiplicity {
-                    value.rows.include_multiplicity_in_presence();
+                if *kind == GroupKind::Rolling {
+                    value.add_dataset_lineage(key_deps, GroupEffect, "group by");
+                } else {
+                    if drop_multiplicity {
+                        value.rows.multiplicity = Provenance::default();
+                    } else {
+                        value.rows.include_multiplicity_in_presence();
+                    }
+                    value.add_row_dependencies(key_deps, GroupEffect, "group by");
                 }
-                value.rows.multiplicity = Provenance::default();
-                value.add_row_dependencies(key_deps, GroupEffect, "group by");
                 value
             }
-            Distinct { input, subset, .. } => {
+            Distinct {
+                input,
+                subset,
+                keep,
+                ..
+            } => {
                 let mut value = self.get(*input).as_ref().clone();
                 let keys = match subset {
                     Some(subset) => subset
@@ -465,7 +470,12 @@ impl Analyzer<'_> {
                         .collect::<Result<Vec<_>, _>>()?,
                     None => value.columns.values().cloned().collect(),
                 };
-                value.rows.multiplicity = Provenance::default();
+                match keep.as_deref() {
+                    None | Some("any" | "first" | "last") => {
+                        value.rows.multiplicity = Provenance::default();
+                    }
+                    Some(_) => value.rows.include_multiplicity_in_presence(),
+                }
                 value.add_row_dependencies(Provenance::merge(keys), FilterEffect, "distinct");
                 value
             }
@@ -492,7 +502,9 @@ impl Analyzer<'_> {
                 {
                     let exploded = columns
                         .iter()
-                        .map(|name| column(&upstream.columns, id, name).cloned())
+                        .map(|name| {
+                            column(&upstream.columns, id, name).map(Provenance::list_length)
+                        })
                         .collect::<Result<Vec<_>, _>>()?;
                     let cardinality =
                         Provenance::merge(exploded).indirect(None, "explode row cardinality");
@@ -547,7 +559,7 @@ impl Analyzer<'_> {
     }
 
     fn expressions<'a>(&'a self, id: NodeId, input: &'a NodeLineage) -> Expressions<'a> {
-        Expressions::new(&self.plan.exprs, &input.columns, input.rows.all(), id)
+        Expressions::new(&self.plan.exprs, &input.columns, &input.rows, id)
     }
 
     fn scan_filter(
@@ -775,7 +787,7 @@ fn union_columns(schema: &[FieldSchema], branches: &[Rc<NodeLineage>]) -> Column
             let sources = branches
                 .iter()
                 .filter_map(|branch| branch.columns.get(&field.name).cloned());
-            (field.name.clone(), Provenance::merge(sources))
+            (field.name.clone(), Provenance::merge_choices(sources))
         })
         .collect()
 }

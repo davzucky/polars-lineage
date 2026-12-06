@@ -101,7 +101,11 @@ fn aggregation_masking_is_limited_to_discarding_original_values() {
                 args: vec![0],
             },
         ]);
-        let step = &deps(&out, "out")[0].transformations[0];
+        let value = deps(&out, "out")
+            .iter()
+            .find(|dep| dep.field == "a")
+            .unwrap();
+        let step = &value.transformations[0];
         assert_eq!(
             (&step.r#type, &step.subtype, step.masking),
             (&Direct, &Some(Aggregation), masking),
@@ -118,6 +122,7 @@ fn masking_carries_into_later_direct_transformations() {
         ExprNode::Function {
             name: "hash".into(),
             args: vec![0],
+            height: FunctionHeight::Elementwise,
         },
         ExprNode::BinaryExpr {
             left: 2,
@@ -141,6 +146,7 @@ fn masking_is_inherited_after_an_earlier_unmasked_transformation() {
         ExprNode::Function {
             name: "hash".into(),
             args: vec![1],
+            height: FunctionHeight::Elementwise,
         },
         ExprNode::Cast {
             expr: 2,
@@ -198,6 +204,7 @@ fn window_retains_aggregation_and_attaches_controls_to_its_field() {
             partition_by: vec![1],
             order_by: vec![2],
             explode_mapping: false,
+            join_mapping: false,
         },
     ]);
     let deps = deps(&out, "out");
@@ -217,6 +224,7 @@ fn a_window_on_a_plain_column_is_a_transformation() {
             partition_by: vec![0],
             order_by: vec![],
             explode_mapping: false,
+            join_mapping: false,
         },
     ]);
     let dep = &deps(&out, "out")[0];
@@ -254,7 +262,15 @@ fn sort_sortby_gather_slice_and_explode_separate_values_from_controls() {
             "sort by",
             Some(Sort),
         ),
-        (ExprNode::Gather { expr: 0, idx: 1 }, "gather", Some(Filter)),
+        (
+            ExprNode::Gather {
+                expr: 0,
+                idx: 1,
+                scalar: false,
+            },
+            "gather",
+            Some(Filter),
+        ),
         (
             ExprNode::Slice {
                 input: 0,

@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use pyo3::types::{PyDict, PyTuple};
 
 use super::{
-    attr, item, kind, string, ExprId, ExprNode, FieldSchema, NamedExpr, Object, SourceTag, Walker,
+    attr, item, kind, string, ExprId, ExprNode, FieldSchema, FunctionHeight, NamedExpr, Object,
+    SourceTag, Walker,
 };
 use pyo3::prelude::*;
 
@@ -40,7 +41,14 @@ impl<'py> Walker<'_, 'py> {
         name: String,
         args: Vec<ExprId>,
     ) -> NamedExpr {
-        self.insert_expr(output_name, ExprNode::Function { name, args })
+        self.insert_expr(
+            output_name,
+            ExprNode::Function {
+                name,
+                args,
+                height: FunctionHeight::Elementwise,
+            },
+        )
     }
 
     fn insert_expr(&mut self, output_name: String, node: ExprNode) -> NamedExpr {
@@ -86,7 +94,7 @@ impl<'py> Walker<'_, 'py> {
                     continue;
                 }
             };
-            if let ExprNode::Function { name, args } = &node {
+            if let ExprNode::Function { name, args, .. } = &node {
                 if name == "as_struct" {
                     if let Some(fields) = self.struct_members(raw, args, scope)? {
                         node = ExprNode::Struct { fields };
@@ -241,10 +249,14 @@ impl<'py> Walker<'_, 'py> {
 fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
     Ok(Some(match kind(expr)?.as_str() {
         "Column" => ExprNode::Column(attr(expr, "name")?),
-        "Literal" => ExprNode::Literal {
-            value: string(&expr.getattr("value")?)?,
-            dtype: string(&expr.getattr("dtype")?)?,
-        },
+        "Literal" => {
+            let value = expr.getattr("value")?;
+            ExprNode::Literal {
+                is_series: kind(&value)? == "PySeries",
+                value: string(&value)?,
+                dtype: string(&expr.getattr("dtype")?)?,
+            }
+        }
         "Alias" => ExprNode::Alias {
             expr: attr(expr, "expr")?,
             name: attr(expr, "name")?,
@@ -276,11 +288,13 @@ fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
             } else {
                 order_by.extract()?
             };
+            let mapping = attr::<String>(&expr.getattr("options")?, "kind")?;
             ExprNode::Window {
                 function: attr(expr, "function")?,
                 partition_by: attr(expr, "partition_by")?,
                 order_by,
-                explode_mapping: attr::<String>(&expr.getattr("options")?, "kind")? == "explode",
+                explode_mapping: mapping == "explode",
+                join_mapping: mapping == "join",
             }
         }
         "Rolling" => ExprNode::Window {
@@ -288,6 +302,7 @@ fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
             partition_by: Vec::new(),
             order_by: vec![attr(expr, "index_column")?],
             explode_mapping: false,
+            join_mapping: false,
         },
         "Function" => {
             let data = expr.getattr("function_data")?;
@@ -323,6 +338,13 @@ fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                     expr: *expr,
                     by: *by,
                 },
+                ("arg_max", _) if data.is_instance_of::<PyTuple>() && data.len()? > 1 => {
+                    ExprNode::Function {
+                        height: FunctionHeight::Preserving,
+                        name: "arg_sort".into(),
+                        args,
+                    }
+                }
                 (
                     "nan_min"
                     | "nan_max"
@@ -349,7 +371,11 @@ fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                     | "BooleanFunction.HasNulls",
                     _,
                 ) => ExprNode::Agg { name, args },
-                _ => ExprNode::Function { name, args },
+                _ => ExprNode::Function {
+                    height: function_height(&name, &data)?,
+                    name,
+                    args,
+                },
             }
         }
         "Sort" => ExprNode::Sort {
@@ -366,6 +392,7 @@ fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
         "Gather" => ExprNode::Gather {
             expr: attr(expr, "expr")?,
             idx: attr(expr, "idx")?,
+            scalar: super::opt_attr(expr, "scalar")?.unwrap_or(false),
         },
         "Slice" => ExprNode::Slice {
             input: attr(expr, "input")?,
@@ -382,6 +409,48 @@ fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
         "Len" => ExprNode::Len,
         _ => return Ok(None),
     }))
+}
+
+fn function_height(name: &str, data: &Object<'_>) -> PyResult<FunctionHeight> {
+    use FunctionHeight::*;
+
+    let height = match name {
+        "degrees" | "radians" | "abs" | "negate" | "sign" | "sqrt" | "cbrt" | "exp" | "log" | "log1p" | "log10"
+            | "floor" | "ceil" | "round" | "round_sig_figs" | "clip" | "hash"
+            | "BooleanFunction.Not" | "BooleanFunction.IsNull" | "BooleanFunction.IsNotNull"
+            | "BooleanFunction.IsFinite" | "BooleanFunction.IsInfinite"
+            | "BooleanFunction.IsNan" | "BooleanFunction.IsNotNan"
+            | "sin" | "cos" | "tan" | "arcsin" | "arccos" | "arctan" | "arctan2"
+            | "sinh" | "cosh" | "tanh" | "arcsinh" | "arccosh" | "arctanh"
+            | "coalesce" | "fill_null" | "fill_nan" | "sum_horizontal" | "mean_horizontal"
+            | "min_horizontal" | "max_horizontal"
+            | "BooleanFunction.IsBetween" | "BooleanFunction.IsIn" | "BooleanFunction.IsClose"
+            | "BooleanFunction.AllHorizontal" | "BooleanFunction.AnyHorizontal"
+            | "pow" | "repeat_by" | "as_list" | "as_struct" | "to_physical" | "truncate"
+            // Plural ranges emit one list per broadcast element. Explode reads the list values.
+            | "RangeFunction.IntRanges" | "RangeFunction.DateRanges"
+            | "RangeFunction.DatetimeRanges" | "RangeFunction.TimeRanges"
+            | "RangeFunction.LinearSpaces" => Elementwise,
+        "diff" if item::<String>(data, 1)? == "drop" => Changing,
+        "rechunk" | "reverse" | "shift" | "shift_and_fill" | "diff" | "pct_change"
+        | "cum_count" | "cum_sum" | "cum_prod" | "cum_min" | "cum_max" | "cum_sum_reverse"
+        | "fill_null_with_strategy" | "shuffle" | "set_sorted" | "interpolate" | "interpolate_by" | "rank"
+        | "rle_id" | "arg_sort" | "BooleanFunction.IsUnique" | "BooleanFunction.IsDuplicated"
+        | "BooleanFunction.IsFirstDistinct" | "BooleanFunction.IsLastDistinct" => Preserving,
+        "RangeFunction.IntRange" | "RangeFunction.DateRange" | "RangeFunction.DatetimeRange"
+        | "RangeFunction.TimeRange" | "RangeFunction.LinearSpace" | "repeat" => Generating,
+        "drop_nulls" | "drop_nans" | "unique" | "unique_stable" | "mode" | "value_counts"
+        | "rle" | "arg_unique" | "argwhere" | "reshape" | "gather_every" | "concat"
+        | "extend_constant" | "sample" | "hist" | "ArrayFunction.Explode" | "ListFunction.Explode" => Changing,
+        _ => match name.split_once('.') {
+            // Scalar reductions and explode are decoded before reaching this classifier.
+            Some(("EwmFunction", _)) => Preserving,
+            Some(("ArrayFunction" | "ListFunction" | "StringFunction" | "BinaryFunction"
+                | "TemporalFunction" | "BitwiseFunction" | "StructFunction", _)) => Elementwise,
+            _ => Unknown,
+        },
+    };
+    Ok(height)
 }
 
 fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut ExprId)) {
@@ -435,7 +504,7 @@ fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut ExprId)) {
             visit(input);
             visit(by);
         }
-        Gather { expr, idx } => {
+        Gather { expr, idx, .. } => {
             visit(expr);
             visit(idx);
         }

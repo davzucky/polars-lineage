@@ -116,6 +116,14 @@ pub enum MapFunctionKind {
     },
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupKind {
+    #[default]
+    Keys,
+    Rolling,
+    Dynamic,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlanNode {
     Scan {
@@ -175,6 +183,8 @@ pub enum PlanNode {
     },
     GroupBy {
         input: NodeId,
+        #[serde(default)]
+        kind: GroupKind,
         /// Include the index and any boundary expressions materialized by
         /// dynamic and rolling groups, even when Polars omits them from its keys.
         keys: Vec<NamedExpr>,
@@ -197,6 +207,8 @@ pub enum PlanNode {
     },
     Distinct {
         input: NodeId,
+        #[serde(default)]
+        keep: Option<String>,
         subset: Option<Vec<String>>,
         schema: Vec<FieldSchema>,
     },
@@ -267,12 +279,24 @@ impl PlanNode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FunctionHeight {
+    Elementwise,
+    Preserving,
+    Generating,
+    Changing,
+    #[default]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExprNode {
     Column(String),
     Literal {
         value: String,
         dtype: String,
+        #[serde(default)]
+        is_series: bool,
     },
     Alias {
         expr: ExprId,
@@ -307,10 +331,14 @@ pub enum ExprNode {
         order_by: Vec<ExprId>,
         #[serde(default)]
         explode_mapping: bool,
+        #[serde(default)]
+        join_mapping: bool,
     },
     Function {
         name: String,
         args: Vec<ExprId>,
+        #[serde(default)]
+        height: FunctionHeight,
     },
     Struct {
         fields: Vec<NamedExpr>,
@@ -338,6 +366,8 @@ pub enum ExprNode {
     Gather {
         expr: ExprId,
         idx: ExprId,
+        #[serde(default)]
+        scalar: bool,
     },
     Slice {
         input: ExprId,

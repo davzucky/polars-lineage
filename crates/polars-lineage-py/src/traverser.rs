@@ -111,6 +111,11 @@ struct PendingNode<'py> {
 
 impl<'py> Walker<'_, 'py> {
     fn serialized_plan(&self) -> PyResult<Value> {
+        if !self.within_serialization_budget()? {
+            return Err(PyValueError::new_err(
+                "Polars plan exceeds the serialization budget",
+            ));
+        }
         let buffer = self.nt.py().import("io")?.getattr("BytesIO")?.call0()?;
         self.frame
             .getattr("_ldf")?
@@ -409,6 +414,7 @@ impl<'py> Walker<'_, 'py> {
             "Distinct" => PlanNode::Distinct {
                 input: attr(node, "input")?,
                 subset: item(&node.getattr("options")?, 1)?,
+                keep: Some(item(&node.getattr("options")?, 0)?),
                 schema,
             },
             "Sort" => {
@@ -624,8 +630,13 @@ impl<'py> Walker<'_, 'py> {
         let scope = self.input_schema(&[input]);
         let mut keys = self.named_exprs(&node.getattr("keys")?, &scope)?;
         let options = node.getattr("options")?;
-        for name in ["dynamic", "rolling"] {
+        let mut kind = GroupKind::Keys;
+        for (name, group_kind) in [
+            ("dynamic", GroupKind::Dynamic),
+            ("rolling", GroupKind::Rolling),
+        ] {
             if let Some(options) = opt_attr::<Object<'py>>(&options, name)? {
+                kind = group_kind;
                 let index: String = attr(&options, "index_column")?;
                 if !keys.iter().any(|key| key.output_name == index) {
                     let column = self.column(index.clone());
@@ -649,6 +660,7 @@ impl<'py> Walker<'_, 'py> {
         }
         Ok(PlanNode::GroupBy {
             input,
+            kind,
             keys,
             aggs: self.named_exprs(&node.getattr("aggs")?, &scope)?,
             schema,

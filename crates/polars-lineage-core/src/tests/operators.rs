@@ -181,6 +181,7 @@ fn filter_sort_distinct_keep_separate_dataset_roles_after_projection() {
             },
             PlanNode::Distinct {
                 input: 2,
+                keep: None,
                 subset: Some(vec!["b".into()]),
                 schema: schema(&["a", "b"]),
             },
@@ -210,6 +211,7 @@ fn distinct_without_subset_depends_on_all_columns() {
             memory(0, &["a", "b"]),
             PlanNode::Distinct {
                 input: 0,
+                keep: None,
                 subset: None,
                 schema: schema(&["a", "b"]),
             },
@@ -231,6 +233,7 @@ fn group_by_keeps_direct_keys_and_aggregations_and_indirect_grouping() {
             memory(0, &["a", "b", "c"]),
             PlanNode::GroupBy {
                 input: 0,
+                kind: GroupKind::Keys,
                 keys: vec![named("a", 0), named("computed", 3)],
                 aggs: vec![named("sum", 4)],
                 schema: schema(&["a", "computed", "sum"]),
@@ -795,6 +798,7 @@ fn union_keeps_identity_when_another_branch_masks_the_same_source() {
             ExprNode::Function {
                 name: "hash".into(),
                 args: vec![0],
+                height: FunctionHeight::Elementwise,
             },
         ],
     ))
@@ -835,6 +839,7 @@ fn cast_preserves_each_masking_state_after_a_union() {
             ExprNode::Function {
                 name: "hash".into(),
                 args: vec![0],
+                height: FunctionHeight::Elementwise,
             },
             ExprNode::Cast {
                 expr: 0,
@@ -886,6 +891,7 @@ fn control_paths_keep_masking_through_a_later_dataset_effect() {
             ExprNode::Function {
                 name: "hash".into(),
                 args: vec![1],
+                height: FunctionHeight::Elementwise,
             },
             ExprNode::Filter { input: 0, by: 2 },
             col("filtered"),
@@ -935,6 +941,7 @@ fn materialized_dynamic_boundaries_resolve_to_the_grouping_index() {
             memory(0, &["time", "value"]),
             PlanNode::GroupBy {
                 input: 0,
+                kind: GroupKind::Keys,
                 keys: vec![
                     named("time", 0),
                     named("_lower_boundary", 2),
@@ -950,10 +957,12 @@ fn materialized_dynamic_boundaries_resolve_to_the_grouping_index() {
             ExprNode::Function {
                 name: "lower boundary".into(),
                 args: vec![0],
+                height: FunctionHeight::Elementwise,
             },
             ExprNode::Function {
                 name: "upper boundary".into(),
                 args: vec![0],
+                height: FunctionHeight::Elementwise,
             },
             ExprNode::Agg {
                 name: "sum".into(),

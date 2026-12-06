@@ -765,9 +765,19 @@ def test_sql_cte_join_and_case(event_for):
             "total": {
                 dep("orders", "amount", "AGGREGATION"),
                 dep("orders", "amount", "TRANSFORMATION"),
-                # SQL SUM uses a masked count to return NULL for an empty group.
+                # SQL SUM checks a masked count before returning the aggregate.
                 dep("orders", "amount", "CONDITIONAL", kind="INDIRECT", masking=True),
                 effect("customers", "active", "CONDITIONAL"),
+                *{
+                    dep(table, "*", subtype, kind="INDIRECT", masking=True)
+                    for table in ("orders", "customers")
+                    for subtype in ("AGGREGATION", "CONDITIONAL")
+                },
+                *{
+                    effect(table, field, subtype)
+                    for table, field in (("orders", "amount"), ("customers", "region"))
+                    for subtype in ("AGGREGATION", "CONDITIONAL", "FILTER")
+                },
             },
         },
         dataset={
