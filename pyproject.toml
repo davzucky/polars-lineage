@@ -8,7 +8,7 @@ version = "2.0.0"
 description = "Column-level lineage for Polars query plans."
 readme = "README.md"
 authors = [{ name = "David Zucker", email = "david@programmableproduction.com" }]
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 dependencies = ["polars>=2.0.0"]
 
 [dependency-groups]
