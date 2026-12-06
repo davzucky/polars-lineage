@@ -59,7 +59,7 @@ The repository is structured as a Cargo workspace paired with a Maturin-built Py
 
 - **`crates/polars-lineage-core` has zero Python dependencies.** Every lineage rule—multi-joins, self-joins, unions, aggregations, windows, pivots, unpivots, masking classification, and OpenLineage formatting—is unit-tested directly with `cargo test` without spinning up a Python interpreter.
 - **Deterministic output everywhere.** Maps use `BTreeMap` / sorted keys and deduplicated, canonically ordered lists (`(namespace, name, field, transformation_type, subtype)`) so identical plans always emit byte-identical JSON, Markdown, and DOT outputs.
-- **Zero execution guarantee.** Lineage extraction inspects only Polars' logical IR graph and schemas; it never calls `.collect()` or reads row data from files or databases.
+- **Query execution.** Lineage extraction inspects Polars' logical IR graph and resolved schemas without calling `.collect()`. Polars may sample input for schema inference or invoke expression UDFs with dummy data when `return_dtype` is omitted. Supply scan schemas and declare UDF output types to avoid those inference calls.
 
 ---
 

@@ -13,9 +13,10 @@ fn scan_registers_each_unique_path_and_filters_without_sourcing_row_index() {
                 "s3://bucket/z".into(),
             ],
             scan_type: "parquet".into(),
-            schema: schema(&["row", "value"]),
+            schema: schema(&["row", "value", "origin"]),
             predicate: Some(named("predicate", 0)),
             row_index: Some("row".into()),
+            include_file_paths: Some("origin".into()),
         }],
         [col("value")],
     ))
@@ -25,8 +26,50 @@ fn scan_registers_each_unique_path_and_filters_without_sourcing_row_index() {
     assert_eq!(out.inputs[0].schema, schema(&["value"]));
     assert_eq!(refs(deps(&out, "value")), [("a", "value"), ("z", "value")]);
     assert!(deps(&out, "row").is_empty());
+    assert!(deps(&out, "origin").is_empty());
     assert_eq!(refs(&out.dataset_lineage), [("a", "value"), ("z", "value")]);
     assert!(has(&out.dataset_lineage[0], Indirect, Filter));
+}
+
+#[test]
+fn opaque_node_matches_names_only_when_field_types_agree() {
+    let mut output = schema(&["a"]);
+    output[0].dtype = "String".into();
+    let out = analyze(&plan(
+        [
+            memory(0, &["a", "b"]),
+            PlanNode::Opaque {
+                inputs: vec![0],
+                description: "opaque_udf:map_batches".into(),
+                schema: output,
+            },
+        ],
+        [],
+    ))
+    .unwrap();
+    assert_eq!(
+        refs(deps(&out, "a")),
+        [("dataframe_0", "a"), ("dataframe_0", "b")]
+    );
+    assert_eq!(out.fields["a"].confidence, Confidence::Inferred);
+}
+
+#[test]
+fn opaque_leaf_with_schema_keeps_inferred_source_columns() {
+    let out = analyze(&plan(
+        [PlanNode::Opaque {
+            inputs: vec![],
+            description: "scan with BytesIO".into(),
+            schema: schema(&["value"]),
+        }],
+        [],
+    ))
+    .unwrap();
+    assert_eq!(out.inputs[0].id.namespace, "polars://memory");
+    assert_eq!(out.inputs[0].schema, schema(&["value"]));
+    assert_eq!(refs(deps(&out, "value")), [("scan_0", "value")]);
+    assert_eq!(out.fields["value"].confidence, Confidence::Inferred);
+    assert!(has(&deps(&out, "value")[0], Direct, Transformation));
 }
 
 #[test]

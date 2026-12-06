@@ -194,6 +194,7 @@ impl Analyzer<'_> {
                 schema,
                 predicate,
                 row_index,
+                include_file_paths,
                 ..
             } => {
                 let datasets = if paths.is_empty() {
@@ -204,7 +205,12 @@ impl Analyzer<'_> {
                         .map(|path| parse_dataset_uri(Some(path), &format!("scan_{id}"), None))
                         .collect()
                 };
-                let mut value = self.source(datasets, schema, row_index.as_deref());
+                let generated = row_index
+                    .iter()
+                    .chain(include_file_paths)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                let mut value = self.source(datasets, schema, &generated);
                 self.scan_filter(id, &mut value, predicate.as_ref())?;
                 value
             }
@@ -215,7 +221,7 @@ impl Analyzer<'_> {
                 selection,
             } => {
                 let dataset = parse_dataset_uri(None, &format!("dataframe_{scan_id}"), None);
-                let mut value = self.source(vec![dataset], schema, None);
+                let mut value = self.source(vec![dataset], schema, &[]);
                 self.scan_filter(id, &mut value, selection.as_ref())?;
                 if let Some(projection) = projection {
                     value.columns = project(
@@ -237,7 +243,7 @@ impl Analyzer<'_> {
                     source_name.as_deref().unwrap_or(&fallback),
                     Some("polars://python"),
                 );
-                let mut value = self.source(vec![dataset], schema, None);
+                let mut value = self.source(vec![dataset], schema, &[]);
                 self.scan_filter(id, &mut value, predicate.as_ref())?;
                 value
             }
@@ -253,10 +259,24 @@ impl Analyzer<'_> {
                         tag.namespace.as_deref(),
                     )],
                     schema,
-                    None,
+                    &[],
                 )
             }
             Join { .. } => self.join(id, node)?,
+            Opaque {
+                inputs,
+                description,
+                ..
+            } if inputs.is_empty() && !schema.is_empty() => {
+                // Some scans (for example CSV backed by BytesIO) expose a schema
+                // but no inspectable source handle.
+                let dataset = parse_dataset_uri(None, &format!("scan_{id}"), None);
+                let value = Rc::new(self.source(vec![dataset], schema, &[]));
+                NodeLineage {
+                    columns: opaque_columns(schema, &[(&value, schema)], description),
+                    ..NodeLineage::default()
+                }
+            }
             Union { inputs, .. } | HConcat { inputs, .. } | Opaque { inputs, .. } => {
                 let branches: Vec<_> = inputs.iter().map(|&input| self.get(input)).collect();
                 let mut value = NodeLineage::default();
@@ -279,7 +299,14 @@ impl Analyzer<'_> {
                         }
                     }
                     Opaque { description, .. } => {
-                        value.columns = opaque_columns(schema, &branches, description);
+                        let inputs = branches
+                            .iter()
+                            .zip(inputs)
+                            .map(|(branch, input)| {
+                                (branch.as_ref(), self.plan.nodes[input].schema())
+                            })
+                            .collect::<Vec<_>>();
+                        value.columns = opaque_columns(schema, &inputs, description);
                     }
                     _ => unreachable!(),
                 }
@@ -437,18 +464,20 @@ impl Analyzer<'_> {
         &mut self,
         datasets: Vec<DatasetId>,
         schema: &[FieldSchema],
-        generated: Option<&str>,
+        generated: &[&str],
     ) -> NodeLineage {
         let ids: BTreeSet<_> = datasets.into_iter().collect();
         for id in &ids {
-            let fields = schema.iter().filter(|f| Some(f.name.as_str()) != generated);
+            let fields = schema
+                .iter()
+                .filter(|f| !generated.contains(&f.name.as_str()));
             let stored = self.inputs.entry(id.clone()).or_default();
             merge_schema(stored, fields);
         }
         let columns = schema
             .iter()
             .map(|field| {
-                let deps = if Some(field.name.as_str()) == generated {
+                let deps = if generated.contains(&field.name.as_str()) {
                     Vec::new()
                 } else {
                     ids.iter()
@@ -606,27 +635,36 @@ fn union_columns(schema: &[FieldSchema], branches: &[Rc<NodeLineage>]) -> Column
 
 fn opaque_columns(
     schema: &[FieldSchema],
-    inputs: &[Rc<NodeLineage>],
+    inputs: &[(&NodeLineage, &[FieldSchema])],
     description: &str,
 ) -> Columns {
-    let mut combined = union_columns(schema, inputs);
     let inferred = format!("inferred: {description}");
     let all = Provenance::merge(
         inputs
             .iter()
-            .flat_map(|branch| branch.columns.values().cloned()),
+            .flat_map(|(branch, _)| branch.columns.values().cloned()),
     );
-    for (name, value) in &mut combined {
-        let original = if inputs
-            .iter()
-            .any(|branch| branch.columns.contains_key(name))
-        {
-            std::mem::take(value)
-        } else {
-            all.clone()
-        };
-        *value = original.direct(Transform, &inferred, false);
-        value.inferred = true;
-    }
-    combined
+    schema
+        .iter()
+        .map(|field| {
+            let matching = inputs
+                .iter()
+                .filter_map(|(branch, input_schema)| {
+                    input_schema
+                        .contains(field)
+                        .then(|| branch.columns.get(&field.name))
+                        .flatten()
+                        .cloned()
+                })
+                .collect::<Vec<_>>();
+            let mut value = if matching.is_empty() {
+                all.clone()
+            } else {
+                Provenance::merge(matching)
+            }
+            .direct(Transform, &inferred, false);
+            value.inferred = true;
+            (field.name.clone(), value)
+        })
+        .collect()
 }

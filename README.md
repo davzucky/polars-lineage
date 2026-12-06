@@ -6,9 +6,25 @@ columns that influence results through joins, filters, and other operations.
 The crate exports OpenLineage 2-0-2 run events with column lineage and schema
 facets, plus JSON, Markdown, and Graphviz DOT.
 
-The Python package currently exposes `polars_lineage.__version__` and
-`polars_lineage.core_version()`. A subsequent change will connect Polars
-`LazyFrame` plans to the Rust analyzer.
+Import `polars_lineage` to register the `LazyFrame.lineage` namespace. It
+inspects the plan without executing the query. File scans and lazy sinks supply
+dataset names automatically. Use `add_source` to name an in-memory source or
+override the identity of a scanned dataset. Declare UDF output types with
+`return_dtype` or an output `schema` so Polars can resolve the plan without
+calling your function for type inference.
+
+```python
+import polars as pl
+import polars_lineage
+
+orders = pl.scan_parquet("orders.parquet")
+report = orders.group_by("customer_id").agg(pl.col("amount").sum())
+event = polars_lineage.extract(report, output_uri="customer_totals.parquet")
+```
+
+Use `report.lineage.to_openlineage_json()` for an event as JSON,
+`report.lineage.column_lineage_facet()` for a standalone facet, or
+`report.lineage.to_json()`, `to_markdown()`, and `to_dot()` for other exports.
 
 ## Development
 

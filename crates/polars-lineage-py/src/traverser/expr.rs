@@ -1,0 +1,585 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use pyo3::types::{PyDict, PyTuple};
+
+use super::{attr, item, kind, string, ExprId, ExprNode, FieldSchema, NamedExpr, Object, Walker};
+use pyo3::prelude::*;
+
+impl<'py> Walker<'_, 'py> {
+    pub(super) fn named_exprs(
+        &mut self,
+        exprs: &Object<'py>,
+        scope: &[FieldSchema],
+    ) -> PyResult<Vec<NamedExpr>> {
+        exprs
+            .try_iter()?
+            .map(|expr| self.named_expr(&expr?, scope))
+            .collect()
+    }
+
+    pub(super) fn optional_expr(
+        &mut self,
+        node: &Object<'py>,
+        name: &str,
+        scope: &[FieldSchema],
+    ) -> PyResult<Option<NamedExpr>> {
+        super::opt_attr::<Object<'py>>(node, name)?
+            .map(|expr| self.named_expr(&expr, scope))
+            .transpose()
+    }
+
+    pub(super) fn column(&mut self, name: String) -> NamedExpr {
+        self.insert_expr(name.clone(), ExprNode::Column(name))
+    }
+
+    pub(super) fn transformation(
+        &mut self,
+        output_name: String,
+        name: String,
+        args: Vec<ExprId>,
+    ) -> NamedExpr {
+        self.insert_expr(output_name, ExprNode::Function { name, args })
+    }
+
+    fn insert_expr(&mut self, output_name: String, node: ExprNode) -> NamedExpr {
+        let expr = self.exprs.len();
+        self.exprs.insert(expr, node);
+        NamedExpr { output_name, expr }
+    }
+
+    pub(super) fn named_expr(
+        &mut self,
+        expr: &Object<'py>,
+        scope: &[FieldSchema],
+    ) -> PyResult<NamedExpr> {
+        self.expression(attr(expr, "node")?, attr(expr, "output_name")?, scope)
+    }
+
+    pub(super) fn expression(
+        &mut self,
+        raw: ExprId,
+        output_name: String,
+        scope: &[FieldSchema],
+    ) -> PyResult<NamedExpr> {
+        // Opaque expressions recover columns in the current output's scope.
+        // Use a fresh ID map for each named expression to keep that context local.
+        let root = self.exprs.len();
+        let mut ids = BTreeMap::from([(raw, root)]);
+        let mut stack = vec![raw];
+        let mut next = root + 1;
+        let mut opaque: BTreeMap<String, Vec<ExprId>> = BTreeMap::new();
+        while let Some(raw) = stack.pop() {
+            let mut children = Vec::new();
+            let mut node = match self.nt.call_method1("view_expression", (raw,)) {
+                Ok(value) => match read_expr(&value)? {
+                    Some(node) => node,
+                    None => {
+                        opaque.entry(kind(&value)?).or_default().push(ids[&raw]);
+                        continue;
+                    }
+                },
+                Err(error) => {
+                    let description = error.value(self.nt.py()).str()?.to_str()?.to_owned();
+                    opaque.entry(description).or_default().push(ids[&raw]);
+                    continue;
+                }
+            };
+            visit_children(&mut node, |id| {
+                *id = *ids.entry(*id).or_insert_with(|| {
+                    children.push(*id);
+                    let id = next;
+                    next += 1;
+                    id
+                });
+            });
+            self.exprs.insert(ids[&raw], node);
+            stack.extend(children.into_iter().rev());
+        }
+        for (description, ids) in opaque {
+            self.finish_opaque(&description, &output_name, scope, ids)?;
+        }
+        Ok(NamedExpr {
+            output_name,
+            expr: root,
+        })
+    }
+
+    pub(super) fn expression_columns(&self, expr: ExprId) -> BTreeSet<String> {
+        let mut columns = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![expr];
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            match self.exprs[&id].clone() {
+                ExprNode::Column(name) => {
+                    columns.insert(name);
+                }
+                ExprNode::Opaque {
+                    referenced_columns, ..
+                } => columns.extend(referenced_columns),
+                mut expr => visit_children(&mut expr, |child| stack.push(*child)),
+            }
+        }
+        columns
+    }
+
+    fn finish_opaque(
+        &mut self,
+        error: &str,
+        output_name: &str,
+        scope: &[FieldSchema],
+        ids: Vec<ExprId>,
+    ) -> PyResult<()> {
+        if self.explain_plan.is_none() {
+            let kwargs = PyDict::new(self.frame.py());
+            kwargs.set_item("optimized", false)?;
+            self.explain_plan = Some(
+                self.frame
+                    .call_method("explain", (), Some(&kwargs))
+                    .and_then(|plan| plan.extract())
+                    .unwrap_or_default(),
+            );
+        }
+        let markers: &[&str] = match error {
+            "anonymousfunction" => &[".python_udf("],
+            "fold" => &[".fold("],
+            "cum_fold" => &[".cum_fold("],
+            "reduce" => &[".reduce("],
+            "cum_reduce" => &[".cum_reduce("],
+            "row_encode" => &[".row_encode("],
+            // Polars reports "list.eval" for both list and array evaluation.
+            "list.eval" | "arr.eval" | "array.eval" => {
+                &[".list.eval(", ".array.eval(", ".arr.eval("]
+            }
+            _ => &[],
+        };
+        let plan = self.explain_plan.as_deref().unwrap_or_default();
+        let recovered = explained_operands(
+            plan,
+            self.explain_scope,
+            &self.tagged_caches,
+            output_name,
+            markers,
+            scope,
+            ids.len(),
+        );
+        for (i, id) in ids.into_iter().enumerate() {
+            let (marker, referenced_columns) = match recovered.as_ref() {
+                Some(operands) => operands[i].clone(),
+                None => (None, scope.iter().map(|field| field.name.clone()).collect()),
+            };
+            let description = match marker {
+                Some(".list.eval(") => "opaque_udf:list.eval",
+                Some(".arr.eval(" | ".array.eval(") => "opaque_udf:arr.eval",
+                _ if error == "anonymousfunction" => "opaque_udf:python expression",
+                _ => error,
+            };
+            self.exprs.insert(
+                id,
+                ExprNode::Opaque {
+                    description: description.into(),
+                    referenced_columns,
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
+    Ok(Some(match kind(expr)?.as_str() {
+        "Column" => ExprNode::Column(attr(expr, "name")?),
+        "Literal" => ExprNode::Literal {
+            value: string(&expr.getattr("value")?)?,
+            dtype: string(&expr.getattr("dtype")?)?,
+        },
+        "Alias" => ExprNode::Alias {
+            expr: attr(expr, "expr")?,
+            name: attr(expr, "name")?,
+        },
+        "BinaryExpr" => ExprNode::BinaryExpr {
+            left: attr(expr, "left")?,
+            op: string(&expr.getattr("op")?)?,
+            right: attr(expr, "right")?,
+        },
+        "Cast" => ExprNode::Cast {
+            expr: attr(expr, "expr")?,
+            dtype: string(&expr.getattr("dtype")?)?,
+        },
+        "Agg" => ExprNode::Agg {
+            name: attr(expr, "name")?,
+            args: attr(expr, "arguments")?,
+        },
+        "Ternary" => ExprNode::Ternary {
+            predicate: attr(expr, "predicate")?,
+            truthy: attr(expr, "truthy")?,
+            falsy: attr(expr, "falsy")?,
+        },
+        "Window" => {
+            let order_by = expr.getattr("order_by")?;
+            let order_by = if order_by.is_none() {
+                Vec::new()
+            } else if let Ok(id) = order_by.extract::<ExprId>() {
+                vec![id]
+            } else {
+                order_by.extract()?
+            };
+            ExprNode::Window {
+                function: attr(expr, "function")?,
+                partition_by: attr(expr, "partition_by")?,
+                order_by,
+            }
+        }
+        "Rolling" => ExprNode::Window {
+            function: attr(expr, "function")?,
+            partition_by: Vec::new(),
+            order_by: vec![attr(expr, "index_column")?],
+        },
+        "Function" => {
+            let data = expr.getattr("function_data")?;
+            let head = if data.is_instance_of::<PyTuple>() {
+                data.get_item(0)?
+            } else {
+                data
+            };
+            let mut name = string(&head)?;
+            if name == "StructFunction.FieldByName" {
+                let data = expr.getattr("function_data")?;
+                let field: String = item(&data, 1)?;
+                name.push_str(&format!("({field})"));
+            }
+            let args = attr(expr, "input")?;
+            match name.as_str() {
+                "nan_min" | "nan_max" | "quantile" | "approx_n_unique" => {
+                    ExprNode::Agg { name, args }
+                }
+                _ => ExprNode::Function { name, args },
+            }
+        }
+        "Sort" => ExprNode::Sort {
+            expr: attr(expr, "expr")?,
+        },
+        "SortBy" => ExprNode::SortBy {
+            expr: attr(expr, "expr")?,
+            by: attr(expr, "by")?,
+        },
+        "Filter" => ExprNode::Filter {
+            input: attr(expr, "input")?,
+            by: attr(expr, "by")?,
+        },
+        "Gather" => ExprNode::Gather {
+            expr: attr(expr, "expr")?,
+            idx: attr(expr, "idx")?,
+        },
+        "Slice" => ExprNode::Slice {
+            input: attr(expr, "input")?,
+            offset: attr(expr, "offset")?,
+            length: attr(expr, "length")?,
+        },
+        "Explode" => ExprNode::Explode {
+            expr: attr(expr, "expr")?,
+        },
+        "Len" => ExprNode::Len,
+        _ => return Ok(None),
+    }))
+}
+
+fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut ExprId)) {
+    use ExprNode::*;
+    match expr {
+        Column(_) | Literal { .. } | Len | Opaque { .. } => {}
+        Alias { expr, .. } | Cast { expr, .. } | Sort { expr } | Explode { expr } => visit(expr),
+        Agg { args, .. } | Function { args, .. } => args.iter_mut().for_each(visit),
+        BinaryExpr { left, right, .. } => {
+            visit(left);
+            visit(right);
+        }
+        Ternary {
+            predicate,
+            truthy,
+            falsy,
+        } => {
+            visit(predicate);
+            visit(truthy);
+            visit(falsy);
+        }
+        Window {
+            function,
+            partition_by,
+            order_by,
+        } => {
+            visit(function);
+            partition_by.iter_mut().chain(order_by).for_each(visit);
+        }
+        SortBy { expr, by } => {
+            visit(expr);
+            by.iter_mut().for_each(visit);
+        }
+        Filter { input, by } => {
+            visit(input);
+            visit(by);
+        }
+        Gather { expr, idx } => {
+            visit(expr);
+            visit(idx);
+        }
+        Slice {
+            input,
+            offset,
+            length,
+        } => {
+            visit(input);
+            visit(offset);
+            visit(length);
+        }
+    }
+}
+
+type Operand<'a> = (Option<&'a str>, Vec<String>);
+
+fn explained_operands<'a>(
+    plan: &str,
+    explain_scope: Option<(&str, usize)>,
+    tagged_caches: &BTreeSet<u128>,
+    output_name: &str,
+    markers: &'a [&'a str],
+    scope: &[FieldSchema],
+    count: usize,
+) -> Option<Vec<Operand<'a>>> {
+    let mut expressions = plan.to_owned();
+    // Polars displays column names verbatim, including quotes and newlines.
+    // Escape them before scanning the surrounding expression.
+    for (wrapper, name) in scope
+        .iter()
+        .map(|field| ("col", field.name.as_str()))
+        .chain(std::iter::once((".alias", output_name)))
+    {
+        let quoted_name = serde_json::Value::String(name.into()).to_string();
+        let raw = format!("{wrapper}(\"{name}\")");
+        let escaped = format!("{wrapper}({quoted_name})");
+        if raw != escaped {
+            expressions = expressions.replace(&raw, &escaped);
+        }
+    }
+
+    let mut recovered: Option<Vec<Operand<'a>>> = None;
+    let lines = expression_lines(&expressions, tagged_caches);
+    let scoped_line = explain_scope.and_then(|(label, ordinal)| {
+        let (index, line) = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.starts_with(label))
+            .nth(ordinal)?;
+        if matches!(label, "WITH_COLUMNS:" | "AGGREGATE") {
+            lines.get(index + 1).copied()
+        } else {
+            Some(*line)
+        }
+    });
+    let lines = scoped_line
+        .as_ref()
+        .map_or(lines.as_slice(), std::slice::from_ref);
+    for line in lines {
+        let candidates = if let Some(list) = line
+            .strip_prefix("SELECT [")
+            .or_else(|| line.strip_prefix("SORT BY ["))
+            .or_else(|| line.strip_prefix("LEFT PLAN ON: ["))
+            .or_else(|| line.strip_prefix("RIGHT PLAN ON: ["))
+            .or_else(|| line.strip_prefix('['))
+        {
+            let (mut args, rest) = split_expressions(list);
+            if let Some(keys) = rest.trim_start().strip_prefix("BY [") {
+                args.extend(split_expressions(keys).0);
+            }
+            args
+        } else if let Some(predicate) = line
+            .strip_prefix("FILTER ")
+            .or_else(|| line.strip_prefix("SELECTION: "))
+        {
+            vec![predicate]
+        } else {
+            continue;
+        };
+
+        for candidate in candidates {
+            if !markers.is_empty() && !markers.iter().any(|marker| candidate.contains(marker)) {
+                continue;
+            }
+            let columns = named_columns(candidate);
+            let alias = candidate
+                .rsplit_once(".alias(")
+                .and_then(|(_, alias)| quoted(alias).filter(|(_, end)| &alias[*end..] == ")"))
+                .map(|(name, _)| name);
+            let matches = alias.as_deref().or_else(|| {
+                if output_name == "literal" && candidate.starts_with("dyn ") {
+                    Some("literal")
+                } else {
+                    columns.first().map(String::as_str)
+                }
+            });
+            if matches != Some(output_name)
+                || columns
+                    .iter()
+                    .any(|name| !scope.iter().any(|field| field.name == *name))
+            {
+                continue;
+            }
+            let mut operands = opaque_operands(candidate, markers);
+            if operands.len() != count {
+                operands = vec![(None, columns); count];
+            }
+            if let Some(existing) = &mut recovered {
+                for ((marker, columns), (new_marker, new_columns)) in
+                    existing.iter_mut().zip(operands)
+                {
+                    if *marker != new_marker {
+                        *marker = None;
+                    }
+                    columns.extend(new_columns);
+                }
+            } else {
+                recovered = Some(operands);
+            }
+        }
+    }
+    if let Some(operands) = &mut recovered {
+        for (_, columns) in operands {
+            columns.sort_unstable();
+            columns.dedup();
+        }
+    }
+    recovered
+}
+
+fn expression_lines<'a>(plan: &'a str, tagged_caches: &BTreeSet<u128>) -> Vec<&'a str> {
+    let mut depth = None;
+    let mut lines = Vec::new();
+    for line in plan.lines() {
+        let trimmed = line.trim();
+        let indent = line.len() - line.trim_start().len();
+        if depth.is_some_and(|depth| indent > depth) {
+            continue;
+        }
+        depth = None;
+        if let Some(cache) = trimmed
+            .strip_prefix("CACHE[id: ")
+            .and_then(|text| text.strip_suffix(']'))
+        {
+            if let Ok(cache) = uuid::Uuid::parse_str(cache) {
+                if tagged_caches.contains(&cache.as_u128()) {
+                    depth = Some(indent);
+                }
+            }
+        }
+        lines.push(trimmed);
+    }
+    lines
+}
+
+/// Visit punctuation outside quoted strings and keep track of nesting depth.
+fn punctuation(expr: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut in_string = false;
+    let mut escaped = false;
+    expr.char_indices().filter(move |&(_, ch)| {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            return false;
+        }
+        if ch == '"' {
+            in_string = true;
+            return false;
+        }
+        true
+    })
+}
+
+/// Split only the top level of a Polars expression list. Function arguments and
+/// quoted strings can both contain commas, brackets and column-like text.
+fn split_expressions(list: &str) -> (Vec<&str>, &str) {
+    let mut depth = 0_usize;
+    let mut start = 0;
+    let mut parts = Vec::new();
+    for (pos, ch) in punctuation(list) {
+        match ch {
+            '[' | '(' | '{' => depth += 1,
+            ']' if depth == 0 => {
+                parts.push(list[start..pos].trim());
+                return (parts, &list[pos + 1..]);
+            }
+            ']' | ')' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(list[start..pos].trim());
+                start = pos + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(list[start..].trim());
+    (parts, "")
+}
+
+fn opaque_operands<'a>(expr: &str, markers: &'a [&'a str]) -> Vec<Operand<'a>> {
+    let mut starts = vec![0];
+    let mut calls = Vec::new();
+    for (pos, ch) in punctuation(expr) {
+        match ch {
+            '.' => {
+                if let Some(&marker) = markers
+                    .iter()
+                    .find(|&&marker| expr[pos..].starts_with(marker))
+                {
+                    calls.push((starts.len(), *starts.last().unwrap(), pos, marker, None));
+                }
+            }
+            '[' | '(' | '{' => starts.push(pos + 1),
+            ']' | ')' | '}' if starts.len() > 1 => {
+                starts.pop();
+                if let Some(call) = calls.iter_mut().rev().find(|call| {
+                    call.4.is_none() && call.0 == starts.len() && pos >= call.2 + call.3.len()
+                }) {
+                    call.4 = Some(pos + 1);
+                }
+            }
+            ',' | ' ' | '\t' => *starts.last_mut().unwrap() = pos + 1,
+            _ => {}
+        }
+    }
+    calls
+        .into_iter()
+        .map(|(_, start, marker_pos, marker, end)| {
+            (
+                Some(marker),
+                named_columns(&expr[start..end.unwrap_or(marker_pos)]),
+            )
+        })
+        .collect()
+}
+
+fn quoted(text: &str) -> Option<(String, usize)> {
+    let mut stream = serde_json::Deserializer::from_str(text).into_iter::<String>();
+    let name = stream.next()?.ok()?;
+    Some((name, stream.byte_offset()))
+}
+
+fn named_columns(mut expr: &str) -> Vec<String> {
+    let mut columns = Vec::new();
+    while let Some(pos) = expr.find('"') {
+        let is_column = expr[..pos].ends_with("col(");
+        let Some((name, len)) = quoted(&expr[pos..]) else {
+            break;
+        };
+        expr = &expr[pos + len..];
+        if is_column && expr.starts_with(')') && !name.is_empty() {
+            columns.push(name);
+        }
+    }
+    columns
+}

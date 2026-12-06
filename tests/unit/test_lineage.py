@@ -1,0 +1,243 @@
+import gc
+import json
+from datetime import UTC, datetime
+from io import BytesIO
+from pathlib import Path
+from typing import NoReturn
+from uuid import UUID
+
+import polars as pl
+import polars_lineage as lineage
+import pytest
+from polars.io.plugins import register_io_source
+from polars.testing import assert_frame_equal
+from polars_lineage import _native
+
+
+def test_untagged_frame_preserves_order_and_nested_schema() -> None:
+    lf = pl.DataFrame({"z": [1], "a": [{"inner": {"value": "x"}}]}).lazy()
+    event = lineage.extract(lf)
+    (source,) = event["inputs"]
+    assert source["namespace"] == "polars://memory"
+    assert source["name"] == "dataframe_0"
+    (output,) = event["outputs"]
+    schema = output["facets"]["schema"]["fields"]
+    assert [field["name"] for field in schema] == ["z", "a"]
+    assert schema[1]["fields"][0]["fields"] == [
+        {"name": "value", "type": "String", "ordinal_position": 1},
+    ]
+    (dependency,) = output["facets"]["columnLineage"]["fields"]["a"]["inputFields"]
+    assert dependency["field"] == "a"
+    assert dependency["transformations"][0]["subtype"] == "IDENTITY"
+
+
+def test_scans_and_lazy_sinks_resolve_datasets(tmp_path: Path) -> None:
+    parquet = tmp_path / "orders.parquet"
+    csv = tmp_path / "accounts.csv"
+    output = tmp_path / "report.parquet"
+    pl.DataFrame({"id": [1], "amount": [20]}).write_parquet(parquet)
+    pl.DataFrame({"id": [1], "name": ["Alice"]}).write_csv(csv)
+    orders = pl.scan_parquet(parquet, row_index_name="row")
+    accounts = pl.scan_csv(csv)
+    query = orders.join(accounts, on="id").select("name", "amount", "row")
+    sink = query.sink_parquet(output, lazy=True)
+    event = sink.lineage.extract()
+
+    assert [(item["namespace"], item["name"]) for item in event["inputs"]] == [
+        ("file", str(csv)),
+        ("file", str(parquet)),
+    ]
+    (result,) = event["outputs"]
+    assert (result["namespace"], result["name"]) == ("file", str(output))
+    assert [f["name"] for f in result["facets"]["schema"]["fields"]] == ["name", "amount", "row"]
+    assert [f["name"] for f in event["inputs"][1]["facets"]["schema"]["fields"]] == ["id", "amount"]
+    assert result["facets"]["columnLineage"]["fields"]["row"]["inputFields"] == []
+    assert not output.exists()
+
+    partitioned = query.sink_parquet(
+        pl.PartitionBy(tmp_path / "partitioned", key="name"), lazy=True
+    )
+    assert partitioned.lineage.extract()["outputs"][0]["name"] == str(tmp_path / "partitioned")
+    cloud = query.sink_parquet("s3://reports/daily/summary.parquet", lazy=True)
+    assert cloud.lineage.extract()["outputs"][0]["namespace"] == "s3://reports"
+    assert cloud.lineage.extract()["outputs"][0]["name"] == "daily/summary.parquet"
+
+
+def test_tagged_sources_survive_joins_concat_and_sql() -> None:
+    orders = pl.LazyFrame({"id": [1, 2], "account_id": [4, 5], "amount": [10, 20]})
+    accounts = pl.LazyFrame({"account_id": [4, 5], "city_id": [7, 8]})
+    cities = pl.LazyFrame({"city_id": [7, 8], "city": ["Tokyo", "Paris"]})
+
+    def join(a: pl.LazyFrame, b: pl.LazyFrame, c: pl.LazyFrame) -> pl.LazyFrame:
+        return a.join(b, on="account_id", maintain_order="left").join(
+            c, on="city_id", maintain_order="left"
+        )
+
+    expected = join(orders, accounts, cities).collect()
+    assert orders.lineage.add_source(name="orders", namespace="warehouse") is orders
+    tagged_accounts = accounts.lineage.add_source(name="accounts", uri="postgres://db/raw/accounts")
+    cities.lineage.add_source(name="cities")
+    joined = join(orders, tagged_accounts, cities)
+    assert_frame_equal(joined.collect(), expected)
+    assert [item["name"] for item in joined.lineage.extract()["inputs"]] == [
+        "cities",
+        "raw.accounts",
+        "orders",
+    ]
+    assert _dependencies(joined, "city") == {("cities", "city")}
+    assert _dependencies(joined, "amount") == {("orders", "amount")}
+
+    self_joined = orders.join(orders, on="id")
+    assert [item["name"] for item in self_joined.lineage.extract()["inputs"]] == ["orders"]
+    assert _dependencies(self_joined, "amount_right") == {("orders", "amount")}
+
+    archived = pl.LazyFrame({"id": [3], "account_id": [4], "amount": [30]})
+    combined = pl.concat([orders, archived.lineage.add_source(name="archived")])
+    assert _dependencies(combined, "amount") == {("orders", "amount"), ("archived", "amount")}
+    assert combined.collect()["amount"].to_list() == [10, 20, 30]
+
+    with pl.SQLContext(orders=orders, accounts=tagged_accounts) as sql:
+        result = sql.execute("SELECT amount, city_id FROM orders JOIN accounts USING (account_id)")
+        assert _dependencies(result, "amount") == {("orders", "amount")}
+        assert _dependencies(result, "city_id") == {("raw.accounts", "city_id")}
+        assert result.sort("amount").collect().rows() == [(10, 7), (20, 8)]
+
+
+def test_named_exports_and_event_options() -> None:
+    lf = pl.LazyFrame({"a": [1]}).lineage.add_source(name="a", destination_table="legacy")
+    assert lf.lineage.extract()["outputs"][0]["name"] == "legacy"
+    assert lf.lineage.set_destination(name="result", namespace="warehouse") is lf
+    assert lf.lineage.set_job(name="load", namespace="etl") is lf
+    options = {
+        "output_name": "overridden",
+        "job_name": "custom",
+        "event_type": "START",
+        "run_id": UUID("3724f375-a43b-4b84-9d00-41c6e46cc408"),
+        "event_time": datetime(2026, 1, 2, 3, 4, tzinfo=UTC),
+        "producer": "https://example.org/lineage",
+    }
+    event = lf.lineage.extract(**options)
+    assert event == lineage.to_openlineage(lf, **options)
+    assert json.loads(lineage.to_openlineage_json(lf, indent=None, **options)) == event
+    assert json.loads(lf.lineage.to_openlineage_json(**options)) == event
+    assert event["job"] == {"namespace": "etl", "name": "custom"}
+    assert event["run"] == {"runId": str(options["run_id"])}
+    assert event["eventType"] == "START"
+    assert event["eventTime"] == "2026-01-02T03:04:00Z"
+    assert event["outputs"][0]["name"] == "overridden"
+    assert event["outputs"][0]["namespace"] == "warehouse"
+    assert (
+        lineage.column_lineage_facet(lf, producer=options["producer"])
+        == (event["outputs"][0]["facets"]["columnLineage"])
+    )
+    model = json.loads(lineage.to_json(lf))
+    assert model["job"] == {"name": "load", "namespace": "etl"}
+    assert model["output"]["id"] == {"namespace": "warehouse", "name": "result"}
+    assert "`" * 3 + "mermaid" in lineage.to_markdown(lf)
+    assert "digraph lineage" in lineage.to_dot(lf)
+    assert "warehouse / replaced" in lf.lineage.to_dot(output_name="replaced")
+
+
+@pytest.mark.parametrize("kwargs", [{"name": "  "}, {"uri": ""}, {"namespace": "\n"}])
+def test_add_source_rejects_blank_metadata(kwargs: dict[str, str]) -> None:
+    lf = pl.LazyFrame({"a": [1]})
+    with pytest.raises(ValueError, match="must be non-empty"):
+        lf.lineage.add_source(**({"name": "source"} | kwargs))
+    assert lf.lineage.extract()["inputs"][0]["name"] == "dataframe_0"
+
+
+def _dependencies(lf: pl.LazyFrame, output: str) -> set[tuple[str, str]]:
+    deps = lf.lineage.column_lineage_facet()["fields"][output]["inputFields"]
+    return {(dep["name"], dep["field"]) for dep in deps}
+
+
+def test_native_accepts_traverser_and_keeps_pushed_python_scan_predicate() -> None:
+    def never_read(*args: object) -> NoReturn:
+        raise AssertionError("Lineage read a Python IO source")
+
+    scan = register_io_source(never_read, schema={"a": pl.Int64, "b": pl.Int64})
+    query = scan.filter(pl.col("b") > 3).select("a")
+    traverser = query._ldf.with_optimizations(pl.QueryOptFlags()._pyoptflags).visit()
+    root = traverser.get_node()
+    model = json.loads(_native.extract_lineage_json(traverser, {}))
+    assert model["inputs"][0]["id"]["namespace"] == "polars://python"
+    assert model["fields"]["a"]["input_fields"][0]["field"] == "a"
+    assert model["dataset_lineage"][0]["field"] == "b"
+    assert traverser.get_node() == root
+
+
+def test_buffer_scan_and_buffer_sink_keep_lineage() -> None:
+    scan = pl.scan_csv(BytesIO(b"column\n1\n"))
+    result = json.loads(scan.lineage.to_json())
+    assert result["fields"]["column"]["confidence"] == "inferred"
+    assert result["fields"]["column"]["input_fields"][0]["field"] == "column"
+    output = BytesIO()
+    sink = scan.sink_parquet(output, lazy=True)
+    assert sink.lineage.extract()["outputs"][0]["facets"]["schema"]["fields"][0]["name"] == "column"
+    assert output.getvalue() == b""
+
+
+def test_nested_expression_nodes_and_generated_values() -> None:
+    lf = pl.LazyFrame({"a": [9, 7], "key": [1, 0], "keep": [True, False], "items": [[6], [5]]})
+    query = lf.select(
+        pl.col("a").sort().cast(pl.Float64).alias("sorted"),
+        pl.col("a").sort_by("key").alias("sort_by"),
+        pl.col("a").gather("key").alias("gathered"),
+        pl.col("a").filter("keep").alias("filtered"),
+        pl.col("a").slice(0, 1).alias("sliced"),
+        pl.col("items").explode(empty_as_null=True).alias("exploded"),
+        pl.lit(4).alias("constant"),
+        pl.len().alias("number"),
+    )
+    facet = query.lineage.column_lineage_facet()
+    fields = facet["fields"]
+    for name in ["sorted", "sort_by", "gathered", "filtered", "sliced"]:
+        assert "a" in {dep["field"] for dep in fields[name]["inputFields"]}
+    assert {dep["field"] for dep in fields["gathered"]["inputFields"]} == {"a", "key"}
+    assert {dep["field"] for dep in fields["filtered"]["inputFields"]} == {"a", "keep"}
+    assert fields["exploded"]["inputFields"][0]["field"] == "items"
+    assert fields["constant"]["inputFields"] == fields["number"]["inputFields"] == []
+
+
+def test_tagged_inputs_survive_horizontal_concat_and_original_wrapper_gc() -> None:
+    left = pl.LazyFrame({"a": [1]}).lineage.add_source(name="a")
+    right = pl.LazyFrame({"b": [2]}).lineage.add_source(name="b")
+    combined = pl.concat([left, right], how="horizontal")
+    del left, right
+    gc.collect()
+    assert _dependencies(combined, "a") == {("a", "a")}
+    assert _dependencies(combined, "b") == {("b", "b")}
+
+
+def test_file_path_metadata_is_generated_by_the_scan(tmp_path: Path) -> None:
+    path = tmp_path / "source.csv"
+    pl.DataFrame({"value": [1]}).write_csv(path)
+    scan = pl.scan_csv(path, include_file_paths="origin")
+    event = scan.lineage.extract()
+    assert [f["name"] for f in event["inputs"][0]["facets"]["schema"]["fields"]] == ["value"]
+    assert [f["name"] for f in event["outputs"][0]["facets"]["schema"]["fields"]] == [
+        "value",
+        "origin",
+    ]
+    assert _dependencies(scan, "origin") == set()
+
+
+@pytest.mark.parametrize(("include_key", "key_name"), [(False, "key"), (True, "partition")])
+def test_partitioned_sink_uses_written_schema(
+    tmp_path: Path, include_key: bool, key_name: str
+) -> None:
+    lf = pl.LazyFrame({"key": [1], "value": [2]})
+    sink = lf.sink_parquet(
+        pl.PartitionBy(tmp_path, key=pl.col("key").alias(key_name), include_key=include_key),
+        mkdir=True,
+        lazy=True,
+    )
+    event = sink.lineage.extract()
+    assert not list(tmp_path.rglob("*.parquet"))
+    sink.collect()
+    (written,) = tmp_path.rglob("*.parquet")
+    schema = event["outputs"][0]["facets"]["schema"]["fields"]
+    assert [f["name"] for f in schema] == pl.read_parquet_schema(written).names()
+    if include_key:
+        assert schema[-1]["type"] == "Int64"
+        assert {field for _, field in _dependencies(sink, "partition")} == {"key"}

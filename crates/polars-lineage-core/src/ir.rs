@@ -102,6 +102,8 @@ pub enum PlanNode {
         schema: Vec<FieldSchema>,
         predicate: Option<NamedExpr>,
         row_index: Option<String>,
+        #[serde(default)]
+        include_file_paths: Option<String>,
     },
     DataFrameScan {
         scan_id: usize,
