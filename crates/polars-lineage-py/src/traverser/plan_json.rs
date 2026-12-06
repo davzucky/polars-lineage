@@ -3,9 +3,14 @@
 use polars_lineage_core::ir::JoinValidation;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use std::collections::HashMap;
 use std::mem;
+use std::sync::Arc;
 
-use super::{join_validation::JoinOptions, scan::IpcScan};
+use super::{
+    join_validation::JoinOptions,
+    scan::{ipc_branch_kind, DslIpcNode, IpcScan},
+};
 
 const MAX_SERIALIZED_BYTES: usize = 1024 * 1024;
 
@@ -57,24 +62,15 @@ impl PlanWriter {
         self.parser.finish_joins()
     }
 
-    pub(super) fn take_ipc_scans(&mut self) -> Option<Vec<IpcScan>> {
+    pub(super) fn take_ipc_plan(&mut self) -> Option<(usize, Vec<Arc<DslIpcNode>>)> {
         if self.failed {
             return None;
         }
         self.parser.finish()?;
-        Some(
-            mem::take(&mut self.parser.scans)
-                .into_iter()
-                .filter_map(|scan| {
-                    scan.is_ipc.then(|| IpcScan {
-                        paths: scan.paths.unwrap_or_default(),
-                        row_index: scan.row_index,
-                        include_file_paths: scan.include_file_paths,
-                    })
-                })
-                .filter(|scan| !scan.paths.is_empty())
-                .collect(),
-        )
+        let [Some(root)] = self.parser.ipc_children.as_slice() else {
+            return None;
+        };
+        Some((*root, mem::take(&mut self.parser.ipc_nodes)))
     }
 }
 
@@ -83,6 +79,9 @@ enum Slot {
     Skip,
     Plan,
     Plans,
+    IpcPlan(usize),
+    IpcWrapper,
+    IpcBranch(&'static str, usize),
     Node(Option<usize>),
     DataFrame,
     FrameBytes,
@@ -91,21 +90,21 @@ enum Slot {
     How(usize),
     Suffix(usize),
     Validation(usize),
-    Scan(usize),
-    Sources(usize),
-    Paths(usize),
-    Path(usize),
-    ScanType(usize),
-    ScanArgs(usize),
-    RowIndex(usize),
-    ScanString(usize, ScanField),
+    Scan,
+    Sources,
+    Paths,
+    Path,
+    ScanType,
+    ScanArgs,
+    RowIndex,
+    ScanString(ScanField),
 }
 
 impl Slot {
     fn needs_string(self) -> bool {
         matches!(
             self,
-            Self::How(_) | Self::Suffix(_) | Self::Validation(_) | Self::ScanString(..)
+            Self::How(_) | Self::Suffix(_) | Self::Validation(_) | Self::ScanString(_)
         )
     }
 }
@@ -222,7 +221,10 @@ struct Parser {
     stack: Vec<State>,
     joins: Vec<Join>,
     read_scans: bool,
-    scans: Vec<Scan>,
+    scan: Scan,
+    ipc_nodes: Vec<Arc<DslIpcNode>>,
+    ipc_index: HashMap<Arc<DslIpcNode>, usize>,
+    ipc_children: Vec<Option<usize>>,
     lex: Lex,
     token: Vec<u8>,
 }
@@ -233,7 +235,10 @@ impl Default for Parser {
             stack: vec![State::Value(Slot::Plan)],
             joins: Vec::new(),
             read_scans: false,
-            scans: Vec::new(),
+            scan: Scan::default(),
+            ipc_nodes: Vec::new(),
+            ipc_index: HashMap::new(),
+            ipc_children: Vec::new(),
             lex: Lex::Start,
             token: Vec::new(),
         }
@@ -350,14 +355,13 @@ impl Parser {
 
         match (self.stack.pop()?, token) {
             (Value(slot), token) => self.value(slot, token)?,
-            (Key(_, true), Punctuation(b'}')) => {}
+            (Key(slot, true) | ObjectNext(slot), Punctuation(b'}')) => self.end_object(slot),
             (Key(slot, _), String(key)) => {
                 let value = self.field(slot, key.as_deref().unwrap_or_default())?;
                 self.stack.extend([ObjectNext(slot), Colon(value)]);
             }
             (Colon(slot), Punctuation(b':')) => self.stack.push(Value(slot)),
             (ObjectNext(slot), Punctuation(b',')) => self.stack.push(Key(slot, false)),
-            (ObjectNext(_), Punctuation(b'}')) => {}
             (ArrayItem(_, true), Punctuation(b']')) => {}
             (ArrayItem(slot, _), token) => {
                 self.stack.push(ArrayNext(slot));
@@ -370,50 +374,77 @@ impl Parser {
         Some(())
     }
 
+    fn end_object(&mut self, slot: Slot) {
+        match slot {
+            Slot::Scan => {
+                let scan = mem::take(&mut self.scan);
+                if let Some(paths) = scan.paths.filter(|paths| scan.is_ipc && !paths.is_empty()) {
+                    self.add_ipc_node(DslIpcNode::Scan(IpcScan {
+                        paths,
+                        row_index: scan.row_index,
+                        include_file_paths: scan.include_file_paths,
+                    }));
+                }
+            }
+            Slot::IpcBranch(kind, start) => {
+                let children = self.ipc_children.split_off(start);
+                self.add_ipc_node(DslIpcNode::Branch { kind, children });
+            }
+            Slot::IpcPlan(start) if self.ipc_children.len() == start => {
+                self.ipc_children.push(None);
+            }
+            _ => {}
+        }
+    }
+
+    fn add_ipc_node(&mut self, node: DslIpcNode) {
+        // Polars emits each occurrence of a cached plan. Intern the skeleton
+        // so repeated subtrees only occupy the space of their distinct shapes.
+        let index = if let Some(&index) = self.ipc_index.get(&node) {
+            index
+        } else {
+            let node = Arc::new(node);
+            let index = self.ipc_nodes.len();
+            self.ipc_nodes.push(Arc::clone(&node));
+            self.ipc_index.insert(node, index);
+            index
+        };
+        self.ipc_children.push(Some(index));
+    }
+
     fn value(&mut self, slot: Slot, token: Token) -> Option<()> {
         use Slot::*;
         use Token::*;
 
         match token {
-            Punctuation(b'{') => self.stack.push(State::Key(
-                if matches!(
-                    slot,
-                    Plan | Node(_)
-                        | DataFrame
-                        | Options(_)
-                        | Args(_)
-                        | Scan(_)
-                        | Sources(_)
-                        | Path(_)
-                        | ScanType(_)
-                        | ScanArgs(_)
-                        | RowIndex(_)
-                ) {
-                    slot
-                } else {
-                    Skip
-                },
-                true,
-            )),
+            Punctuation(b'{') => {
+                let slot = match slot {
+                    Plan if self.read_scans => IpcPlan(self.ipc_children.len()),
+                    Plan | Node(_) | DataFrame | Options(_) | Args(_) | Scan | Sources | Path
+                    | ScanType | ScanArgs | RowIndex | IpcBranch(..) | IpcWrapper => slot,
+                    _ => Skip,
+                };
+                self.stack.push(State::Key(slot, true));
+            }
             Punctuation(b'[') if matches!(slot, FrameBytes) => {
                 self.lex = Lex::FrameBytes(self::FrameBytes::First);
             }
             Punctuation(b'[') => self.stack.push(State::ArrayItem(
                 match slot {
                     Plans => Plan,
-                    Paths(id) => {
-                        self.scans[id].paths = Some(Vec::new());
-                        Path(id)
+                    Paths => {
+                        self.scan.paths = Some(Vec::new());
+                        Path
                     }
                     _ => Skip,
                 },
                 true,
             )),
             String(value) => match slot {
-                ScanString(id, field) => match field {
-                    ScanField::Path => self.scans[id].paths.as_mut()?.push(value?),
-                    ScanField::RowIndex => self.scans[id].row_index = value,
-                    ScanField::IncludeFilePaths => self.scans[id].include_file_paths = value,
+                ScanString(field) => match field {
+                    ScanField::Path => self.scan.paths.as_mut()?.push(value?),
+                    ScanField::RowIndex => self.scan.row_index = value,
+                    ScanField::IncludeFilePaths => self.scan.include_file_paths = value,
                 },
                 How(id) => self.joins[id].how = value,
                 Suffix(id) => self.joins[id].suffix = value,
@@ -439,32 +470,28 @@ impl Parser {
 
         Some(match (slot, key) {
             (Plan, "PipeWithSchema") => return None, // The callback can replace or reorder inputs.
-            (Plan, "DataFrameScan") if self.read_scans => DataFrame,
-            (DataFrame, "df") => FrameBytes,
-            (Plan, "Scan") if self.read_scans => {
-                if self
-                    .scans
-                    .last()
-                    .is_some_and(|scan| !scan.is_ipc || scan.paths.is_none())
-                {
-                    self.scans.pop();
-                }
-                let index = self.scans.len();
-                self.scans.push(self::Scan::default());
-                Scan(index)
+            (IpcPlan(_), "PipeWithSchema") => Skip,
+            (IpcPlan(_), "DataFrameScan") => DataFrame,
+            (IpcPlan(_), "Scan") => Scan,
+            (IpcPlan(start), key) => {
+                ipc_branch_kind(key).map_or(IpcWrapper, |kind| IpcBranch(kind, start))
             }
-            (Scan(id), "sources") => Sources(id),
-            (Sources(id), "Paths") => Paths(id),
-            (Path(id), "inner") => ScanString(id, ScanField::Path),
-            (Scan(id), "scan_type") => ScanType(id),
-            (ScanType(id), "Ipc") => {
-                self.scans[id].is_ipc = true;
+            (IpcBranch(..), "input" | "input_left" | "input_right") => Plan,
+            (IpcBranch(..), "inputs") => Plans,
+            (IpcWrapper, "dsl" | "input") => Plan,
+            (DataFrame, "df") => FrameBytes,
+            (Scan, "sources") => Sources,
+            (Sources, "Paths") => Paths,
+            (Path, "inner") => ScanString(ScanField::Path),
+            (Scan, "scan_type") => ScanType,
+            (ScanType, "Ipc") => {
+                self.scan.is_ipc = true;
                 Skip
             }
-            (Scan(id), "unified_scan_args") => ScanArgs(id),
-            (ScanArgs(id), "row_index") => RowIndex(id),
-            (RowIndex(id), "name") => ScanString(id, ScanField::RowIndex),
-            (ScanArgs(id), "include_file_paths") => ScanString(id, ScanField::IncludeFilePaths),
+            (Scan, "unified_scan_args") => ScanArgs,
+            (ScanArgs, "row_index") => RowIndex,
+            (RowIndex, "name") => ScanString(ScanField::RowIndex),
+            (ScanArgs, "include_file_paths") => ScanString(ScanField::IncludeFilePaths),
             (Plan, "Join") if !self.read_scans => {
                 let index = self.joins.len();
                 // Reserve the parent before its children. Polars writes their options last.
@@ -607,6 +634,35 @@ mod tests {
                 .and_then(|()| parser.finish());
             assert_eq!(result.is_some(), valid, "{input}");
         }
+    }
+
+    #[test]
+    fn ipc_writer_leaves_pipe_with_schema_branch_unresolved() {
+        let mut writer = PlanWriter::for_ipc();
+        let plan = br#"{"Union":{"inputs":[
+            {"PipeWithSchema":{"input":{"Scan":{"sources":{"Paths":[{"inner":"hidden.ipc"}]},
+                "scan_type":{"Ipc":{}}}},"callback":[0,1]}},
+            {"Scan":{"sources":{"Paths":[{"inner":"sibling.ipc"}]},"scan_type":{"Ipc":{}}}}
+        ]}}"#;
+        for chunk in plan.chunks(13) {
+            writer.write(chunk).unwrap();
+        }
+        let (root, nodes) = writer.take_ipc_plan().unwrap();
+        let DslIpcNode::Branch {
+            kind: "Union",
+            children,
+        } = nodes[root].as_ref()
+        else {
+            panic!("expected union");
+        };
+        let [None, Some(sibling)] = children.as_slice() else {
+            panic!("expected one unresolved branch and a sibling scan");
+        };
+        let DslIpcNode::Scan(scan) = nodes[*sibling].as_ref() else {
+            panic!("expected sibling scan");
+        };
+        assert_eq!(scan.paths, ["sibling.ipc"]);
+        assert_eq!(nodes.len(), 2);
     }
 
     #[test]

@@ -66,7 +66,7 @@ pub(crate) fn graph<'py>(
         next_synthetic_node: usize::MAX,
         explain_scope: None,
         source_tags: BTreeMap::new(),
-        ipc_scans: None,
+        ipc_scans: BTreeMap::new(),
         join_validations: None,
     };
     let result = walker.walk(root, registry);
@@ -93,7 +93,7 @@ struct Walker<'a, 'py> {
     next_synthetic_node: NodeId,
     explain_scope: Option<(&'static str, usize)>,
     source_tags: BTreeMap<u128, SourceTag>,
-    ipc_scans: Option<BTreeMap<NodeId, IpcScan>>,
+    ipc_scans: BTreeMap<NodeId, IpcScan>,
     join_validations: Option<BTreeMap<NodeId, JoinValidation>>,
 }
 
@@ -236,6 +236,7 @@ impl<'py> Walker<'_, 'py> {
 
         // Opaque expressions can refer to the whole explain plan. Find all
         // tagged cache boundaries before matching expressions by position.
+        self.ipc_scans = self.read_ipc_scans(root, &postorder).unwrap_or_default();
         for PendingNode {
             id,
             schema,
@@ -248,7 +249,7 @@ impl<'py> Walker<'_, 'py> {
             self.nt.call_method1("set_node", (id,))?;
             let plan = match node {
                 Ok(node) => self.plan_node(id, &node, schema, inputs)?,
-                Err(error) => self.opaque_node(root, id, &error, inputs, schema)?,
+                Err(error) => self.opaque_node(id, &error, inputs, schema)?,
             };
             self.nodes.insert(id, plan);
         }

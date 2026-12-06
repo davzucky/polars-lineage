@@ -179,14 +179,18 @@ impl<'a> Expressions<'a> {
                     pending.push(*idx);
                     height.may_drop_rows = true;
                 }
-                SortBy { expr, .. } => pending.push(*expr),
-                TopKBy { expr, k, .. } => {
+                SortBy { expr, by } => {
                     pending.push(*expr);
+                    pending.extend(by);
+                }
+                TopKBy { expr, k, by } => {
+                    pending.push(*expr);
+                    pending.extend(by);
                     height.may_drop_rows = true;
                     presence.push(self.get(*k).indirect(FilterEffect, "top k limit"));
                 }
                 Filter { input, by } => {
-                    pending.push(*input);
+                    pending.extend([*input, *by]);
                     height.may_drop_rows = true;
                     value_controls.push(self.get(*by).indirect(FilterEffect, "filter predicate"));
                 }
@@ -333,12 +337,21 @@ impl<'a> Expressions<'a> {
         control: Provenance,
     ) -> Result<Provenance, LineageError> {
         let values = self.select_values(expr, Transformation, description, control);
+        self.with_selection_rows(values, [expr], "positional selection input rows")
+    }
+
+    fn with_selection_rows(
+        &self,
+        values: Provenance,
+        operands: impl IntoIterator<Item = ExprId>,
+        description: &str,
+    ) -> Result<Provenance, LineageError> {
         let rows = self
-            .projection_height([expr])?
+            .projection_height(operands)?
             .rows(self.row_sources)
             .all()
             .without_covered_row_counts(&values)
-            .indirect(Filter, "positional selection input rows");
+            .indirect(Filter, description);
         Ok(values.with_control(&rows))
     }
 
@@ -420,11 +433,20 @@ impl<'a> Expressions<'a> {
                 ("ListFunction.Length" | "ArrayFunction.Length", [expr]) => self
                     .get(*expr)
                     .list_length()
+                    .observe_nulls()
                     .direct(Transformation, name, false),
-                ("coalesce" | "fill_null" | "ListFunction.Concat", _) => {
+                ("coalesce" | "fill_null", _) => {
+                    Provenance::merge_choices(args.iter().map(|&arg| self.get(arg).observe_nulls()))
+                        .transform_struct(name)
+                }
+                ("ListFunction.Concat", _) => {
                     Provenance::merge_choices(args.iter().map(|&arg| self.get(arg)))
                         .transform_struct(name)
                 }
+                ("BooleanFunction.IsNull" | "BooleanFunction.IsNotNull", _) => self
+                    .many(args)
+                    .observe_nulls()
+                    .direct(Transformation, name, false),
                 ("gather_every", [expr]) => {
                     self.select_positions(*expr, name, Provenance::default())?
                 }
@@ -478,7 +500,10 @@ impl<'a> Expressions<'a> {
                         .rows(self.row_sources)
                         .all()
                         .indirect(None, "implode list length");
-                    let values = self.many(args).direct(Aggregation, name, is_masking(name));
+                    let values =
+                        self.many(args)
+                            .observe_nulls()
+                            .direct(Aggregation, name, is_masking(name));
                     values.with_list_length(Some(size))
                 } else {
                     let operands = if matches!(name.as_str(), "quantile" | "index_of") {
@@ -493,7 +518,8 @@ impl<'a> Expressions<'a> {
                             [expr],
                         ) => self.select_values(*expr, Aggregation, name, Provenance::default()),
                         _ => self.many(args).direct(Aggregation, name, is_masking(name)),
-                    };
+                    }
+                    .observe_nulls();
                     let counts_duplicates = !matches!(
                         name.as_str(),
                         "min"
@@ -584,17 +610,29 @@ impl<'a> Expressions<'a> {
                     "sort by",
                     self.many(by).indirect(Sort, "sort by"),
                 );
-                self.with_operand_height(values, "sort by", [*expr], true)?
+                self.with_operand_height(
+                    values,
+                    "sort by",
+                    std::iter::once(*expr).chain(by.iter().copied()),
+                    true,
+                )?
             }
-            ExprNode::TopKBy { expr, k, by } => self.select_values(
-                *expr,
-                Transformation,
-                if by.is_empty() { "top_k" } else { "top k by" },
-                Provenance::merge([
-                    self.get(*k).indirect(Filter, "top k limit"),
-                    self.many(by).indirect(Sort, "top k ranking"),
-                ]),
-            ),
+            ExprNode::TopKBy { expr, k, by } => {
+                let values = self.select_values(
+                    *expr,
+                    Transformation,
+                    if by.is_empty() { "top_k" } else { "top k by" },
+                    Provenance::merge([
+                        self.get(*k).indirect(Filter, "top k limit"),
+                        self.many(by).indirect(Sort, "top k ranking"),
+                    ]),
+                );
+                self.with_selection_rows(
+                    values,
+                    std::iter::once(*expr).chain(by.iter().copied()),
+                    "top k input rows",
+                )?
+            }
             ExprNode::Filter { input, by } => self.select_values(
                 *input,
                 Transformation,

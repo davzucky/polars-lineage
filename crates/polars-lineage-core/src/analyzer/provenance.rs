@@ -26,6 +26,9 @@ pub(super) struct Provenance {
     pub members: Option<Rc<Columns>>,
     // Some(empty) means the list length is independent of input values.
     pub list_length: Option<Rc<Self>>,
+    // Outer joins can replace these values with nulls. Keep match controls
+    // available to null-sensitive expressions and keep plain field mappings direct.
+    nullability: Option<Rc<Self>>,
 }
 
 impl Provenance {
@@ -80,6 +83,9 @@ impl Provenance {
         let mut fields = vec![self];
         let mut parts = vec![self.clone()];
         while let Some(field) = fields.pop() {
+            if field.is_empty() {
+                parts.extend(field.nullability.as_deref().cloned());
+            }
             if let Some(length) = &field.list_length {
                 parts.push(length.as_ref().clone().indirect(None, "list length"));
             }
@@ -133,8 +139,11 @@ impl Provenance {
 
     pub fn merge(parts: impl IntoIterator<Item = Self>) -> Self {
         let mut result = Self::default();
-        for part in parts {
+        for mut part in parts {
             result.members = result.merge_members(&part);
+            if let Some(control) = part.nullability.take() {
+                result = result.with_nullability(&control);
+            }
             for (path, steps) in part.paths {
                 result.paths.entry(path).or_default().extend(steps);
             }
@@ -143,6 +152,7 @@ impl Provenance {
         result
     }
 
+    // A value chosen from several inputs can take its length from any choice.
     pub fn merge_choices(parts: impl IntoIterator<Item = Self>) -> Self {
         let parts: Vec<_> = parts.into_iter().collect();
         let length = parts
@@ -153,7 +163,11 @@ impl Provenance {
     }
 
     pub fn list_length(&self) -> Self {
-        self.list_length.as_deref().unwrap_or(self).clone()
+        match (&self.list_length, &self.nullability) {
+            (Some(length), Some(control)) => length.as_ref().clone().with_nullability(control),
+            (Some(length), None) => length.as_ref().clone(),
+            (None, _) => self.clone(),
+        }
     }
 
     pub fn with_list_length(mut self, length: Option<Self>) -> Self {
@@ -174,13 +188,15 @@ impl Provenance {
     }
 
     fn merge_members(&self, other: &Self) -> Option<Rc<Columns>> {
-        if self.is_empty() {
-            return other.members.clone();
+        let (left, right) = match (&self.members, &other.members) {
+            (Some(left), Some(right)) => (left, right),
+            (None, _) if self.is_empty() => return other.members.clone(),
+            (_, None) if other.is_empty() => return self.members.clone(),
+            _ => return None,
+        };
+        if Rc::ptr_eq(left, right) {
+            return Some(Rc::clone(left));
         }
-        if other.is_empty() {
-            return self.members.clone();
-        }
-        let (left, right) = (self.members.as_ref()?, other.members.as_ref()?);
         if left.keys().ne(right.keys()) {
             return None;
         }
@@ -202,11 +218,13 @@ impl Provenance {
 
     pub fn indirect(self, subtype: impl Into<Option<TransformationSubtype>>, desc: &str) -> Self {
         self.into_list_value()
+            .observe_nulls()
             .apply(Indirect, subtype.into(), desc, false)
     }
 
     pub fn struct_field(&self, name: &str, description: &str) -> Self {
-        self.members
+        let mut value = self
+            .members
             .as_ref()
             .and_then(|fields| fields.get(name))
             .cloned()
@@ -216,7 +234,31 @@ impl Provenance {
                 list_length: None,
                 ..self.clone().into_list_value()
             })
-            .transform_struct(description)
+            .transform_struct(description);
+        if let Some(control) = &self.nullability {
+            value = value.with_nullability(control);
+        }
+        value
+    }
+
+    pub fn with_nullability(mut self, control: &Rc<Self>) -> Self {
+        if !control.is_empty() {
+            self.nullability = Some(match self.nullability {
+                Some(previous) if !Rc::ptr_eq(&previous, control) => Rc::new(Self::merge([
+                    previous.as_ref().clone(),
+                    control.as_ref().clone(),
+                ])),
+                _ => Rc::clone(control),
+            });
+        }
+        self
+    }
+
+    pub fn observe_nulls(mut self) -> Self {
+        match self.nullability.take() {
+            Some(control) => self.with_control(&control),
+            None => self,
+        }
     }
 
     pub fn transform_struct(self, description: &str) -> Self {

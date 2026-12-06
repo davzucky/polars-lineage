@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use crate::ir::{ExprId, ExprNode, JoinKind, JoinValidation, NodeId, PlanNode};
 use crate::model::TransformationSubtype::Join;
@@ -53,6 +54,7 @@ impl Analyzer<'_> {
         };
         let mut dropped_left = BTreeSet::new();
         let mut dropped_right = BTreeSet::new();
+        let mut coalesced_full_keys = BTreeSet::new();
         if *join_type == JoinKind::AsOf {
             // The primary key comes first. Remaining pairs are the as-of "by" keys.
             dropped_right.extend(keys.iter().skip(1).flatten().map(|&(_, r)| r));
@@ -105,8 +107,11 @@ impl Analyzer<'_> {
                 if *join_type == JoinKind::Full {
                     for &(l, r) in keys.iter().flatten() {
                         let source = value.columns.get_mut(l).expect("resolved left key");
-                        *source =
-                            Provenance::merge([std::mem::take(source), right.columns[r].clone()]);
+                        *source = Provenance::merge_choices([
+                            std::mem::take(source),
+                            right.columns[r].clone(),
+                        ]);
+                        coalesced_full_keys.insert(l);
                     }
                 }
             }
@@ -133,6 +138,10 @@ impl Analyzer<'_> {
         }
 
         value.inherit(&[left.clone(), right.clone()]);
+        if left_only {
+            // Right-side duplicates cannot change whether a key exists.
+            value.rows.multiplicity = left.rows.multiplicity.clone();
+        }
         let preserved_rows = match (join_type, validation) {
             (JoinKind::AsOf, _)
             | (JoinKind::Left, JoinValidation::ManyToOne | JoinValidation::OneToOne) => {
@@ -147,16 +156,19 @@ impl Analyzer<'_> {
             value.rows = rows.clone();
         }
         if preserved_rows.is_none() || predicate.is_some() {
-            value.rows.include_multiplicity_in_presence();
-            value.add_row_dependencies(key_deps, Join, "join key");
+            if !left_only {
+                value.rows.include_multiplicity_in_presence();
+            }
+            value.add_row_dependencies(key_deps.clone(), Join, "join key");
         } else {
-            value.add_dataset_lineage(key_deps, Join, "join key");
+            value.add_dataset_lineage(key_deps.clone(), Join, "join key");
         }
         if matches!(join_type, JoinKind::Left | JoinKind::Right)
             && *validation == JoinValidation::Unknown
         {
             value.rows.presence.inferred = true;
         }
+        let mut match_controls = vec![key_deps.indirect(Join, "join key")];
         if let Some(predicate) = predicate {
             // Predicates refer to names in the joined scope, including right-side suffixes.
             // Pre-coalescing keys and keys from a semi/anti join can also be referenced.
@@ -185,7 +197,44 @@ impl Analyzer<'_> {
                 ..NodeLineage::default()
             };
             let deps = self.expressions(id, &scope).value(predicate.expr)?;
-            value.add_row_dependencies(deps, Join, "join predicate");
+            value.add_row_dependencies(deps.clone(), Join, "join predicate");
+            match_controls.push(deps.indirect(Join, "join predicate"));
+        }
+        if matches!(
+            join_type,
+            JoinKind::Left | JoinKind::Right | JoinKind::Full | JoinKind::AsOf
+        ) {
+            let matches = Provenance::merge(match_controls);
+            let controls = |rows: &RowSources| {
+                Rc::new(Provenance::merge([
+                    matches.clone(),
+                    rows.presence.clone().indirect(Join, "join input rows"),
+                ]))
+            };
+            if matches!(join_type, JoinKind::Right | JoinKind::Full) {
+                let control = controls(&left.rows);
+                for name in left.columns.keys() {
+                    if !dropped_left.contains(name.as_str())
+                        && !coalesced_full_keys.contains(name.as_str())
+                    {
+                        let source = value.columns.get_mut(name).expect("retained left column");
+                        *source = std::mem::take(source).with_nullability(&control);
+                    }
+                }
+            }
+            if matches!(join_type, JoinKind::Left | JoinKind::Full | JoinKind::AsOf) {
+                let control = controls(&right.rows);
+                for name in right.columns.keys() {
+                    if !dropped_right.contains(name.as_str()) {
+                        let output = right_output_name(name, suffix, &left.columns, &dropped_left);
+                        let source = value
+                            .columns
+                            .get_mut(output.as_ref())
+                            .expect("retained right column");
+                        *source = std::mem::take(source).with_nullability(&control);
+                    }
+                }
+            }
         }
         Ok(value)
     }

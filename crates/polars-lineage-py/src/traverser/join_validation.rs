@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 use super::{item, kind, plan_json::PlanWriter, string, JoinValidation, NodeId, Object, Walker};
 
@@ -32,6 +33,10 @@ impl Walker<'_, '_> {
         let mut outer_joins = Vec::new();
         let mut bytes = 0usize;
         let complete = self.visit_plan_occurrences(self.root, |id, node, inputs| {
+            let schema = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
+            if !charge_enum_dictionaries(schema.iter().map(|(_, dtype)| dtype), &mut bytes)? {
+                return Ok(false);
+            }
             match node {
                 Ok(node) => match kind(node)?.as_str() {
                     "DataFrameScan" => {
@@ -42,7 +47,13 @@ impl Walker<'_, '_> {
                         // Serialized rows have overhead even when their values are empty.
                         let floor = height.saturating_mul(width.max(1)).saturating_mul(16);
                         bytes = bytes.saturating_add(size.max(floor));
+                        // The frame IPC payload can contain the Enum dictionary
+                        // as well as the serialized schema.
                         if bytes > SCAN_BYTE_BUDGET
+                            || !charge_enum_dictionaries(
+                                df.call_method0("dtypes")?.extract::<Vec<_>>()?,
+                                &mut bytes,
+                            )?
                             || (height != 0 && !charge_nested_columns(&df, &mut bytes)?)
                         {
                             return Ok(false);
@@ -103,6 +114,33 @@ impl Walker<'_, '_> {
     }
 }
 
+fn charge_enum_dictionaries<'py>(
+    dtypes: impl IntoIterator<Item = Object<'py>>,
+    bytes: &mut usize,
+) -> PyResult<bool> {
+    let mut dtypes: Vec<_> = dtypes.into_iter().collect();
+    while let Some(dtype) = dtypes.pop() {
+        match string(&dtype.call_method0("base_type")?)?.as_str() {
+            "Enum" => {
+                let categories = dtype.getattr("categories")?;
+                let size: usize = categories.call_method0("estimated_size")?.extract()?;
+                *bytes = bytes.saturating_add(size.max(categories.len()?.saturating_mul(16)));
+                if *bytes > SCAN_BYTE_BUDGET {
+                    return Ok(false);
+                }
+            }
+            "List" | "Array" => dtypes.push(dtype.getattr("inner")?),
+            "Struct" => {
+                for field in dtype.getattr("fields")?.try_iter()? {
+                    dtypes.push(field?.getattr("dtype")?);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+
 fn charge_nested_columns(df: &Object<'_>, bytes: &mut usize) -> PyResult<bool> {
     let polars = df.py().import("polars")?;
     let mut columns: Vec<Object<'_>> = df.call_method0("get_columns")?.extract()?;
@@ -115,6 +153,21 @@ fn charge_nested_columns(df: &Object<'_>, bytes: &mut usize) -> PyResult<bool> {
         let base = string(&dtype.call_method0("base_type")?)?;
         let count = match base.as_str() {
             "Object" | "Unknown" => return Ok(false),
+            "Categorical" => {
+                // The schema names the registry. Only categories used by the
+                // frame contribute dictionary strings to the IPC payload.
+                let labels = polars
+                    .getattr("Series")?
+                    .call_method1("_from_pyseries", (&column,))?
+                    .call_method0("unique")?
+                    .call_method1("cast", (polars.getattr("String")?,))?;
+                let size: usize = labels.call_method0("estimated_size")?.extract()?;
+                *bytes = bytes.saturating_add(size);
+                if *bytes > SCAN_BYTE_BUDGET {
+                    return Ok(false);
+                }
+                continue;
+            }
             "Struct" => {
                 let width = dtype.getattr("fields")?.len()?;
                 *bytes = bytes.saturating_add(height.saturating_mul(width).saturating_mul(16));
@@ -152,7 +205,7 @@ fn charge_nested_columns(df: &Object<'_>, bytes: &mut usize) -> PyResult<bool> {
         let inner = string(&dtype.getattr("inner")?.call_method0("base_type")?)?;
         match inner.as_str() {
             "Object" | "Unknown" => return Ok(false),
-            "List" | "Array" | "Struct" => {
+            "List" | "Array" | "Struct" | "Categorical" => {
                 // Nested scalars come back as Series backed by slices of the child arrays.
                 for index in (0..height).rev() {
                     let child = column.call_method1("get_index", (index,))?;
