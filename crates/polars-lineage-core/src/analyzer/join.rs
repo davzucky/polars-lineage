@@ -1,12 +1,12 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-use crate::ir::{ExprId, ExprNode, JoinKind, NodeId, PlanNode};
+use crate::ir::{ExprId, ExprNode, JoinKind, JoinValidation, NodeId, PlanNode};
 use crate::model::TransformationSubtype::Join;
 use crate::LineageError;
 
 use super::provenance::{Columns, Provenance};
-use super::{Analyzer, NodeLineage};
+use super::{Analyzer, NodeLineage, RowSources};
 
 impl Analyzer<'_> {
     pub(super) fn join(
@@ -20,6 +20,7 @@ impl Analyzer<'_> {
             left_on,
             right_on,
             join_type,
+            validation,
             suffix,
             predicate,
             coalesce,
@@ -152,18 +153,25 @@ impl Analyzer<'_> {
             }
             let scope = NodeLineage {
                 columns,
-                row_sources: Provenance::merge([
-                    left.row_sources.clone(),
-                    right.row_sources.clone(),
-                ]),
+                rows: RowSources {
+                    presence: Provenance::merge([left.rows.all(), right.rows.all()]),
+                    ..RowSources::default()
+                },
                 ..NodeLineage::default()
             };
             let deps = self.expressions(id, &scope).value(predicate.expr)?;
             value.add_dataset_lineage(deps, Join, "join predicate");
         }
-        value.inherit(&[left.clone(), right]);
-        if *join_type == JoinKind::AsOf {
-            value.row_sources = left.row_sources.clone();
+        value.inherit(&[left.clone(), right.clone()]);
+        match (join_type, validation) {
+            (JoinKind::AsOf, _)
+            | (JoinKind::Left, JoinValidation::ManyToOne | JoinValidation::OneToOne) => {
+                value.rows = left.rows.clone();
+            }
+            (JoinKind::Right, JoinValidation::OneToMany | JoinValidation::OneToOne) => {
+                value.rows = right.rows.clone();
+            }
+            _ => value.rows.include_multiplicity_in_presence(),
         }
         Ok(value)
     }

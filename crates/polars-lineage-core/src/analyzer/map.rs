@@ -55,7 +55,9 @@ pub(super) fn map_columns(
                 deps.direct(Transformation, "unpivot values", false),
             );
         }
-        MapFunctionKind::Explode { columns: exploded } => {
+        MapFunctionKind::Explode {
+            columns: exploded, ..
+        } => {
             for name in exploded {
                 output.insert(
                     name.clone(),

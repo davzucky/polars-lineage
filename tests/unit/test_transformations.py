@@ -1,5 +1,5 @@
 import json
-from datetime import date
+from datetime import date, datetime, time
 from typing import Any
 
 import polars as pl
@@ -592,4 +592,193 @@ def test_opaque_plan_same_name_with_changed_type_keeps_possible_sources() -> Non
     assert _steps(facet, "a") == {
         ("a", "DIRECT", "TRANSFORMATION", False),
         ("b", "DIRECT", "TRANSFORMATION", False),
+    }
+
+
+@pytest.mark.parametrize("mode", ["window", "array"])
+def test_projection_counts_window_and_array_explode(mode: str, validate_event: Any) -> None:
+    frame = pl.LazyFrame(
+        {"g": [1, 1, 2], "items": [[1, 2], [3], [4, 5]], "a": [[1, 2], [3, 4], [5, 6]]},
+        schema_overrides={"a": pl.Array(pl.Int64, 2)},
+    ).lineage.add_source(name="orders")
+    if mode == "window":
+        query = frame.select(pl.col("items").explode().over("g", mapping_strategy="explode"))
+        field, total = "items", 5
+    else:
+        query = frame.select(pl.col("a").arr.explode())
+        field, total = "a", 6
+    assert (field, "DIRECT", "TRANSFORMATION", False) in _steps(
+        _validated_facet(query, validate_event), field
+    )
+    count = query.select(pl.len())
+    assert count.collect().item() == total
+    facet = _validated_facet(count, validate_event)
+    assert (field, "INDIRECT", None, False) in _steps(facet, "len")
+    assert ("orders", field, None) in _dataset_steps(facet)
+
+
+@pytest.mark.parametrize(
+    ("expr", "total"),
+    [
+        (pl.len().abs(), 1),
+        ((-pl.len().cast(pl.Int64)).abs().alias("wrapped"), 1),
+        (pl.when(pl.len().is_null()).then(pl.lit(0)).otherwise(pl.len() + 1), 1),
+        (pl.lit([1, 2]).explode(), 2),
+    ],
+)
+def test_fixed_projection_does_not_inherit_input_height(
+    expr: pl.Expr, total: int, validate_event: Any
+) -> None:
+    frame = pl.LazyFrame({"items": [[1, 2], [3]]}).explode("items")
+    query = frame.select(expr).select(pl.len())
+    assert query.collect().item() == total
+    assert _steps(_validated_facet(query, validate_event), "len") == set()
+
+
+@pytest.mark.parametrize("method", ["top_k_by", "bottom_k_by", "top_k", "bottom_k"])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_top_and_bottom_k_projection_height(
+    method: str, dynamic: bool, validate_event: Any
+) -> None:
+    frame = pl.LazyFrame({"x": [1, 3, 4], "key": [2, 3, 1], "k": [2, 1, 1]}).lineage.add_source(
+        name="orders"
+    )
+    k = pl.col("k").first() if dynamic else pl.lit(2)
+    expr = getattr(pl.col("x"), method)(*("key", k) if method.endswith("_by") else (k,))
+    query = frame.select(expr).select(pl.len())
+    assert query.collect().item() == 2
+    facet = _validated_facet(query, validate_event)
+    expected: set[tuple[str, str, str | None, bool]] = {("*", "DIRECT", "AGGREGATION", True)}
+    if dynamic:
+        expected.add(("k", "INDIRECT", "FILTER", False))
+    assert _steps(facet, "len") == expected
+    assert _dataset_steps(facet) == ({("orders", "k", "FILTER")} if dynamic else set())
+
+
+@pytest.mark.parametrize(
+    ("expr", "subtype"),
+    [
+        (pl.int_range(0, pl.col("n").first()), "FILTER"),
+        (pl.int_ranges(0, pl.col("n").first()).explode(), None),
+        (pl.linear_space(0, 1, pl.col("n").first()), "FILTER"),
+        (pl.repeat(0, pl.col("n").first()), "FILTER"),
+        (pl.col("n").first().repeat_by(pl.col("n").first()).explode(), None),
+    ],
+)
+@pytest.mark.parametrize("items", [[[1, 2], [3]], [[1, 2, 3], [4, 5, 6]]])
+def test_height_generating_functions_read_scalar_values(
+    expr: pl.Expr, subtype: str | None, items: list[list[int]], validate_event: Any
+) -> None:
+    frame = pl.LazyFrame({"items": items}).lineage.add_source(name="orders")
+    query = frame.explode("items").select(n=pl.len()).select(expr).select(pl.len())
+    assert query.collect().item() == sum(map(len, items))
+    facet = _validated_facet(query, validate_event)
+    assert ("items", "INDIRECT", subtype, False) in _steps(facet, "len")
+    assert ("orders", "*", subtype) in _dataset_steps(facet)
+
+
+@pytest.mark.parametrize(
+    ("expr", "stop"),
+    [
+        (pl.date_range(date(2026, 1, 1), pl.col("stop").first()), date(2026, 1, 3)),
+        (
+            pl.datetime_range(datetime(2026, 1, 1), pl.col("stop").first(), "1d"),
+            datetime(2026, 1, 3),
+        ),
+        (pl.time_range(time(0), pl.col("stop").first()), time(2)),
+    ],
+)
+def test_temporal_range_count_uses_scalar_bound(
+    expr: pl.Expr, stop: date | datetime | time, validate_event: Any
+) -> None:
+    source = pl.LazyFrame({"stop": [stop]}).lineage.add_source(name="orders")
+    query = source.select(expr).select(pl.len())
+    assert query.collect().item() == 3
+    facet = _validated_facet(query, validate_event)
+    assert _steps(facet, "len") == {("stop", "INDIRECT", "FILTER", False)}
+    assert _dataset_steps(facet) == {("orders", "stop", "FILTER")}
+
+
+@pytest.mark.parametrize(("value", "total"), [(2, 1), (3, 2)])
+def test_unclassified_function_count_can_depend_on_scalar_values(
+    value: int, total: int, validate_event: Any
+) -> None:
+    frame = pl.LazyFrame({"n": [value]}).lineage.add_source(name="orders")
+    expr = pl.concat([pl.col("n").first(), pl.lit(2)]).unique()
+    query = frame.select(expr).select(pl.len())
+    assert query.collect().item() == total
+    facet = _validated_facet(query, validate_event)
+    assert _steps(facet, "len") == {("n", "INDIRECT", "FILTER", False)}
+    assert ("orders", "n", "FILTER") in _dataset_steps(facet)
+
+
+def test_implode_preserves_row_provenance_for_explode_and_list_length(validate_event: Any) -> None:
+    frame = pl.LazyFrame({"items": [[1, 2], [3]]}).lineage.add_source(name="orders")
+    imploded = frame.explode("items").with_columns(v=pl.lit(1)).select(pl.col("v").implode())
+    for query, name in [
+        (imploded.select(pl.col("v").explode()).select(pl.len()), "len"),
+        (imploded.select(pl.col("v").list.len()), "v"),
+    ]:
+        assert query.collect().item() == 3
+        facet = _validated_facet(query, validate_event)
+        assert ("items", "INDIRECT", None, False) in _steps(facet, name)
+
+
+@pytest.mark.parametrize("operation", ["group", "distinct"])
+@pytest.mark.parametrize(
+    ("empty_as_null", "keep_nulls"), [(True, True), (False, True), (True, False)]
+)
+def test_group_count_tracks_row_presence_after_explode(
+    operation: str, empty_as_null: bool, keep_nulls: bool, validate_event: Any
+) -> None:
+    frame = pl.LazyFrame(
+        {"g": [1, 2, 3, 4], "items": [[1, 2], [], None, [3]], "keep": [True, True, True, False]}
+    ).lineage.add_source(name="orders")
+    exploded = frame.filter("keep").explode(
+        "items", empty_as_null=empty_as_null, keep_nulls=keep_nulls
+    )
+    grouped = exploded.group_by("g").agg() if operation == "group" else exploded.unique("g")
+    query = grouped.select(pl.len())
+    assert query.collect().item() == 1 + empty_as_null + keep_nulls
+    facet = _validated_facet(query, validate_event)
+    fields = {dep["field"] for dep in facet["fields"]["len"]["inputFields"]}
+    assert fields == (
+        {"*", "g", "keep"} if empty_as_null and keep_nulls else {"*", "g", "keep", "items"}
+    )
+
+
+@pytest.mark.parametrize(
+    ("validation", "fixed_left_height"),
+    [("m:1", True), ("1:1", True), ("m:m", False), ("1:m", False)],
+)
+def test_validated_left_join_count_follows_left_height(
+    validation: Any, fixed_left_height: bool, validate_event: Any
+) -> None:
+    left = pl.LazyFrame({"k": [1, 2]}).lineage.add_source(name="left")
+    right = pl.LazyFrame({"k": [1, 2], "items": [[1], [3]]}).lineage.add_source(name="right")
+    query = left.join(right.explode("items"), on="k", how="left", validate=validation).select(
+        pl.len()
+    )
+    assert query.collect().item() == 2
+    facet = _validated_facet(query, validate_event)
+    sources = {(dep["name"], dep["field"]) for dep in facet["fields"]["len"]["inputFields"]}
+    assert sources == (
+        {("left", "*")}
+        if fixed_left_height
+        else {("left", "*"), ("right", "*"), ("right", "items")}
+    )
+
+
+def test_nested_left_join_validations_stay_with_their_join(validate_event: Any) -> None:
+    left = pl.LazyFrame({"k": [1, 2]}).lineage.add_source(name="left")
+    middle = pl.LazyFrame({"k": [1, 2], "items": [[1, 2], [3]]}).lineage.add_source(name="middle")
+    right = pl.LazyFrame({"k": [1, 2], "other": [[4], [5]]}).lineage.add_source(name="right")
+    inner = left.join(middle.explode("items"), on="k", how="left")
+    query = inner.join(right.explode("other"), on="k", how="left", validate="m:1").select(pl.len())
+    assert query.collect().item() == 3
+    facet = _validated_facet(query, validate_event)
+    assert {(dep["name"], dep["field"]) for dep in facet["fields"]["len"]["inputFields"]} == {
+        ("left", "*"),
+        ("middle", "*"),
+        ("middle", "items"),
     }

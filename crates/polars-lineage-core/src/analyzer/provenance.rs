@@ -95,6 +95,21 @@ impl Provenance {
             .any(|step| step.r#type == Direct && step.subtype == Some(Identity))
     }
 
+    pub fn without_covered_row_counts(mut self, values: &Self) -> Self {
+        let value_datasets: BTreeSet<_> = values
+            .paths
+            .keys()
+            .filter(|path| path.kind == Direct)
+            .map(|path| &path.source.dataset)
+            .collect();
+        self.paths.retain(|path, _| {
+            path.kind != Direct
+                || path.source.field != "*"
+                || !value_datasets.contains(&path.source.dataset)
+        });
+        self
+    }
+
     pub fn merge(parts: impl IntoIterator<Item = Self>) -> Self {
         let mut result = Self::default();
         for part in parts {

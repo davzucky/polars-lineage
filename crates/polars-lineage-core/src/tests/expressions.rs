@@ -197,6 +197,7 @@ fn window_retains_aggregation_and_attaches_controls_to_its_field() {
             function: 4,
             partition_by: vec![1],
             order_by: vec![2],
+            explode_mapping: false,
         },
     ]);
     let deps = deps(&out, "out");
@@ -215,6 +216,7 @@ fn a_window_on_a_plain_column_is_a_transformation() {
             function: 0,
             partition_by: vec![0],
             order_by: vec![],
+            explode_mapping: false,
         },
     ]);
     let dep = &deps(&out, "out")[0];
@@ -262,7 +264,14 @@ fn sort_sortby_gather_slice_and_explode_separate_values_from_controls() {
             "slice",
             Some(Filter),
         ),
-        (ExprNode::Explode { expr: 0 }, "explode", None),
+        (
+            ExprNode::Explode {
+                expr: 0,
+                preserves_rows: false,
+            },
+            "explode",
+            None,
+        ),
     ] {
         let out = expressions([col("a"), col("b"), literal(), expr]);
         let deps = deps(&out, "out");

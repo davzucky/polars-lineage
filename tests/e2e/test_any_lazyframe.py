@@ -478,13 +478,10 @@ def test_row_count_survives_projection_of_only_generated_values(event_for):
     query = query.select(pl.len().alias("rows"))
     explode_effects = {
         dep(name, "*", None, kind="INDIRECT", masking=True) for name in ["a", "b"]
-    }
+    } | {effect("a", "x", None)}
     assert_lineage(
         event_for(query),
-        {
-            "rows": {dep(name, "*", "AGGREGATION", masking=True) for name in ["a", "b"]}
-            | explode_effects
-        },
+        {"rows": explode_effects | {effect("a", "x", "FILTER")}},
         dataset={effect("a", "x", "FILTER")} | explode_effects,
     )
 

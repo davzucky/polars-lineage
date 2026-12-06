@@ -15,10 +15,51 @@ fn join(kind: JoinKind, coalesce: Option<bool>, fields: &[&str]) -> PlanNode {
         left_on: keys.clone(),
         right_on: keys,
         join_type: kind,
+        validation: JoinValidation::default(),
         suffix: "_r".into(),
         predicate: None,
         coalesce,
         schema: schema(fields),
+    }
+}
+
+#[test]
+fn validated_right_join_count_follows_right_height() {
+    for (validation, expected) in [
+        (JoinValidation::OneToMany, vec![("dataframe_1", "*")]),
+        (JoinValidation::OneToOne, vec![("dataframe_1", "*")]),
+        (
+            JoinValidation::ManyToMany,
+            vec![("dataframe_0", "*"), ("dataframe_1", "*")],
+        ),
+        (
+            JoinValidation::ManyToOne,
+            vec![("dataframe_0", "*"), ("dataframe_1", "*")],
+        ),
+    ] {
+        let mut join = join(JoinKind::Right, Some(false), &["id", "id_r"]);
+        let PlanNode::Join {
+            validation: mode, ..
+        } = &mut join
+        else {
+            unreachable!();
+        };
+        *mode = validation;
+        let out = analyze(&plan(
+            [
+                memory(0, &["id"]),
+                memory(1, &["id"]),
+                join,
+                PlanNode::Select {
+                    input: 2,
+                    exprs: vec![named("len", 1)],
+                    schema: schema(&["len"]),
+                },
+            ],
+            [col("id"), ExprNode::Len],
+        ))
+        .unwrap();
+        assert_eq!(refs(deps(&out, "len")), expected);
     }
 }
 

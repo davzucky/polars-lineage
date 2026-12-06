@@ -1,10 +1,9 @@
 use std::collections::BTreeMap;
 
-use pyo3::exceptions::{PyNotImplementedError, PyValueError};
+use pyo3::exceptions::PyNotImplementedError;
 use pyo3::prelude::*;
-use serde_json::Value;
 
-use super::{FieldSchema, NodeId, PlanNode, Walker};
+use super::{dsl_nodes, FieldSchema, NodeId, PlanNode, Walker};
 
 pub(super) struct IpcScan {
     paths: Vec<String>,
@@ -68,19 +67,9 @@ impl Walker<'_, '_> {
         // Polars 2.2 resolves IPC schemas but its node visitor rejects the scan type.
         // Read the original scan options from the DSL. Pair scans in plan traversal
         // order, including occurrences below source tags and shared cache nodes.
-        let buffer = self.nt.py().import("io")?.getattr("BytesIO")?.call0()?;
-        self.frame
-            .getattr("_ldf")?
-            .call_method1("serialize_json", (&buffer,))?;
-        let bytes = buffer.call_method0("getvalue")?;
-        let plan: Value = serde_json::from_slice(bytes.extract()?)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let plan = self.serialized_plan()?;
         let mut scans = Vec::new();
-        let mut pending = vec![&plan];
-        while let Some(plan) = pending.pop() {
-            let Some((kind, node)) = plan.as_object().and_then(|plan| plan.iter().next()) else {
-                continue;
-            };
+        for (kind, node) in dsl_nodes(&plan) {
             if kind == "PipeWithSchema" {
                 // The callback can reorder or replace inputs during IR conversion.
                 return Ok(BTreeMap::new());
@@ -90,20 +79,6 @@ impl Walker<'_, '_> {
                 && node["sources"]["Paths"].is_array()
             {
                 scans.push(node);
-            }
-            for key in [
-                "contexts",
-                "inputs",
-                "input_right",
-                "input_left",
-                "input",
-                "dsl",
-            ] {
-                match &node[key] {
-                    Value::Array(inputs) => pending.extend(inputs.iter().rev()),
-                    input if input.is_object() => pending.push(input),
-                    _ => {}
-                }
             }
         }
 

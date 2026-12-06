@@ -74,6 +74,15 @@ pub enum JoinKind {
     Other(String),
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JoinValidation {
+    #[default]
+    ManyToMany,
+    ManyToOne,
+    OneToMany,
+    OneToOne,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MapFunctionKind {
     Unpivot {
@@ -84,6 +93,8 @@ pub enum MapFunctionKind {
     },
     Explode {
         columns: Vec<String>,
+        #[serde(default)]
+        preserves_rows: bool,
     },
     Unnest {
         columns: Vec<String>,
@@ -155,6 +166,8 @@ pub enum PlanNode {
         /// For as-of joins, put the primary key before any "by" keys.
         right_on: Vec<NamedExpr>,
         join_type: JoinKind,
+        #[serde(default)]
+        validation: JoinValidation,
         suffix: String,
         predicate: Option<NamedExpr>,
         coalesce: Option<bool>,
@@ -292,6 +305,8 @@ pub enum ExprNode {
         function: ExprId,
         partition_by: Vec<ExprId>,
         order_by: Vec<ExprId>,
+        #[serde(default)]
+        explode_mapping: bool,
     },
     Function {
         name: String,
@@ -331,6 +346,8 @@ pub enum ExprNode {
     },
     Explode {
         expr: ExprId,
+        #[serde(default)]
+        preserves_rows: bool,
     },
     Len,
     Opaque {

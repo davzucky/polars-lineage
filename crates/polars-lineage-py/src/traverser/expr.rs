@@ -280,12 +280,14 @@ fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                 function: attr(expr, "function")?,
                 partition_by: attr(expr, "partition_by")?,
                 order_by,
+                explode_mapping: attr::<String>(&expr.getattr("options")?, "kind")? == "explode",
             }
         }
         "Rolling" => ExprNode::Window {
             function: attr(expr, "function")?,
             partition_by: Vec::new(),
             order_by: vec![attr(expr, "index_column")?],
+            explode_mapping: false,
         },
         "Function" => {
             let data = expr.getattr("function_data")?;
@@ -306,6 +308,15 @@ fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                     expr: *expr,
                     k: *k,
                     by: by.to_vec(),
+                },
+                ("top_k" | "bottom_k", [expr, k]) => ExprNode::TopKBy {
+                    expr: *expr,
+                    k: *k,
+                    by: Vec::new(),
+                },
+                ("ArrayFunction.Explode", [expr]) => ExprNode::Explode {
+                    expr: *expr,
+                    preserves_rows: item::<bool>(&data, 1)? && item::<bool>(&data, 2)?,
                 },
                 ("min_by" | "max_by", [expr, by]) => ExprNode::MinMaxBy {
                     name,
@@ -361,9 +372,13 @@ fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
             offset: attr(expr, "offset")?,
             length: attr(expr, "length")?,
         },
-        "Explode" => ExprNode::Explode {
-            expr: attr(expr, "expr")?,
-        },
+        "Explode" => {
+            let (empty_as_null, keep_nulls) = attr::<(bool, bool)>(expr, "options")?;
+            ExprNode::Explode {
+                expr: attr(expr, "expr")?,
+                preserves_rows: empty_as_null && keep_nulls,
+            }
+        }
         "Len" => ExprNode::Len,
         _ => return Ok(None),
     }))
@@ -377,7 +392,7 @@ fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut ExprId)) {
         | Cast { expr, .. }
         | StructField { expr, .. }
         | Sort { expr }
-        | Explode { expr } => visit(expr),
+        | Explode { expr, .. } => visit(expr),
         Agg { args, .. } | Function { args, .. } => args.iter_mut().for_each(visit),
         Struct { fields } => fields.iter_mut().for_each(|field| visit(&mut field.expr)),
         BinaryExpr { left, right, .. }
@@ -402,6 +417,7 @@ fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut ExprId)) {
             function,
             partition_by,
             order_by,
+            ..
         } => {
             visit(function);
             partition_by.iter_mut().chain(order_by).for_each(visit);

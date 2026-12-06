@@ -477,6 +477,7 @@ fn explode_transforms_only_exploded_columns() {
             map(
                 MapFunctionKind::Explode {
                     columns: vec!["a".into()],
+                    preserves_rows: false,
                 },
                 &["a", "b"],
             ),
@@ -496,6 +497,7 @@ fn explode_cardinality_survives_projection_and_reaches_row_count() {
             map(
                 MapFunctionKind::Explode {
                     columns: vec!["items".into()],
+                    preserves_rows: false,
                 },
                 &["id", "items"],
             ),

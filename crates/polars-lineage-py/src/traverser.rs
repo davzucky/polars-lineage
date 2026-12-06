@@ -1,6 +1,7 @@
 //! Decode Polars' Python traversal API into the core's typed arenas.
 
 mod expr;
+mod join_validation;
 mod scan;
 
 use self::scan::IpcScan;
@@ -56,6 +57,7 @@ pub(crate) fn graph<'py>(
     let root = nt.call_method0("get_node")?.extract()?;
     let mut walker = Walker {
         nt,
+        root,
         frame,
         explain_plan,
         nodes: BTreeMap::new(),
@@ -64,6 +66,7 @@ pub(crate) fn graph<'py>(
         explain_scope: None,
         source_tags: BTreeMap::new(),
         ipc_scans: None,
+        join_validations: None,
     };
     let result = walker.walk(root, registry);
     let reset = walker.nt.call_method1("set_node", (root,));
@@ -81,6 +84,7 @@ pub(crate) fn graph<'py>(
 
 struct Walker<'a, 'py> {
     nt: Object<'py>,
+    root: NodeId,
     frame: &'a Object<'py>,
     explain_plan: Option<String>,
     nodes: BTreeMap<NodeId, PlanNode>,
@@ -89,6 +93,7 @@ struct Walker<'a, 'py> {
     explain_scope: Option<(&'static str, usize)>,
     source_tags: BTreeMap<u128, SourceTag>,
     ipc_scans: Option<BTreeMap<NodeId, IpcScan>>,
+    join_validations: Option<BTreeMap<NodeId, JoinValidation>>,
 }
 
 enum Visit<'py> {
@@ -105,6 +110,16 @@ struct PendingNode<'py> {
 }
 
 impl<'py> Walker<'_, 'py> {
+    fn serialized_plan(&self) -> PyResult<Value> {
+        let buffer = self.nt.py().import("io")?.getattr("BytesIO")?.call0()?;
+        self.frame
+            .getattr("_ldf")?
+            .call_method1("serialize_json", (&buffer,))?;
+        let bytes = buffer.call_method0("getvalue")?;
+        serde_json::from_slice(bytes.extract()?)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
     fn walk(&mut self, root: NodeId, registry: &Bound<'py, PyDict>) -> PyResult<()> {
         let mut stack = vec![Visit::Enter(root)];
         let mut visiting = BTreeSet::new();
@@ -347,7 +362,7 @@ impl<'py> Walker<'_, 'py> {
                 schema,
             },
             "Filter" => self.filter(node, schema)?,
-            "Join" => self.join(node, schema)?,
+            "Join" => self.join(id, node, schema)?,
             "GroupBy" => self.group_by(node, schema)?,
             "Union" => PlanNode::Union {
                 inputs: attr(node, "inputs")?,
@@ -520,6 +535,7 @@ impl<'py> Walker<'_, 'py> {
                     input_left: *input_left,
                     input_right: *input_right,
                     join_type: JoinKind::Cross,
+                    validation: JoinValidation::default(),
                     left_on: Vec::new(),
                     right_on: Vec::new(),
                     suffix: suffix.clone(),
@@ -536,7 +552,12 @@ impl<'py> Walker<'_, 'py> {
         })
     }
 
-    fn join(&mut self, node: &Object<'py>, schema: Vec<FieldSchema>) -> PyResult<PlanNode> {
+    fn join(
+        &mut self,
+        id: NodeId,
+        node: &Object<'py>,
+        schema: Vec<FieldSchema>,
+    ) -> PyResult<PlanNode> {
         let input_left = attr(node, "input_left")?;
         let input_right = attr(node, "input_right")?;
         let left_schema = self.input_schema(&[input_left]);
@@ -571,6 +592,11 @@ impl<'py> Walker<'_, 'py> {
             _ => JoinKind::Other(name),
         };
         let suffix: String = item(&options, 3)?;
+        let validation = if matches!(join_type, JoinKind::Left | JoinKind::Right) {
+            self.join_validation(id)?
+        } else {
+            JoinValidation::default()
+        };
         let mut scope = left_schema.clone();
         for mut field in right_schema {
             if left_schema.iter().any(|left| left.name == field.name) {
@@ -585,6 +611,7 @@ impl<'py> Walker<'_, 'py> {
             left_on,
             right_on,
             join_type,
+            validation,
             suffix,
             predicate: self.optional_expr(node, "predicate", &scope)?,
             coalesce: item(&options, 4)?,
@@ -642,6 +669,7 @@ impl<'py> Walker<'_, 'py> {
             },
             "explode" => MapFunctionKind::Explode {
                 columns: item(&function, 1)?,
+                preserves_rows: item::<bool>(&function, 2)? && item::<bool>(&function, 3)?,
             },
             "unnest" => MapFunctionKind::Unnest {
                 columns: item(&function, 1)?,
@@ -669,6 +697,33 @@ impl<'py> Walker<'_, 'py> {
             schema,
         })
     }
+}
+
+fn dsl_nodes(plan: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    let mut pending = vec![plan];
+    std::iter::from_fn(move || {
+        while let Some(plan) = pending.pop() {
+            let Some((kind, node)) = plan.as_object().and_then(|plan| plan.iter().next()) else {
+                continue;
+            };
+            for key in [
+                "contexts",
+                "inputs",
+                "input_right",
+                "input_left",
+                "input",
+                "dsl",
+            ] {
+                match &node[key] {
+                    Value::Array(inputs) => pending.extend(inputs.iter().rev()),
+                    input if input.is_object() => pending.push(input),
+                    _ => {}
+                }
+            }
+            return Some((kind.as_str(), node));
+        }
+        None
+    })
 }
 
 fn sink_target(value: &Value) -> (Option<String>, Option<String>) {

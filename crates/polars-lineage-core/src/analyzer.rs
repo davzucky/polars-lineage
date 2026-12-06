@@ -30,8 +30,29 @@ use TransformationSubtype::{
 struct NodeLineage {
     columns: Columns,
     dataset_lineage: Vec<InputFieldDep>,
-    // An empty source set also represents a height independent of the inputs.
-    row_sources: Provenance,
+    rows: RowSources,
+}
+
+#[derive(Clone, Default)]
+struct RowSources {
+    presence: Provenance,
+    // These sources can duplicate an input row, but cannot remove it.
+    multiplicity: Provenance,
+}
+
+impl RowSources {
+    fn all(&self) -> Provenance {
+        Provenance::merge([self.presence.clone(), self.multiplicity.clone()])
+    }
+
+    fn add_presence(&mut self, value: Provenance) {
+        self.presence = Provenance::merge([std::mem::take(&mut self.presence), value]);
+    }
+
+    fn include_multiplicity_in_presence(&mut self) {
+        let multiplicity = std::mem::take(&mut self.multiplicity);
+        self.add_presence(multiplicity);
+    }
 }
 
 impl NodeLineage {
@@ -41,7 +62,10 @@ impl NodeLineage {
                 .iter()
                 .flat_map(|s| s.dataset_lineage.iter().cloned()),
         );
-        self.row_sources = Provenance::merge(inputs.iter().map(|s| s.row_sources.clone()));
+        self.rows = RowSources {
+            presence: Provenance::merge(inputs.iter().map(|s| s.rows.presence.clone())),
+            multiplicity: Provenance::merge(inputs.iter().map(|s| s.rows.multiplicity.clone())),
+        };
     }
 
     fn add_dataset_lineage(
@@ -54,13 +78,15 @@ impl NodeLineage {
             .extend(value.indirect(subtype, description).dependencies());
     }
 
-    fn add_explode_cardinality(&mut self, operand: Provenance) {
-        if operand.is_empty() {
-            return;
-        }
-        let cardinality = operand.indirect(None, "explode row cardinality");
-        self.dataset_lineage.extend(cardinality.dependencies());
-        self.row_sources = Provenance::merge([std::mem::take(&mut self.row_sources), cardinality]);
+    fn add_row_dependencies(
+        &mut self,
+        value: Provenance,
+        subtype: TransformationSubtype,
+        description: &str,
+    ) {
+        let value = value.indirect(subtype, description);
+        self.dataset_lineage.extend(value.dependencies());
+        self.rows.add_presence(value);
     }
 }
 
@@ -328,6 +354,9 @@ impl Analyzer<'_> {
                     }
                     _ => unreachable!(),
                 }
+                if !matches!(node, Union { .. }) {
+                    value.rows.include_multiplicity_in_presence();
+                }
                 value
             }
             MergeSorted {
@@ -364,11 +393,21 @@ impl Analyzer<'_> {
                     }
                 };
                 if matches!(node, Select { .. }) {
-                    let (inherit, exploded) = expressions.projection_height(exprs)?;
-                    if inherit {
-                        value.row_sources = upstream.row_sources.clone();
+                    let height =
+                        expressions.projection_height(exprs.iter().map(|expr| expr.expr))?;
+                    if height.inherits_input {
+                        value.rows = upstream.rows.clone();
                     }
-                    value.add_explode_cardinality(exploded);
+                    value
+                        .dataset_lineage
+                        .extend(height.effects.all().dependencies());
+                    value.rows.add_presence(height.effects.presence);
+                    value.rows.add_presence(height.value_controls);
+                    value.rows.multiplicity =
+                        Provenance::merge([value.rows.multiplicity, height.effects.multiplicity]);
+                    if height.may_drop_rows {
+                        value.rows.include_multiplicity_in_presence();
+                    }
                 }
                 value.columns.extend(columns);
                 value
@@ -402,14 +441,19 @@ impl Analyzer<'_> {
                 let upstream = self.get(*input);
                 let mut expressions = self.expressions(id, &upstream);
                 let keys = expressions.named(keys)?;
-                let aggs = expressions.named(aggs)?;
+                let drop_multiplicity = expressions.evaluated_elementwise();
+                let aggs = expressions.grouped().named(aggs)?;
                 let key_deps = Provenance::merge(keys.iter().map(|(_, value)| value.clone()));
                 let mut value = NodeLineage {
                     columns: keys.into_iter().chain(aggs).collect(),
                     dataset_lineage: upstream.dataset_lineage.clone(),
-                    row_sources: upstream.row_sources.clone(),
+                    rows: upstream.rows.clone(),
                 };
-                value.add_dataset_lineage(key_deps, GroupEffect, "group by");
+                if !drop_multiplicity {
+                    value.rows.include_multiplicity_in_presence();
+                }
+                value.rows.multiplicity = Provenance::default();
+                value.add_row_dependencies(key_deps, GroupEffect, "group by");
                 value
             }
             Distinct { input, subset, .. } => {
@@ -421,7 +465,8 @@ impl Analyzer<'_> {
                         .collect::<Result<Vec<_>, _>>()?,
                     None => value.columns.values().cloned().collect(),
                 };
-                value.add_dataset_lineage(Provenance::merge(keys), FilterEffect, "distinct");
+                value.rows.multiplicity = Provenance::default();
+                value.add_row_dependencies(Provenance::merge(keys), FilterEffect, "distinct");
                 value
             }
             MapFunction {
@@ -438,14 +483,31 @@ impl Analyzer<'_> {
                 let mut value = NodeLineage {
                     columns,
                     dataset_lineage: upstream.dataset_lineage.clone(),
-                    row_sources: upstream.row_sources.clone(),
+                    rows: upstream.rows.clone(),
                 };
-                if let MapFunctionKind::Explode { columns } = function {
+                if let MapFunctionKind::Explode {
+                    columns,
+                    preserves_rows,
+                } = function
+                {
                     let exploded = columns
                         .iter()
                         .map(|name| column(&upstream.columns, id, name).cloned())
                         .collect::<Result<Vec<_>, _>>()?;
-                    value.add_explode_cardinality(Provenance::merge(exploded));
+                    let cardinality =
+                        Provenance::merge(exploded).indirect(None, "explode row cardinality");
+                    value.dataset_lineage.extend(cardinality.dependencies());
+                    if *preserves_rows {
+                        value.rows.multiplicity =
+                            Provenance::merge([value.rows.multiplicity, cardinality]);
+                    } else {
+                        value.rows.add_presence(cardinality);
+                    }
+                } else if matches!(
+                    function,
+                    MapFunctionKind::RowIndex { .. } | MapFunctionKind::Other { .. }
+                ) {
+                    value.rows.include_multiplicity_in_presence();
                 }
                 value
             }
@@ -458,7 +520,12 @@ impl Analyzer<'_> {
                 }
                 self.get(*input).as_ref().clone()
             }
-            Cache { input, .. } | Slice { input, .. } => self.get(*input).as_ref().clone(),
+            Cache { input, .. } => self.get(*input).as_ref().clone(),
+            Slice { input, .. } => {
+                let mut value = self.get(*input).as_ref().clone();
+                value.rows.include_multiplicity_in_presence();
+                value
+            }
         };
 
         // A projected in-memory scan declares its physical schema plus a separate output projection.
@@ -480,7 +547,7 @@ impl Analyzer<'_> {
     }
 
     fn expressions<'a>(&'a self, id: NodeId, input: &'a NodeLineage) -> Expressions<'a> {
-        Expressions::new(&self.plan.exprs, &input.columns, &input.row_sources, id)
+        Expressions::new(&self.plan.exprs, &input.columns, input.rows.all(), id)
     }
 
     fn scan_filter(
@@ -490,8 +557,12 @@ impl Analyzer<'_> {
         predicate: Option<&NamedExpr>,
     ) -> Result<(), LineageError> {
         if let Some(predicate) = predicate {
-            let deps = self.expressions(id, value).value(predicate.expr)?;
-            value.add_dataset_lineage(deps, FilterEffect, "filter predicate");
+            let mut expressions = self.expressions(id, value);
+            let deps = expressions.value(predicate.expr)?;
+            if !expressions.evaluated_elementwise() {
+                value.rows.include_multiplicity_in_presence();
+            }
+            value.add_row_dependencies(deps, FilterEffect, "filter predicate");
         }
         Ok(())
     }
@@ -534,16 +605,19 @@ impl Analyzer<'_> {
         NodeLineage {
             columns,
             // A row count always reads the dataset's rows. Operators can add field influences.
-            row_sources: Provenance::source(
-                &ids,
-                "*",
-                Transformation {
-                    r#type: TransformationType::Direct,
-                    subtype: Some(TransformationSubtype::Aggregation),
-                    description: "len".into(),
-                    masking: true,
-                },
-            ),
+            rows: RowSources {
+                presence: Provenance::source(
+                    &ids,
+                    "*",
+                    Transformation {
+                        r#type: TransformationType::Direct,
+                        subtype: Some(TransformationSubtype::Aggregation),
+                        description: "len".into(),
+                        masking: true,
+                    },
+                ),
+                ..RowSources::default()
+            },
             ..NodeLineage::default()
         }
     }
