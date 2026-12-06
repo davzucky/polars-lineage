@@ -87,6 +87,8 @@ pub enum MapFunctionKind {
     },
     Unnest {
         columns: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        separator: Option<String>,
     },
     Rename {
         existing: Vec<String>,
@@ -97,6 +99,7 @@ pub enum MapFunctionKind {
         offset: u32,
     },
     Rechunk,
+    Hint,
     Other {
         name: String,
     },
@@ -301,6 +304,11 @@ pub enum ExprNode {
     },
     SortBy {
         expr: ExprId,
+        by: Vec<ExprId>,
+    },
+    TopKBy {
+        expr: ExprId,
+        k: ExprId,
         by: Vec<ExprId>,
     },
     Filter {

@@ -152,11 +152,10 @@ impl Analyzer<'_> {
             }
             let scope = NodeLineage {
                 columns,
-                row_sources: left
-                    .row_sources
-                    .union(&right.row_sources)
-                    .cloned()
-                    .collect(),
+                row_sources: Provenance::merge([
+                    left.row_sources.clone(),
+                    right.row_sources.clone(),
+                ]),
                 ..NodeLineage::default()
             };
             let deps = self.expressions(id, &scope).value(predicate.expr)?;

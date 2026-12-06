@@ -1,10 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::ir::{ExprId, ExprNode, NamedExpr, NodeId};
-use crate::model::{
-    DatasetId, Transformation as Step, TransformationSubtype::*, TransformationType::Direct,
-};
+use crate::model::TransformationSubtype::*;
 use crate::LineageError;
 
 use super::postorder;
@@ -16,7 +14,7 @@ pub(super) struct Expressions<'a> {
     pub arena: &'a BTreeMap<ExprId, ExprNode>,
     pub columns: &'a Columns,
     pub node: NodeId,
-    row_sources: &'a BTreeSet<DatasetId>,
+    row_sources: &'a Provenance,
     memo: BTreeMap<ExprId, Rc<Provenance>>,
 }
 
@@ -24,7 +22,7 @@ impl<'a> Expressions<'a> {
     pub fn new(
         arena: &'a BTreeMap<ExprId, ExprNode>,
         columns: &'a Columns,
-        row_sources: &'a BTreeSet<DatasetId>,
+        row_sources: &'a Provenance,
         node: NodeId,
     ) -> Self {
         Self {
@@ -100,6 +98,7 @@ impl<'a> Expressions<'a> {
                 .copied()
                 .collect(),
             SortBy { expr, by } => std::iter::once(expr).chain(by).copied().collect(),
+            TopKBy { expr, k, by } => [*expr, *k].into_iter().chain(by.iter().copied()).collect(),
             Filter { input, by } => vec![*input, *by],
             Gather { expr, idx } => vec![*expr, *idx],
             Slice {
@@ -115,19 +114,7 @@ impl<'a> Expressions<'a> {
         let result = match expr {
             ExprNode::Column(name) => column(self.columns, self.node, name)?.clone(),
             ExprNode::Literal { .. } => Provenance::default(),
-            ExprNode::Len => {
-                // Row counts read the dataset's rows without reading any particular field.
-                Provenance::source(
-                    self.row_sources,
-                    "*",
-                    Step {
-                        r#type: Direct,
-                        subtype: Aggregation,
-                        description: "len".into(),
-                        masking: true,
-                    },
-                )
-            }
+            ExprNode::Len => self.row_sources.clone(),
             ExprNode::Alias { expr, .. } => return Ok(Rc::clone(&self.memo[expr])),
             ExprNode::BinaryExpr { left, op, right } => {
                 self.many(&[*left, *right])
@@ -190,6 +177,11 @@ impl<'a> Expressions<'a> {
             ExprNode::SortBy { expr, by } => Provenance::merge([
                 self.get(*expr).direct(Transformation, "sort by", false),
                 self.many(by).indirect(Sort, "sort by"),
+            ]),
+            ExprNode::TopKBy { expr, k, by } => Provenance::merge([
+                self.get(*expr).direct(Transformation, "top k by", false),
+                self.get(*k).indirect(Filter, "top k limit"),
+                self.many(by).indirect(Sort, "top k ranking"),
             ]),
             ExprNode::Filter { input, by } => Provenance::merge([
                 self.get(*input)

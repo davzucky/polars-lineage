@@ -24,6 +24,16 @@ def _dataset_steps(facet: dict[str, Any]) -> set[tuple[str, str, str]]:
     }
 
 
+def test_set_sorted_preserves_exact_column_lineage() -> None:
+    frame = pl.LazyFrame({"a": [1, 2], "b": [3, 4]}).set_sorted("a")
+    facet = frame.lineage.column_lineage_facet()
+    assert _steps(facet, "a") == {("a", "DIRECT", "IDENTITY", False)}
+    assert _steps(facet, "b") == {("b", "DIRECT", "IDENTITY", False)}
+    assert _dataset_steps(facet) == set()
+    fields = json.loads(frame.lineage.to_json())["fields"]
+    assert {field["confidence"] for field in fields.values()} == {"exact"}
+
+
 def test_aggregation_row_influences_and_masking() -> None:
     source = pl.LazyFrame(
         {
@@ -193,6 +203,71 @@ def test_reshapes_keep_value_and_row_dependencies() -> None:
     assert ("dataframe_0", "id", "GROUP_BY") in _dataset_steps(pivoted)
 
 
+def test_explode_cardinality_is_retained_when_items_are_projected_out(
+    validate_column_facet: Any,
+) -> None:
+    frame = pl.LazyFrame({"id": [1, 2], "items": [[1, 2], []]}).lineage.add_source(name="orders")
+    exploded = frame.explode("items")
+    count = exploded.select(pl.len()).lineage.column_lineage_facet()
+    ids = exploded.select("id").lineage.column_lineage_facet()
+    for facet in (count, ids):
+        validate_column_facet(facet)
+        assert _dataset_steps(facet) == {("orders", "items", "TRANSFORMATION")}
+    assert _steps(count, "len") == {
+        ("*", "DIRECT", "AGGREGATION", True),
+        ("items", "INDIRECT", "TRANSFORMATION", False),
+    }
+    assert _steps(ids, "id") == {("id", "DIRECT", "IDENTITY", False)}
+
+
+@pytest.mark.parametrize("separator", [None, "__"])
+def test_unnest_infers_fields_when_member_provenance_was_lost(separator: str | None) -> None:
+    frame = pl.LazyFrame({"a": [1], "b": [2], "unused": [3]})
+    record = pl.struct("a", "b").cast(pl.Struct({"a": pl.Float64, "b": pl.Float64}))
+    query = frame.select(record.alias("record"), "unused").unnest("record", separator=separator)
+    fields = json.loads(query.lineage.to_json())["fields"]
+    for field in ["a", "b"]:
+        name = field if separator is None else f"record{separator}{field}"
+        assert fields[name]["confidence"] == "inferred"
+        assert {dep["field"] for dep in fields[name]["input_fields"]} == {"a", "b"}
+    assert fields["unused"]["confidence"] == "exact"
+
+
+@pytest.mark.parametrize(
+    ("update", "expected"),
+    [
+        (pl.col("c"), {"record__a": {"record", "c"}, "record__c": {"record", "c"}}),
+        (pl.field("a") + 1, {"record__a": {"record"}}),
+    ],
+)
+def test_unnest_of_struct_with_fields_stays_inferred(
+    update: pl.Expr, expected: dict[str, set[str]]
+) -> None:
+    frame = pl.LazyFrame({"record": [{"a": 1}], "c": [2], "unused": [3]})
+    query = frame.with_columns(pl.col("record").struct.with_fields(update)).unnest(
+        "record", separator="__"
+    )
+    fields = json.loads(query.lineage.to_json())["fields"]
+    for name, inputs in expected.items():
+        assert fields[name]["confidence"] == "inferred"
+        assert {dep["field"] for dep in fields[name]["input_fields"]} == inputs
+
+
+def test_struct_members_tolerate_non_struct_dtype_from_visitor() -> None:
+    frame = pl.LazyFrame({"a": [1], "b": [2]}).select(pl.struct("a", "b").alias("record"))
+    visitor = frame._ldf.with_optimizations(pl.QueryOptFlags.none()._pyoptflags).visit()
+
+    class VisitorWithUnexpectedDtype:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(visitor, name)
+
+        def get_dtype(self, _expr: int) -> type[pl.Int64]:
+            return pl.Int64
+
+    model = json.loads(_native.extract_lineage_json(VisitorWithUnexpectedDtype(), {}))
+    assert {dep["field"] for dep in model["fields"]["record"]["input_fields"]} == {"a", "b"}
+
+
 @pytest.mark.parametrize("keys", ["id", ["id", "value"]])
 def test_merge_sorted(keys: str | list[str]) -> None:
     left = pl.LazyFrame({"id": [1], "value": [2]}).lineage.add_source(name="left")
@@ -258,6 +333,63 @@ def test_quantile_and_column_count_are_aggregations() -> None:
     ).lineage.column_lineage_facet()
     assert _steps(facet, "x") == {("x", "DIRECT", "AGGREGATION", False)}
     assert _steps(facet, "y") == {("y", "DIRECT", "AGGREGATION", True)}
+
+
+def test_function_reductions_are_aggregations() -> None:
+    frame = pl.LazyFrame({"x": [1.0, 2.0], "flag": [True, False]})
+    x, flag = pl.col("x"), pl.col("flag")
+    reductions = {
+        "null_count": x.null_count(),
+        "product": x.product(),
+        "skew": x.skew(),
+        "kurtosis": x.kurtosis(),
+        "arg_min": x.arg_min(),
+        "arg_max": x.arg_max(),
+        "entropy": x.entropy(),
+        "any": flag.any(),
+        "all": flag.all(ignore_nulls=False),
+        "n_unique": x.n_unique(),
+        "approx_n_unique": x.approx_n_unique(),
+        "nan_min": x.nan_min(),
+        "nan_max": x.nan_max(),
+    }
+    facet = frame.select(**reductions).lineage.column_lineage_facet()
+    assert {name: _steps(facet, name) for name in reductions} == {
+        name: {
+            (
+                "flag" if name in {"any", "all"} else "x",
+                "DIRECT",
+                "AGGREGATION",
+                name in {"null_count", "n_unique", "approx_n_unique"},
+            )
+        }
+        for name in reductions
+    }
+
+
+def test_top_and_bottom_k_by_keep_ranking_keys_indirect() -> None:
+    frame = pl.LazyFrame({"x": [10, 20], "score": [2, 1], "tie": [1, 2], "limit": [2, 2]})
+    x = pl.col("x")
+    facet = frame.select(
+        top=x.top_k_by("score", 2),
+        bottom=x.bottom_k_by(["score", "tie"], pl.col("limit").first()),
+    ).lineage.column_lineage_facet()
+    assert _steps(facet, "top") == {
+        ("x", "DIRECT", "TRANSFORMATION", False),
+        ("score", "INDIRECT", "SORT", False),
+    }
+    assert _steps(facet, "bottom") == _steps(facet, "top") | {
+        ("tie", "INDIRECT", "SORT", False),
+        ("limit", "INDIRECT", "FILTER", False),
+    }
+
+
+@pytest.mark.parametrize("method", ["top_k", "bottom_k"])
+def test_frame_top_and_bottom_k_keep_dataset_sort_dependency(method: str) -> None:
+    frame = pl.LazyFrame({"x": [10, 20], "score": [2, 1]}).lineage.add_source(name="scores")
+    facet = getattr(frame, method)(1, by="score").select("x").lineage.column_lineage_facet()
+    assert _steps(facet, "x") == {("x", "DIRECT", "IDENTITY", False)}
+    assert _dataset_steps(facet) == {("scores", "score", "SORT")}
 
 
 def test_rolling_expression_has_a_separate_index_dependency() -> None:

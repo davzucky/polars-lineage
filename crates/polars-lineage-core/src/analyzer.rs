@@ -10,7 +10,8 @@ use std::rc::Rc;
 
 use crate::error::LineageError;
 use crate::ir::{
-    DatasetSpec, FieldSchema, JobSpec, NamedExpr, NodeId, OutputOverrides, PlanGraph, PlanNode,
+    DatasetSpec, FieldSchema, JobSpec, MapFunctionKind, NamedExpr, NodeId, OutputOverrides,
+    PlanGraph, PlanNode,
 };
 use crate::model::{
     Confidence, DatasetId, DatasetInfo, InputFieldDep, LineageResult, OutputFieldLineage,
@@ -29,7 +30,7 @@ use TransformationSubtype::{
 struct NodeLineage {
     columns: Columns,
     dataset_lineage: Vec<InputFieldDep>,
-    row_sources: BTreeSet<DatasetId>,
+    row_sources: Provenance,
 }
 
 impl NodeLineage {
@@ -143,11 +144,11 @@ impl Analyzer<'_> {
         for node in order {
             let mut value = self.evaluate_node(node)?;
             if value.row_sources.is_empty() {
-                for child in self.children(node)? {
-                    value
-                        .row_sources
-                        .extend(self.memo[&child].row_sources.iter().cloned());
-                }
+                value.row_sources = Provenance::merge(
+                    self.children(node)?
+                        .into_iter()
+                        .map(|child| self.memo[&child].row_sources.clone()),
+                );
             }
             self.memo.insert(node, Rc::new(value));
         }
@@ -423,11 +424,23 @@ impl Analyzer<'_> {
                     self.plan.nodes[input].schema(),
                     &upstream,
                 )?;
-                NodeLineage {
+                let mut value = NodeLineage {
                     columns,
                     dataset_lineage: upstream.dataset_lineage.clone(),
                     ..NodeLineage::default()
+                };
+                if let MapFunctionKind::Explode { columns } = function {
+                    let exploded = columns
+                        .iter()
+                        .map(|name| column(&upstream.columns, id, name).cloned())
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let cardinality =
+                        Provenance::merge(exploded).indirect(Transform, "explode row cardinality");
+                    value.dataset_lineage.extend(cardinality.dependencies());
+                    value.row_sources =
+                        Provenance::merge([upstream.row_sources.clone(), cardinality]);
                 }
+                value
             }
             Sink {
                 input, target_uri, ..
@@ -506,13 +519,24 @@ impl Analyzer<'_> {
                             masking: false,
                         },
                     )
+                    .with_source_members(&field.children)
                 };
                 (field.name.clone(), provenance)
             })
             .collect();
         NodeLineage {
             columns,
-            row_sources: ids,
+            // A row count always reads the dataset's rows. Operators can add field influences.
+            row_sources: Provenance::source(
+                &ids,
+                "*",
+                Transformation {
+                    r#type: TransformationType::Direct,
+                    subtype: TransformationSubtype::Aggregation,
+                    description: "len".into(),
+                    masking: true,
+                },
+            ),
             ..NodeLineage::default()
         }
     }

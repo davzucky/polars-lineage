@@ -489,6 +489,39 @@ fn explode_transforms_only_exploded_columns() {
 }
 
 #[test]
+fn explode_cardinality_survives_projection_and_reaches_row_count() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["id", "items"]),
+            map(
+                MapFunctionKind::Explode {
+                    columns: vec!["items".into()],
+                },
+                &["id", "items"],
+            ),
+            PlanNode::SimpleProjection {
+                input: 1,
+                columns: vec!["id".into()],
+                schema: schema(&["id"]),
+            },
+            PlanNode::Select {
+                input: 2,
+                exprs: vec![named("len", 0)],
+                schema: schema(&["len"]),
+            },
+        ],
+        [ExprNode::Len],
+    ))
+    .unwrap();
+    assert_eq!(refs(&out.dataset_lineage), [("dataframe_0", "items")]);
+    let len = deps(&out, "len");
+    assert_eq!(refs(len), [("dataframe_0", "*"), ("dataframe_0", "items")]);
+    assert!(has(&len[0], Direct, Aggregation));
+    assert_eq!(len[1], out.dataset_lineage[0]);
+    assert!(has(&len[1], Indirect, Transformation));
+}
+
+#[test]
 fn unnest_maps_each_field_to_its_own_struct() {
     let mut fields = schema(&["struct_a", "struct_b", "keep"]);
     fields[0].children = schema(&["child_a"]);
@@ -504,6 +537,7 @@ fn unnest_maps_each_field_to_its_own_struct() {
             map(
                 MapFunctionKind::Unnest {
                     columns: vec!["struct_a".into(), "struct_b".into()],
+                    separator: None,
                 },
                 &["child_a", "child_b", "keep"],
             ),
@@ -515,6 +549,7 @@ fn unnest_maps_each_field_to_its_own_struct() {
     assert_eq!(refs(deps(&out, "child_b")), [("dataframe_0", "struct_b")]);
     assert!(has(&deps(&out, "child_a")[0], Direct, Transformation));
     assert!(has(&deps(&out, "keep")[0], Direct, Identity));
+    assert_eq!(out.fields["child_a"].confidence, Confidence::Exact);
 }
 
 #[test]
@@ -525,6 +560,7 @@ fn unnest_without_child_schema_infers_provenance() {
             map(
                 MapFunctionKind::Unnest {
                     columns: vec!["struct".into()],
+                    separator: None,
                 },
                 &["child"],
             ),
@@ -534,6 +570,73 @@ fn unnest_without_child_schema_infers_provenance() {
     .unwrap();
     assert_eq!(refs(deps(&out, "child")), [("dataframe_0", "struct")]);
     assert_eq!(out.fields["child"].confidence, Confidence::Inferred);
+}
+
+#[test]
+fn unnest_without_child_schema_uses_separator_to_find_possible_parents() {
+    let function = serde_json::from_value(serde_json::json!({
+        "Unnest": {"columns": ["s", "s__nested", "t"], "separator": "__"}
+    }))
+    .unwrap();
+    let out = analyze(&plan(
+        [
+            memory(0, &["s", "s__nested", "t", "keep"]),
+            map(function, &["s__nested__a", "t__b", "keep"]),
+        ],
+        [],
+    ))
+    .unwrap();
+    assert_eq!(
+        refs(deps(&out, "s__nested__a")),
+        [("dataframe_0", "s"), ("dataframe_0", "s__nested")]
+    );
+    assert_eq!(refs(deps(&out, "t__b")), [("dataframe_0", "t")]);
+    assert_eq!(out.fields["t__b"].confidence, Confidence::Inferred);
+    assert_eq!(out.fields["keep"].confidence, Confidence::Exact);
+}
+
+#[test]
+fn unnest_with_child_schema_infers_fields_when_member_provenance_was_lost() {
+    let mut fields = schema(&["record"]);
+    fields[0].dtype = "Struct".into();
+    fields[0].children = schema(&["a", "b"]);
+    let out = analyze(&plan(
+        [
+            memory(0, &["a", "b"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("record", 3)],
+                schema: fields,
+            },
+            PlanNode::MapFunction {
+                input: 1,
+                function: MapFunctionKind::Unnest {
+                    columns: vec!["record".into()],
+                    separator: None,
+                },
+                schema: schema(&["a", "b"]),
+            },
+        ],
+        [
+            col("a"),
+            col("b"),
+            ExprNode::Struct {
+                fields: vec![named("a", 0), named("b", 1)],
+            },
+            ExprNode::Cast {
+                expr: 2,
+                dtype: "Struct".into(),
+            },
+        ],
+    ))
+    .unwrap();
+    for name in ["a", "b"] {
+        assert_eq!(out.fields[name].confidence, Confidence::Inferred);
+        assert_eq!(
+            refs(deps(&out, name)),
+            [("dataframe_0", "a"), ("dataframe_0", "b")]
+        );
+    }
 }
 
 #[test]
@@ -806,6 +909,7 @@ fn unnest_of_a_generated_struct_can_have_inferred_empty_fields() {
                 input: 1,
                 function: MapFunctionKind::Unnest {
                     columns: vec!["struct".into()],
+                    separator: None,
                 },
                 schema: schema(&["child"]),
             },

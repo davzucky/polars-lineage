@@ -551,6 +551,7 @@ def test_explode(event_for):
     assert_lineage(
         event_for(query),
         {"id": {dep("orders", "id")}, "items": {dep("orders", "items", "TRANSFORMATION")}},
+        dataset={effect("orders", "items", "TRANSFORMATION")},
     )
 
 

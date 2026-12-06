@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use crate::ir::FieldSchema;
 use crate::model::{
     ColumnRef, DatasetId, InputFieldDep, Transformation, TransformationSubtype, TransformationType,
 };
@@ -26,6 +27,10 @@ pub(super) struct Provenance {
 }
 
 impl Provenance {
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty() && !self.inferred
+    }
+
     pub fn source<'a>(
         datasets: impl IntoIterator<Item = &'a DatasetId>,
         field: &str,
@@ -49,6 +54,24 @@ impl Provenance {
             paths,
             ..Self::default()
         }
+    }
+
+    pub fn with_source_members(mut self, children: &[FieldSchema]) -> Self {
+        if !children.is_empty() {
+            // A physical struct is a single input column. Every member reads it.
+            self.members = Some(Rc::new(
+                children
+                    .iter()
+                    .map(|field| {
+                        (
+                            field.name.clone(),
+                            self.clone().with_source_members(&field.children),
+                        )
+                    })
+                    .collect(),
+            ));
+        }
+        self
     }
 
     pub fn dependencies(&self) -> Vec<InputFieldDep> {
@@ -85,10 +108,10 @@ impl Provenance {
     }
 
     fn merge_members(&self, other: &Self) -> Option<Rc<Columns>> {
-        if self.paths.is_empty() && !self.inferred {
+        if self.is_empty() {
             return other.members.clone();
         }
-        if other.paths.is_empty() && !other.inferred {
+        if other.is_empty() {
             return self.members.clone();
         }
         let (left, right) = (self.members.as_ref()?, other.members.as_ref()?);
@@ -121,6 +144,7 @@ impl Provenance {
             .and_then(|fields| fields.get(name))
             .cloned()
             .unwrap_or_else(|| Self {
+                inferred: true,
                 members: None,
                 ..self.clone()
             })

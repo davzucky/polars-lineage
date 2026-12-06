@@ -628,7 +628,7 @@ impl<'py> Walker<'_, 'py> {
         })
     }
 
-    fn map_function(&mut self, node: &Object<'py>, schema: Vec<FieldSchema>) -> PyResult<PlanNode> {
+    fn map_function(&self, node: &Object<'py>, schema: Vec<FieldSchema>) -> PyResult<PlanNode> {
         let input = attr(node, "input")?;
         let function = node.getattr("function")?;
         let name: String = item(&function, 0)?;
@@ -643,15 +643,14 @@ impl<'py> Walker<'_, 'py> {
             "explode" => MapFunctionKind::Explode {
                 columns: item(&function, 1)?,
             },
-            "unnest" => {
-                let columns = item(&function, 1)?;
-                if function.len()? > 2 {
-                    if let Some(separator) = item::<Option<String>>(&function, 2)? {
-                        return Ok(self.unnest_with_separator(input, schema, columns, &separator));
-                    }
-                }
-                MapFunctionKind::Unnest { columns }
-            }
+            "unnest" => MapFunctionKind::Unnest {
+                columns: item(&function, 1)?,
+                separator: if function.len()? > 2 {
+                    item(&function, 2)?
+                } else {
+                    None
+                },
+            },
             "rename" => MapFunctionKind::Rename {
                 existing: item(&function, 1)?,
                 new_names: item(&function, 2)?,
@@ -661,6 +660,7 @@ impl<'py> Walker<'_, 'py> {
                 offset: item::<Option<u32>>(&function, 2)?.unwrap_or_default(),
             },
             "rechunk" => MapFunctionKind::Rechunk,
+            "hint" | "hint_sorted" => MapFunctionKind::Hint,
             _ => MapFunctionKind::Other { name },
         };
         Ok(PlanNode::MapFunction {
@@ -668,32 +668,6 @@ impl<'py> Walker<'_, 'py> {
             function,
             schema,
         })
-    }
-
-    fn unnest_with_separator(
-        &mut self,
-        input: NodeId,
-        schema: Vec<FieldSchema>,
-        columns: Vec<String>,
-        separator: &str,
-    ) -> PlanNode {
-        let mut exprs = Vec::new();
-        for field in self.input_schema(&[input]) {
-            if columns.contains(&field.name) {
-                let column = self.column(field.name.clone());
-                for child in field.children {
-                    let name = format!("{}{separator}{}", field.name, child.name);
-                    exprs.push(self.struct_field(name, column.expr, child.name));
-                }
-            } else {
-                exprs.push(self.column(field.name));
-            }
-        }
-        PlanNode::Select {
-            input,
-            exprs,
-            schema,
-        }
     }
 }
 

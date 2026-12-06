@@ -133,6 +133,10 @@ impl<'py> Walker<'_, 'py> {
         let Ok(dtype) = dtype else {
             return Ok(None);
         };
+        let struct_dtype = dtype.py().import("polars")?.getattr("Struct")?;
+        if !dtype.is_instance(&struct_dtype)? {
+            return Ok(None);
+        }
         let fields: Vec<Object<'py>> = attr(&dtype, "fields")?;
         if fields.len() != args.len() {
             return Ok(None);
@@ -148,15 +152,6 @@ impl<'py> Walker<'_, 'py> {
             })
             .collect::<PyResult<_>>()
             .map(Some)
-    }
-
-    pub(super) fn struct_field(
-        &mut self,
-        output_name: String,
-        expr: ExprId,
-        name: String,
-    ) -> NamedExpr {
-        self.insert_expr(output_name, ExprNode::StructField { expr, name })
     }
 
     pub(super) fn expression_columns(&self, expr: ExprId) -> BTreeSet<String> {
@@ -301,14 +296,34 @@ fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
             };
             let name = string(&head)?;
             let args: Vec<ExprId> = attr(expr, "input")?;
-            match name.as_str() {
-                "StructFunction.FieldByName" if args.len() == 1 => ExprNode::StructField {
-                    expr: args[0],
+            match (name.as_str(), args.as_slice()) {
+                ("StructFunction.FieldByName", [expr]) => ExprNode::StructField {
+                    expr: *expr,
                     name: item(&data, 1)?,
                 },
-                "nan_min" | "nan_max" | "quantile" | "approx_n_unique" => {
-                    ExprNode::Agg { name, args }
-                }
+                // Polars uses the same function for bottom-k, with reversed ordering options.
+                ("top_k_by" | "bottom_k_by", [expr, k, by @ ..]) => ExprNode::TopKBy {
+                    expr: *expr,
+                    k: *k,
+                    by: by.to_vec(),
+                },
+                (
+                    "nan_min"
+                    | "nan_max"
+                    | "quantile"
+                    | "n_unique"
+                    | "approx_n_unique"
+                    | "null_count"
+                    | "product"
+                    | "skew"
+                    | "kurtosis"
+                    | "arg_min"
+                    | "arg_max"
+                    | "entropy"
+                    | "BooleanFunction.Any"
+                    | "BooleanFunction.All",
+                    _,
+                ) => ExprNode::Agg { name, args },
                 _ => ExprNode::Function { name, args },
             }
         }
@@ -374,6 +389,11 @@ fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut ExprId)) {
         }
         SortBy { expr, by } => {
             visit(expr);
+            by.iter_mut().for_each(visit);
+        }
+        TopKBy { expr, k, by } => {
+            visit(expr);
+            visit(k);
             by.iter_mut().for_each(visit);
         }
         Filter { input, by } => {
