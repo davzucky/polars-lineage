@@ -30,7 +30,12 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Read release version from pyproject and derive next version
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify matching versions and derive next version
         id: version
         run: |
           python - <<'PY'
@@ -39,20 +44,30 @@ jobs:
           import tomllib
           from pathlib import Path
 
-          data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-          release_version = data["project"]["version"]
-          if not re.fullmatch(r"\d+\.\d+\.\d+", release_version):
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+
+          py_version = pyproject["project"]["version"]
+          cargo_version = cargo["workspace"]["package"]["version"]
+
+          if py_version != cargo_version:
               raise SystemExit(
-                  f"pyproject.toml version {release_version!r} must match MAJOR.MINOR.PATCH"
+                  f"Version mismatch: pyproject.toml has {py_version!r}, "
+                  f"Cargo.toml has {cargo_version!r}"
               )
 
-          major, minor, patch = map(int, release_version.split("."))
+          if not re.fullmatch(r"\d+\.\d+\.\d+", py_version):
+              raise SystemExit(
+                  f"Version {py_version!r} must match MAJOR.MINOR.PATCH"
+              )
+
+          major, minor, patch = map(int, py_version.split("."))
           next_version = f"{major}.{minor}.{patch + 1}"
 
           github_output = Path(os.environ["GITHUB_OUTPUT"])
           with github_output.open("a", encoding="utf-8") as fh:
-              fh.write(f"release_version={release_version}\n")
-              fh.write(f"tag=v{release_version}\n")
+              fh.write(f"release_version={py_version}\n")
+              fh.write(f"tag=v{py_version}\n")
               fh.write(f"next_version={next_version}\n")
           PY
 
@@ -76,6 +91,38 @@ jobs:
             exit 1
           fi
 
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint Rust workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test Rust workspace
+        run: cargo test --workspace
+
+      - name: Sync Python dependencies
+        run: uv sync --dev --frozen --python "$pythonLocation/bin/python"
+
+      - name: Verify uv lockfile
+        run: uv lock --check
+
+      - name: Lint Python
+        run: uv run ruff check .
+
+      - name: Type check Python
+        run: uv run mypy
+
+      - name: Test Python
+        run: uv run pytest
+
   create_tag:
     runs-on: ubuntu-latest
     needs: validate
@@ -98,7 +145,58 @@ jobs:
           git tag -a "${TAG}" -m "Release ${TAG}"
           git push origin "${TAG}"
 
-  build:
+  build_wheels:
+    runs-on: ${{ matrix.os }}
+    needs:
+      - validate
+      - create_tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64
+            manylinux: auto
+            artifact: dist-wheel-linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: auto
+            artifact: dist-wheel-linux-aarch64
+          - os: macos-14
+            target: aarch64-apple-darwin
+            artifact: dist-wheel-macos-aarch64
+          - os: macos-14
+            target: x86_64-apple-darwin
+            artifact: dist-wheel-macos-x86_64
+          - os: windows-latest
+            target: x64
+            artifact: dist-wheel-windows-x64
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build abi3 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --locked --out dist
+          manylinux: ${{ matrix.manylinux }}
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build_sdist:
     runs-on: ubuntu-latest
     needs:
       - validate
@@ -109,53 +207,32 @@ jobs:
         with:
           ref: ${{ needs.validate.outputs.tag }}
 
-      - name: Setup uv
-        uses: astral-sh/setup-uv@v6
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - name: Build source distribution
+        uses: PyO3/maturin-action@v1
         with:
-          python-version: "3.12"
+          command: sdist
+          args: --out dist
 
-      - name: Sync dependencies
-        run: uv sync --dev --frozen
-
-      - name: Verify lockfile
-        run: uv lock --check
-
-      - name: Lint
-        run: uv run ruff check .
-
-      - name: Type check
-        run: uv run mypy
-
-      - name: Test
-        run: uv run pytest
-
-      - name: Build
-        run: uv run maturin build --release --sdist --compatibility pypi --locked --out dist
-
-      - name: Upload build artifacts
+      - name: Upload sdist artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dist
-          path: dist/*
+          name: dist-sdist
+          path: dist/*.tar.gz
           if-no-files-found: error
 
   github_release:
     runs-on: ubuntu-latest
     needs:
       - validate
-      - build
+      - build_wheels
+      - build_sdist
     steps:
-      - name: Download build artifacts
+      - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          name: dist
+          pattern: dist-*
           path: dist
+          merge-multiple: true
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
@@ -168,15 +245,18 @@ jobs:
 
   publish_pypi:
     runs-on: ubuntu-latest
-    needs: build
+    needs:
+      - build_wheels
+      - build_sdist
     permissions:
       id-token: write
     steps:
-      - name: Download build artifacts
+      - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          name: dist
+          pattern: dist-*
           path: dist
+          merge-multiple: true
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
@@ -196,9 +276,14 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v6
-      - uses: actions/setup-python@v5
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
@@ -209,6 +294,7 @@ jobs:
           NEXT_VERSION="${NEXT_VERSION}" python - <<'PY'
           import os
           import re
+          import tomllib
           from pathlib import Path
 
           next_version = os.environ["NEXT_VERSION"]
@@ -221,6 +307,11 @@ jobs:
               if count != 1:
                   raise SystemExit(f"Expected exactly one version field in {path}")
               path.write_text(updated, encoding="utf-8")
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          assert pyproject["project"]["version"] == next_version
+          assert cargo["workspace"]["package"]["version"] == next_version
           PY
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo update --workspace
           uv lock
