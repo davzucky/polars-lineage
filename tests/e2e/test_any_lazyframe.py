@@ -217,6 +217,68 @@ def test_equi_and_cross_joins(event_for, how, coalesce, key_sources):
     assert_lineage(event_for(query), expected, dataset=dataset)
 
 
+def test_right_join_coalesces_implicitly_cast_keys(event_for):
+    left = source("left", id=pl.Series([1], dtype=pl.Int32), l=[10])
+    right = source("right", id=pl.Series([1, 2], dtype=pl.Int64), r=[20, 30])
+    query = left.join(right, on="id", how="right")
+    assert query.collect().sort("id").to_dict(as_series=False) == {
+        "l": [10, None],
+        "id": [1, 2],
+        "r": [20, 30],
+    }
+    assert_lineage(
+        event_for(query),
+        {"l": {dep("left", "l")}, "id": {dep("right", "id")}, "r": {dep("right", "r")}},
+        dataset={effect(name, "id", "JOIN") for name in ["left", "right"]},
+    )
+
+
+@pytest.mark.parametrize("key", [pl.col("id").cast(pl.Int64), pl.col("id") + 1])
+def test_right_join_keeps_both_keys_with_an_explicit_expression(event_for, key):
+    left = source("left", id=pl.Series([1], dtype=pl.Int32))
+    right = source("right", id=pl.Series([1, 2], dtype=pl.Int64))
+    query = left.join(right, left_on=key, right_on="id", how="right", coalesce=True)
+    with pytest.warns(UserWarning, match="turning off key coalescing"):
+        event = event_for(query)
+    assert_lineage(
+        event,
+        {"id": {dep("left", "id")}, "id_right": {dep("right", "id")}},
+        dataset={effect(name, "id", "JOIN") for name in ["left", "right"]},
+    )
+
+
+def test_full_join_coalesces_repeated_left_key(event_for):
+    left = source("left", id=[1])
+    right = source("right", first_id=[1, 2], second_id=[1, 3])
+    query = left.join(
+        right, left_on=["id", "id"], right_on=["first_id", "second_id"], how="full", coalesce=True
+    )
+    assert_lineage(
+        event_for(query),
+        {"id": {dep("left", "id"), dep("right", "first_id"), dep("right", "second_id")}},
+        dataset={
+            effect("left", "id", "JOIN"),
+            effect("right", "first_id", "JOIN"),
+            effect("right", "second_id", "JOIN"),
+        },
+    )
+
+
+def test_asof_preserves_differently_named_primary_key_with_coalescing(event_for):
+    left = source("trades", time=[2, 4], quote_time=[2, 4])
+    right = source("quotes", quote_time=[1, 3])
+    query = left.join_asof(right, left_on="time", right_on="quote_time", coalesce=True)
+    assert_lineage(
+        event_for(query),
+        {
+            "time": {dep("trades", "time")},
+            "quote_time": {dep("trades", "quote_time")},
+            "quote_time_right": {dep("quotes", "quote_time")},
+        },
+        dataset={effect("trades", "time", "JOIN"), effect("quotes", "quote_time", "JOIN")},
+    )
+
+
 @pytest.mark.parametrize("by", [None, "symbol"], ids=["unpartitioned", "partitioned"])
 def test_asof_join(event_for, by):
     left = source("trades", time=[2, 4], symbol=["A", "B"], amount=[10, 20])
@@ -304,6 +366,21 @@ def test_cached_diamond_keeps_both_paths(event_for):
             "hashed": {dep("orders", "amount", "TRANSFORMATION", masking=True)},
         },
         dataset={effect("orders", "id", "JOIN"), effect("orders", "approved", "FILTER")},
+    )
+
+
+@pytest.mark.parametrize("include_raw", [True, False], ids=["raw-and-hashed", "hashed-only"])
+def test_masking_across_union_cast_and_filter(event_for, include_raw):
+    frame = source("src", id=pl.Series([1, 2], dtype=pl.UInt64))
+    hashed = frame.select(pl.col("id").hash())
+    first = frame.select("id") if include_raw else hashed
+    cast = pl.concat([first, hashed]).select(pl.col("id").cast(pl.String))
+    query = cast.filter(pl.col("id") != "")
+    masking_states = [False, True] if include_raw else [True]
+    assert_lineage(
+        event_for(query),
+        {"id": {dep("src", "id", "TRANSFORMATION", masking=masking) for masking in masking_states}},
+        dataset={dep("src", "id", "FILTER", kind="INDIRECT", masking=m) for m in masking_states},
     )
 
 

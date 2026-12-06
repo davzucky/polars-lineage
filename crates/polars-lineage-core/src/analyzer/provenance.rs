@@ -1,36 +1,94 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use crate::model::{InputFieldDep, Transformation, TransformationSubtype, TransformationType};
+use crate::model::{
+    ColumnRef, DatasetId, InputFieldDep, Transformation, TransformationSubtype, TransformationType,
+};
 use TransformationSubtype::Identity;
 use TransformationType::{Direct, Indirect};
 
 pub(super) type Columns = BTreeMap<String, Provenance>;
 
+// The current masking state is independent of earlier steps on the same path.
+// Paths with the same source, role, and state can share their transformation history.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Path {
+    source: ColumnRef,
+    kind: TransformationType,
+    masking: bool,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Provenance {
-    pub deps: Vec<InputFieldDep>,
+    paths: BTreeMap<Path, BTreeSet<Transformation>>,
     pub inferred: bool,
     pub members: Option<Rc<Columns>>,
 }
 
 impl Provenance {
+    pub fn source<'a>(
+        datasets: impl IntoIterator<Item = &'a DatasetId>,
+        field: &str,
+        step: Transformation,
+    ) -> Self {
+        let paths = datasets
+            .into_iter()
+            .map(|dataset| {
+                let path = Path {
+                    source: ColumnRef {
+                        dataset: dataset.clone(),
+                        field: field.into(),
+                    },
+                    kind: step.r#type,
+                    masking: step.masking,
+                };
+                (path, BTreeSet::from([step.clone()]))
+            })
+            .collect();
+        Self {
+            paths,
+            ..Self::default()
+        }
+    }
+
+    pub fn dependencies(&self) -> Vec<InputFieldDep> {
+        let mut deps: Vec<_> = self
+            .paths
+            .iter()
+            .map(|(path, steps)| InputFieldDep {
+                dataset: path.source.dataset.clone(),
+                field: path.source.field.clone(),
+                transformations: steps.iter().cloned().collect(),
+            })
+            .collect();
+        normalize(&mut deps);
+        deps
+    }
+
+    pub fn has_identity(&self) -> bool {
+        self.paths
+            .values()
+            .flatten()
+            .any(|step| step.r#type == Direct && step.subtype == Identity)
+    }
+
     pub fn merge(parts: impl IntoIterator<Item = Self>) -> Self {
         let mut result = Self::default();
         for part in parts {
             result.members = result.merge_members(&part);
-            result.deps.extend(part.deps);
+            for (path, steps) in part.paths {
+                result.paths.entry(path).or_default().extend(steps);
+            }
             result.inferred |= part.inferred;
         }
-        normalize(&mut result.deps);
         result
     }
 
     fn merge_members(&self, other: &Self) -> Option<Rc<Columns>> {
-        if self.deps.is_empty() && !self.inferred {
+        if self.paths.is_empty() && !self.inferred {
             return other.members.clone();
         }
-        if other.deps.is_empty() && !other.inferred {
+        if other.paths.is_empty() && !other.inferred {
             return self.members.clone();
         }
         let (left, right) = (self.members.as_ref()?, other.members.as_ref()?);
@@ -93,30 +151,24 @@ impl Provenance {
         masking: bool,
     ) -> Self {
         self.members = None;
-        for dep in &mut self.deps {
-            let direct_paths = dep
-                .transformations
-                .iter()
-                .filter(|step| step.r#type == Direct);
-            let inherited_masking = dep
-                .transformations
-                .iter()
-                .any(|step| step.masking && (kind == Indirect || step.r#type == Direct));
+        for (mut path, mut steps) in std::mem::take(&mut self.paths) {
             // A later value transformation only changes value paths. Control dependencies
             // inherited from upstream expressions stay indirect.
-            if kind == Indirect || direct_paths.count() > 0 {
-                dep.transformations.retain(|step| {
+            if kind == Indirect || path.kind == Direct {
+                steps.retain(|step| {
                     step.r#type == Indirect || (kind == Direct && step.subtype != Identity)
                 });
-                dep.transformations.push(Transformation {
+                path.kind = kind;
+                path.masking |= masking;
+                steps.insert(Transformation {
                     r#type: kind,
                     subtype: subtype.clone(),
                     description: description.into(),
-                    masking: masking || inherited_masking,
+                    masking: path.masking,
                 });
             }
+            self.paths.entry(path).or_default().extend(steps);
         }
-        normalize(&mut self.deps);
         self
     }
 }
@@ -135,15 +187,6 @@ pub(super) fn normalize(deps: &mut Vec<InputFieldDep>) {
     for dep in deps {
         let transforms = &mut dep.transformations;
         transforms.sort_unstable();
-        transforms.dedup_by(|next, first| {
-            if (next.r#type, &next.subtype, &next.description)
-                == (first.r#type, &first.subtype, &first.description)
-            {
-                first.masking |= next.masking;
-                true
-            } else {
-                false
-            }
-        });
+        transforms.dedup();
     }
 }

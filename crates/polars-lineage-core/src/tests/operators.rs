@@ -701,6 +701,60 @@ fn union_keeps_identity_when_another_branch_masks_the_same_source() {
 }
 
 #[test]
+fn cast_preserves_each_masking_state_after_a_union() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["id"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("id", 1)],
+                schema: schema(&["id"]),
+            },
+            PlanNode::Union {
+                inputs: vec![0, 1],
+                schema: schema(&["id"]),
+            },
+            PlanNode::Select {
+                input: 2,
+                exprs: vec![named("id", 2)],
+                schema: schema(&["id"]),
+            },
+        ],
+        [
+            col("id"),
+            ExprNode::Function {
+                name: "hash".into(),
+                args: vec![0],
+            },
+            ExprNode::Cast {
+                expr: 0,
+                dtype: "String".into(),
+            },
+        ],
+    ))
+    .unwrap();
+    let deps = deps(&out, "id");
+    assert_eq!(refs(deps), [("dataframe_0", "id")]);
+    assert_eq!(
+        deps[0]
+            .transformations
+            .iter()
+            .map(|step| (
+                step.r#type,
+                &step.subtype,
+                step.description.as_str(),
+                step.masking
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (Direct, &Transformation, "cast to String", false),
+            (Direct, &Transformation, "cast to String", true),
+            (Direct, &Transformation, "hash", true),
+        ]
+    );
+}
+
+#[test]
 fn control_paths_keep_masking_through_a_later_dataset_effect() {
     let out = analyze(&plan(
         [

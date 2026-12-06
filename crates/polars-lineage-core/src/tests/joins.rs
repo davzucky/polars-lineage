@@ -63,6 +63,41 @@ fn right_join_keeps_right_key() {
 }
 
 #[test]
+fn right_join_uses_resolved_schema_to_coalesce_cast_keys() {
+    for coalesce in [None, Some(true)] {
+        let mut node = join(JoinKind::Right, coalesce, &["value", "id", "other"]);
+        let PlanNode::Join {
+            left_on, right_on, ..
+        } = &mut node
+        else {
+            unreachable!()
+        };
+        left_on[0].expr = 1;
+        right_on[0].expr = 1;
+        let out = analyze(&plan(
+            [
+                memory(0, &["id", "value"]),
+                memory(1, &["id", "other"]),
+                node,
+            ],
+            [
+                col("id"),
+                ExprNode::Cast {
+                    expr: 0,
+                    dtype: "Int64".into(),
+                },
+            ],
+        ))
+        .unwrap();
+        assert_eq!(refs(deps(&out, "id")), [("dataframe_1", "id")]);
+        assert_eq!(
+            refs(&out.dataset_lineage),
+            [("dataframe_0", "id"), ("dataframe_1", "id")]
+        );
+    }
+}
+
+#[test]
 fn right_join_suffixes_against_retained_left_fields() {
     let mut node = join(
         JoinKind::Right,
@@ -113,6 +148,36 @@ fn coalesced_full_key_gets_values_from_both_sources() {
     assert_eq!(
         refs(deps(&out, "id")),
         [("dataframe_0", "id"), ("dataframe_1", "id")]
+    );
+}
+
+#[test]
+fn coalesced_full_key_keeps_every_paired_right_source() {
+    let mut node = join(JoinKind::Full, Some(true), &["id", "other"]);
+    let PlanNode::Join {
+        left_on, right_on, ..
+    } = &mut node
+    else {
+        unreachable!()
+    };
+    left_on.push(named("id", 0));
+    right_on.push(named("second_id", 1));
+    let out = analyze(&plan(
+        [
+            memory(0, &["id"]),
+            memory(1, &["id", "second_id", "other"]),
+            node,
+        ],
+        [col("id"), col("second_id")],
+    ))
+    .unwrap();
+    assert_eq!(
+        refs(deps(&out, "id")),
+        [
+            ("dataframe_0", "id"),
+            ("dataframe_1", "id"),
+            ("dataframe_1", "second_id"),
+        ]
     );
 }
 
