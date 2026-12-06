@@ -2,3 +2,27 @@
 python = "3.12"
 uv = "latest"
 rust = "latest"
+
+[tasks.lint]
+description = "Run Rust and Python formatting, linting, and type checks"
+run = """
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+uv run ruff check .
+uv run mypy
+"""
+
+[tasks.test]
+description = "Run Rust and Python test suites"
+run = """
+cargo test --workspace
+uv run pytest
+"""
+
+[tasks.check]
+description = "Run all lint, type check, and test suites"
+depends = ["lint", "test"]
+
+[tasks.build]
+description = "Build wheel and source distribution with uv/maturin"
+run = "uv build"
