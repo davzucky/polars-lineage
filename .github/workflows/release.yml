@@ -123,33 +123,9 @@ jobs:
       - name: Test Python
         run: uv run pytest
 
-  create_tag:
-    runs-on: ubuntu-latest
-    needs: validate
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Create and push release tag
-        shell: bash
-        run: |
-          TAG="${{ needs.validate.outputs.tag }}"
-          if [[ -z "${TAG}" ]]; then
-            echo "Validated tag output is empty"
-            exit 1
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "${TAG}" -m "Release ${TAG}"
-          git push origin "${TAG}"
-
   build_wheels:
     runs-on: ${{ matrix.os }}
-    needs:
-      - validate
-      - create_tag
+    needs: validate
     strategy:
       fail-fast: false
       matrix:
@@ -170,10 +146,10 @@ jobs:
             target: aarch64
             manylinux: musllinux_1_2
             artifact: dist-wheel-musllinux-aarch64
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             artifact: dist-wheel-macos-aarch64
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             artifact: dist-wheel-macos-x86_64
           - os: windows-latest
@@ -185,10 +161,10 @@ jobs:
             python_arch: arm64
             artifact: dist-wheel-windows-arm64
     steps:
-      - name: Checkout release tag
+      - name: Checkout release commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.validate.outputs.tag }}
+          ref: ${{ github.sha }}
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -212,14 +188,12 @@ jobs:
 
   build_sdist:
     runs-on: ubuntu-latest
-    needs:
-      - validate
-      - create_tag
+    needs: validate
     steps:
-      - name: Checkout release tag
+      - name: Checkout release commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.validate.outputs.tag }}
+          ref: ${{ github.sha }}
 
       - name: Build source distribution
         uses: PyO3/maturin-action@v1
@@ -234,12 +208,39 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  create_tag:
+    runs-on: ubuntu-latest
+    needs:
+      - validate
+      - build_wheels
+      - build_sdist
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Create and push release tag
+        shell: bash
+        run: |
+          TAG="${{ needs.validate.outputs.tag }}"
+          if [[ -z "${TAG}" ]]; then
+            echo "Validated tag output is empty"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "${TAG}"
+
   github_release:
     runs-on: ubuntu-latest
     needs:
       - validate
       - build_wheels
       - build_sdist
+      - create_tag
     steps:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
@@ -262,6 +263,7 @@ jobs:
     needs:
       - build_wheels
       - build_sdist
+      - create_tag
     permissions:
       id-token: write
     steps:
