@@ -1,0 +1,916 @@
+"""End-to-end provenance checks on Polars LazyFrames and their OpenLineage exports."""
+
+import json
+from datetime import date
+from io import BytesIO
+
+import polars as pl
+import polars.selectors as cs
+import polars_lineage as lineage
+import pytest
+from polars.testing import assert_frame_equal
+
+MEMORY = "polars://memory"
+
+
+@pytest.fixture
+def event_for(validate_event):
+    def export(query, *, schema=None):
+        event = lineage.extract(query)
+        validate_event(event)
+        (output,) = event["outputs"]
+        assert output["facets"]["schema"]["fields"] == schema_fields(
+            query.collect_schema() if schema is None else schema
+        )
+        return event
+
+    return export
+
+
+def schema_fields(schema):
+    fields = []
+    for position, (name, dtype) in enumerate(schema.items(), start=1):
+        struct = isinstance(dtype, pl.Struct)
+        field = {
+            "name": name,
+            "type": "Struct" if struct else str(dtype),
+            "ordinal_position": position,
+        }
+        if struct and dtype.fields:
+            field["fields"] = schema_fields({child.name: child.dtype for child in dtype.fields})
+        fields.append(field)
+    return fields
+
+
+def identity(dataset):
+    return dataset["namespace"], dataset["name"]
+
+
+def facet(event):
+    return event["outputs"][0]["facets"]["columnLineage"]
+
+
+def dep(source, field, subtype="IDENTITY", *, kind="DIRECT", masking=False, namespace=MEMORY):
+    return namespace, source, field, kind, subtype, masking
+
+
+def effect(source, field, subtype, *, namespace=MEMORY):
+    return dep(source, field, subtype, kind="INDIRECT", namespace=namespace)
+
+
+def steps(dependencies):
+    result = set()
+    ids = [(item["namespace"], item["name"], item["field"]) for item in dependencies]
+    assert ids == sorted(set(ids))
+    for item, key in zip(dependencies, ids, strict=True):
+        assert item["transformations"]
+        for step in item["transformations"]:
+            result.add((*key, step["type"], step["subtype"], step["masking"]))
+    return result
+
+
+def assert_lineage(event, fields, *, dataset=()):
+    column_facet = facet(event)
+    actual = {name: steps(value["inputFields"]) for name, value in column_facet["fields"].items()}
+    assert actual == fields
+    dataset_steps = steps(column_facet.get("dataset", []))
+    assert dataset_steps == set(dataset)
+    schemas = {
+        identity(item): {field["name"] for field in item["facets"]["schema"]["fields"]}
+        for item in event["inputs"]
+    }
+    assert list(schemas) == sorted(schemas)
+    assert len(schemas) == len(event["inputs"])
+    for namespace, name, field, *_ in dataset_steps.union(*actual.values()):
+        schema = schemas[namespace, name]
+        assert field == "*" or field in schema
+
+
+def source(name, **columns):
+    return pl.LazyFrame(columns).lineage.add_source(name=name)
+
+
+@pytest.mark.parametrize("format", ["parquet", "csv", "ipc", "ndjson"])
+def test_file_scans(event_for, tmp_path, format):
+    path = tmp_path / f"orders.{format}"
+    frame = pl.DataFrame({"id": [1, 2], "amount": [10, 20], "keep": [True, False]})
+    getattr(frame, f"write_{format}")(path)
+    scan = getattr(pl, f"scan_{format}")(path)
+    event = event_for(scan.filter("keep").select("amount", "id"))
+    (dataset,) = event["inputs"]
+    assert identity(dataset) == ("file", str(path))
+    assert dataset["facets"]["schema"]["fields"] == schema_fields(frame.schema)
+    assert_lineage(
+        event,
+        {field: {dep(str(path), field, namespace="file")} for field in ["amount", "id"]},
+        dataset={effect(str(path), "keep", "FILTER", namespace="file")},
+    )
+
+
+def test_parquet_glob_with_generated_scan_columns(event_for, tmp_path):
+    paths = [tmp_path / "a.parquet", tmp_path / "z.parquet"]
+    for index, path in enumerate(reversed(paths)):
+        pl.DataFrame({"amount": [index]}).write_parquet(path)
+    query = pl.scan_parquet(
+        str(tmp_path / "*.parquet"), row_index_name="row", include_file_paths="origin"
+    )
+    event = event_for(query)
+    assert [identity(item) for item in event["inputs"]] == [("file", str(path)) for path in paths]
+    for dataset in event["inputs"]:
+        assert dataset["facets"]["schema"]["fields"] == schema_fields({"amount": pl.Int64})
+    assert_lineage(
+        event,
+        {
+            "amount": {dep(str(path), "amount", namespace="file") for path in paths},
+            "row": set(),
+            "origin": set(),
+        },
+    )
+
+
+@pytest.mark.parametrize("format", ["parquet", "csv", "ipc", "ndjson"])
+def test_lazy_file_sinks(event_for, tmp_path, format):
+    path = tmp_path / f"output.{format}"
+    query = source("orders", id=[1], amount=[12]).select(
+        (pl.col("amount") * 2).alias("total"), "id"
+    )
+    sink = getattr(query, f"sink_{format}")(path, lazy=True)
+    assert isinstance(sink, pl.LazyFrame)
+    event = event_for(sink, schema=query.collect_schema())
+    assert identity(event["outputs"][0]) == ("file", str(path))
+    assert_lineage(
+        event,
+        {"total": {dep("orders", "amount", "TRANSFORMATION")}, "id": {dep("orders", "id")}},
+    )
+    assert not path.exists()
+
+
+def test_untagged_dataframe(event_for):
+    frame = pl.DataFrame({"z": [9], "a": ["one"]})
+    event = event_for(frame.lazy())
+    (dataset,) = event["inputs"]
+    assert identity(dataset) == (MEMORY, "dataframe_0")
+    assert dataset["facets"]["schema"]["fields"] == schema_fields(frame.schema)
+    assert_lineage(event, {field: {dep("dataframe_0", field)} for field in frame.columns})
+
+
+@pytest.mark.parametrize(
+    ("uri", "namespace", "expected"),
+    [
+        (None, None, (MEMORY, "orders")),
+        ("s3://raw/a/orders.parquet", None, ("s3://raw", "a/orders.parquet")),
+        ("gs://raw/a/orders.csv", None, ("gs://raw", "a/orders.csv")),
+        (
+            "postgres://etl:pw@warehouse/sales/raw/orders",
+            None,
+            ("postgres://warehouse:5432", "sales.raw.orders"),
+        ),
+        (
+            "snowflake://warehouse/sales/raw/orders",
+            None,
+            ("snowflake://warehouse", "sales.raw.orders"),
+        ),
+        ("file:///tmp/a%20b.parquet", None, ("file", "/tmp/a b.parquet")),
+        ("relative/orders.csv", None, ("file", "relative/orders.csv")),
+        ("s3://raw/orders", "warehouse", ("warehouse", "orders")),
+    ],
+    ids=["logical", "s3", "gs", "postgres", "snowflake", "file-uri", "local-path", "override"],
+)
+@pytest.mark.parametrize("fluent", [True, False], ids=["fluent", "in-place"])
+def test_source_tags_and_dataset_uris(event_for, uri, namespace, expected, fluent):
+    frame = pl.DataFrame({"id": [1]}).lazy()
+    if fluent:
+        query = frame.lineage.add_source(name="orders", uri=uri, namespace=namespace).select("id")
+    else:
+        assert frame.lineage.add_source(name="orders", uri=uri, namespace=namespace) is frame
+        query = frame.select("id")
+    event = event_for(query)
+    assert [identity(item) for item in event["inputs"]] == [expected]
+    assert_lineage(event, {"id": {dep(expected[1], "id", namespace=expected[0])}})
+
+
+@pytest.mark.parametrize(
+    ("how", "coalesce", "key_sources"),
+    [
+        ("inner", None, ["left"]),
+        ("left", None, ["left"]),
+        ("right", None, ["right"]),
+        ("full", True, ["left", "right"]),
+        ("full", False, ["left"]),
+        ("semi", None, ["left"]),
+        ("anti", None, ["left"]),
+        ("cross", None, ["left"]),
+    ],
+    ids=["inner", "left", "right", "full-coalesced", "full-separate", "semi", "anti", "cross"],
+)
+def test_equi_and_cross_joins(event_for, how, coalesce, key_sources):
+    left = source("left", id=[1, 2], amount=[10, 20])
+    right = source("right", id=[2, 3], amount=[30, 40])
+    opts = {} if how == "cross" else {"on": "id"}
+    query = left.join(right, how=how, coalesce=coalesce, suffix="_rhs", **opts)
+    expected = {"id": {dep(name, "id") for name in key_sources}, "amount": {dep("left", "amount")}}
+    if how not in {"semi", "anti"}:
+        expected["amount_rhs"] = {dep("right", "amount")}
+    if how == "cross" or (how == "full" and not coalesce):
+        expected["id_rhs"] = {dep("right", "id")}
+    dataset = [] if how == "cross" else [effect(name, "id", "JOIN") for name in ["left", "right"]]
+    assert_lineage(event_for(query), expected, dataset=dataset)
+
+
+@pytest.mark.parametrize("by", [None, "symbol"], ids=["unpartitioned", "partitioned"])
+def test_asof_join(event_for, by):
+    left = source("trades", time=[2, 4], symbol=["A", "B"], amount=[10, 20])
+    right = source("quotes", time=[1, 3], symbol=["A", "B"], amount=[30, 40])
+    query = left.join_asof(right, on="time", by=by, suffix="_quote")
+    expected = {field: {dep("trades", field)} for field in ["time", "symbol", "amount"]}
+    expected["amount_quote"] = {dep("quotes", "amount")}
+    dataset = {effect(name, "time", "JOIN") for name in ["trades", "quotes"]}
+    if by:
+        dataset |= {effect(name, "symbol", "JOIN") for name in ["trades", "quotes"]}
+    else:
+        expected["symbol_quote"] = {dep("quotes", "symbol")}
+    assert_lineage(event_for(query), expected, dataset=dataset)
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "full"])
+def test_join_where(event_for, how):
+    points = source("points", id=[1, 2], value=[10, 25])
+    ranges = source("ranges", id=[1, 3], low=[5, 20], high=[15, 30])
+    query = points.join_where(
+        ranges,
+        pl.col("value") >= pl.col("low"),
+        pl.col("value") < pl.col("high"),
+        how=how,
+        suffix="_range",
+    )
+    assert_lineage(
+        event_for(query),
+        {
+            "id": {dep("points", "id")},
+            "value": {dep("points", "value")},
+            "id_range": {dep("ranges", "id")},
+            "low": {dep("ranges", "low")},
+            "high": {dep("ranges", "high")},
+        },
+        dataset={
+            effect("points", "value", "JOIN"),
+            effect("ranges", "low", "JOIN"),
+            effect("ranges", "high", "JOIN"),
+        },
+    )
+
+
+@pytest.mark.parametrize("size", [3, 4])
+def test_join_chain_with_colliding_columns(event_for, size):
+    names = ["orders", "customers", "cities", "countries"][:size]
+    query = source(names[0], id=[1], value=[0])
+    for i, name in enumerate(names[1:], start=1):
+        query = query.join(source(name, id=[1], value=[i]), on="id", suffix=f"_{name}")
+    expected = {"id": {dep("orders", "id")}, "value": {dep("orders", "value")}}
+    expected.update({f"value_{name}": {dep(name, "value")} for name in names[1:]})
+    assert_lineage(
+        event_for(query), expected, dataset={effect(name, "id", "JOIN") for name in names}
+    )
+
+
+def test_same_dataframe_with_distinct_source_tags(event_for):
+    frame = pl.DataFrame({"id": [1], "amount": [10]})
+    left = frame.lazy().lineage.add_source(name="debits")
+    right = frame.lazy().lineage.add_source(name="credits")
+    event = event_for(left.join(right, on="id"))
+    assert [identity(item) for item in event["inputs"]] == [(MEMORY, "credits"), (MEMORY, "debits")]
+    assert_lineage(
+        event,
+        {
+            "id": {dep("debits", "id")},
+            "amount": {dep("debits", "amount")},
+            "amount_right": {dep("credits", "amount")},
+        },
+        dataset={effect(name, "id", "JOIN") for name in ["debits", "credits"]},
+    )
+
+
+def test_cached_diamond_keeps_both_paths(event_for):
+    cached = source("orders", id=[1], amount=[10], approved=[True]).filter("approved").cache()
+    raw = cached.select("id", pl.col("amount").alias("raw"))
+    hashed = cached.select("id", pl.col("amount").hash().alias("hashed"))
+    event = event_for(raw.join(hashed, on="id"))
+    assert [identity(item) for item in event["inputs"]] == [(MEMORY, "orders")]
+    assert_lineage(
+        event,
+        {
+            "id": {dep("orders", "id")},
+            "raw": {dep("orders", "amount")},
+            "hashed": {dep("orders", "amount", "TRANSFORMATION", masking=True)},
+        },
+        dataset={effect("orders", "id", "JOIN"), effect("orders", "approved", "FILTER")},
+    )
+
+
+def test_ipc_paths_and_generated_columns_survive_tagged_branch(event_for, tmp_path):
+    paths = [tmp_path / f"{name}.ipc" for name in ["a, data", "b", "c", "tagged"]]
+    for path in paths:
+        pl.DataFrame({"id": [1]}).write_ipc(path)
+    left = pl.scan_ipc(paths[-1]).lineage.add_source(name="tagged")
+    right = pl.scan_ipc(paths[:3], row_index_name="row", include_file_paths="path")
+    event = event_for(left.join(right, on="id", coalesce=False))
+    assert [identity(item) for item in event["inputs"]] == [
+        *(("file", str(path)) for path in paths[:3]),
+        (MEMORY, "tagged"),
+    ]
+    assert_lineage(
+        event,
+        {
+            "id": {dep("tagged", "id")},
+            "id_right": {dep(str(path), "id", namespace="file") for path in paths[:3]},
+            "row": set(),
+            "path": set(),
+        },
+        dataset={
+            effect("tagged", "id", "JOIN"),
+            *(effect(str(path), "id", "JOIN", namespace="file") for path in paths[:3]),
+        },
+    )
+
+
+def test_ipc_file_identity_survives_a_buffered_scan(event_for, tmp_path):
+    path = tmp_path / "orders.ipc"
+    buffer = BytesIO()
+    pl.DataFrame({"id": [1], "amount": [2]}).write_ipc(path)
+    pl.DataFrame({"id": [1], "rate": [3]}).write_ipc(buffer)
+    buffer.seek(0)
+    event = event_for(pl.scan_ipc(path).join(pl.scan_ipc(buffer), on="id"))
+    buffered = next(item for item in event["inputs"] if item["namespace"] == MEMORY)
+    assert {identity(item) for item in event["inputs"]} == {
+        ("file", str(path)),
+        (MEMORY, buffered["name"]),
+    }
+    assert_lineage(
+        event,
+        {
+            "id": {dep(str(path), "id", namespace="file")},
+            "amount": {dep(str(path), "amount", namespace="file")},
+            "rate": {dep(buffered["name"], "rate", "TRANSFORMATION")},
+        },
+        dataset={
+            effect(str(path), "id", "JOIN", namespace="file"),
+            effect(buffered["name"], "id", "JOIN"),
+        },
+    )
+
+
+def test_lazy_buffer_sink_is_transparent(event_for):
+    buffer = BytesIO()
+    query = source("sales", id=[1], amount=[3])
+    sink = query.sink_parquet(buffer, lazy=True)
+    assert isinstance(sink, pl.LazyFrame)
+    event = event_for(sink, schema=query.collect_schema())
+    assert_lineage(event, {"id": {dep("sales", "id")}, "amount": {dep("sales", "amount")}})
+    assert buffer.getvalue() == b""
+
+
+def test_group_by_masks_count_and_hash(event_for):
+    query = (
+        source("orders", region=["east", "west", "east"], amount=[2, 5, 7])
+        .group_by("region")
+        .agg(
+            pl.col("amount").sum().alias("total"), pl.col("amount").hash().alias("hashed"), pl.len()
+        )
+    )
+    assert_lineage(
+        event_for(query),
+        {
+            "region": {dep("orders", "region")},
+            "total": {dep("orders", "amount", "AGGREGATION")},
+            "hashed": {
+                dep("orders", "amount", "TRANSFORMATION", masking=True),
+                dep("orders", "amount", "AGGREGATION", masking=True),
+            },
+            "len": {dep("orders", "*", "AGGREGATION", masking=True)},
+        },
+        dataset={effect("orders", "region", "GROUP_BY")},
+    )
+
+
+def test_row_count_survives_projection_of_only_generated_values(event_for):
+    frames = [
+        source("a", x=[1, 2]).filter(pl.col("x") > 1),
+        source("b", y=[3, 4]),
+    ]
+    query = pl.concat([frame.select(pl.lit(1).repeat_by(pl.len()).explode()) for frame in frames])
+    query = query.select(pl.len().alias("rows"))
+    assert_lineage(
+        event_for(query),
+        {"rows": {dep(name, "*", "AGGREGATION", masking=True) for name in ["a", "b"]}},
+        dataset={effect("a", "x", "FILTER")},
+    )
+
+
+@pytest.mark.parametrize("label", ["left", "right", "datapoint", "rolling"])
+def test_time_groups_track_bounds_and_index(event_for, label):
+    frame = source(
+        "orders", day=[date(2026, 1, 2), date(2026, 1, 3)], region=["A", "A"], amount=[2, 5]
+    )
+    expected = {
+        "region": {dep("orders", "region")},
+        "amount": {dep("orders", "amount", "AGGREGATION")},
+    }
+    if label == "rolling":
+        group = frame.rolling("day", period="2d", group_by="region")
+    else:
+        group = frame.group_by_dynamic(
+            "day", group_by="region", every="2d", include_boundaries=True, label=label
+        )
+        for name in ["_lower_boundary", "_upper_boundary"]:
+            expected[name] = {dep("orders", "day", "TRANSFORMATION")}
+    expected["day"] = {
+        dep("orders", "day", "TRANSFORMATION" if label in {"left", "right"} else "IDENTITY")
+    }
+    assert_lineage(
+        event_for(group.agg(pl.col("amount").sum())),
+        expected,
+        dataset={effect("orders", key, "GROUP_BY") for key in ["day", "region"]},
+    )
+
+
+def test_full_frame_reduce(event_for):
+    query = source("orders", amount=[2, 5], unused=["a", "b"]).select(pl.col("amount").sum())
+    assert_lineage(event_for(query), {"amount": {dep("orders", "amount", "AGGREGATION")}})
+
+
+def test_pivot(event_for):
+    frame = source("orders", id=[1, 1], metric=["a", "b"], value=[2, 5], unused=[0, 0])
+    query = frame.pivot(
+        "metric", on_columns=["a", "b"], index="id", values="value", aggregate_function="sum"
+    )
+    total = {
+        dep("orders", "value", "TRANSFORMATION"),
+        dep("orders", "value", "AGGREGATION"),
+        effect("orders", "metric", "FILTER"),
+    }
+    assert_lineage(
+        event_for(query),
+        {"id": {dep("orders", "id")}, "a": total, "b": total},
+        dataset={effect("orders", "id", "GROUP_BY")},
+    )
+
+
+def test_unpivot(event_for):
+    query = source("wide", id=[1], q1=[2], q2=[3]).unpivot(
+        index="id", variable_name="quarter", value_name="total"
+    )
+    assert_lineage(
+        event_for(query),
+        {
+            "id": {dep("wide", "id")},
+            "quarter": {effect("wide", field, "TRANSFORMATION") for field in ["q1", "q2"]},
+            "total": {dep("wide", field, "TRANSFORMATION") for field in ["q1", "q2"]},
+        },
+    )
+
+
+def test_explode(event_for):
+    query = source("orders", id=[1, 2], items=[[2, 3], [4]]).explode("items")
+    assert_lineage(
+        event_for(query),
+        {"id": {dep("orders", "id")}, "items": {dep("orders", "items", "TRANSFORMATION")}},
+    )
+
+
+def test_unnest_with_nested_schema_facets(event_for):
+    columns = {"id": [1], "record": [{"meta": {"z": 2, "a": "Ada"}, "amount": 3}]}
+    query = source("orders", **columns).unnest("record")
+    event = event_for(query)
+    (dataset,) = event["inputs"]
+    assert dataset["facets"]["schema"]["fields"] == schema_fields(pl.DataFrame(columns).schema)
+    assert event["outputs"][0]["facets"]["schema"]["fields"][1] == {
+        "name": "meta",
+        "type": "Struct",
+        "ordinal_position": 2,
+        "fields": [
+            {"name": "z", "type": "Int64", "ordinal_position": 1},
+            {"name": "a", "type": "String", "ordinal_position": 2},
+        ],
+    }
+    assert_lineage(
+        event,
+        {
+            "id": {dep("orders", "id")},
+            "meta": {dep("orders", "record", "TRANSFORMATION")},
+            "amount": {dep("orders", "record", "TRANSFORMATION")},
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("selector", "fields"),
+    [
+        (cs.numeric(), ["amt_usd", "units", "amt_eur"]),
+        (cs.string(), ["label"]),
+        (pl.all(), ["amt_usd", "label", "units", "amt_eur"]),
+        (pl.exclude("units"), ["amt_usd", "label", "amt_eur"]),
+        (pl.col("^amt.*$"), ["amt_usd", "amt_eur"]),
+    ],
+    ids=["numeric", "string", "all", "exclude", "regex"],
+)
+def test_selectors_expand_to_exact_columns(event_for, selector, fields):
+    query = source("sales", amt_usd=[5], label=["unit"], units=[2], amt_eur=[4]).select(selector)
+    event = event_for(query)
+    assert [field["name"] for field in event["outputs"][0]["facets"]["schema"]["fields"]] == fields
+    assert_lineage(event, {field: {dep("sales", field)} for field in fields})
+
+
+def test_conditional_keeps_branches_and_predicate_roles(event_for):
+    frame = source("source", flag=[True, False], a=[1, 2], b=[3, 4])
+    query = frame.select(
+        pl.when("flag").then("a").otherwise("b").alias("choice"),
+        pl.when(pl.col("a") > 0).then("a").otherwise(0).alias("positive"),
+    )
+    assert_lineage(
+        event_for(query),
+        {
+            "choice": {dep("source", field, "TRANSFORMATION") for field in ["a", "b"]}
+            | {effect("source", "flag", "CONDITIONAL")},
+            "positive": {
+                dep("source", "a", "TRANSFORMATION"),
+                effect("source", "a", "CONDITIONAL"),
+            },
+        },
+    )
+
+
+def test_window_partition_and_order(event_for):
+    query = source("sales", value=[2, 5], group=["a", "a"], day=[2, 1], time=[4, 3]).select(
+        pl.col("value").sum().over("group", order_by=["day", "time"]).alias("total"),
+        pl.col("value").shift().over("group").alias("previous"),
+    )
+    assert_lineage(
+        event_for(query),
+        {
+            "total": {dep("sales", "value", "AGGREGATION")}
+            | {effect("sales", column, "WINDOW") for column in ["group", "day", "time"]},
+            "previous": {
+                dep("sales", "value", "TRANSFORMATION"),
+                effect("sales", "group", "WINDOW"),
+            },
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("expression", "control", "masking"),
+    [
+        (pl.col("amount").filter("keep"), ("keep", "FILTER"), False),
+        (pl.col("amount").sort_by("order"), ("order", "SORT"), False),
+        (pl.col("amount").cast(pl.Float64), None, False),
+        (pl.col("amount").hash(), None, True),
+    ],
+    ids=["filter", "sort-by", "cast", "hash"],
+)
+def test_value_expressions(event_for, expression, control, masking):
+    query = source("orders", amount=[2, 5], keep=[True, False], order=[2, 1]).select(
+        expression.alias("result")
+    )
+    expected = {dep("orders", "amount", "TRANSFORMATION", masking=masking)}
+    if control:
+        expected.add(effect("orders", *control))
+    assert_lineage(event_for(query), {"result": expected})
+
+
+def test_multi_argument_expressions(event_for):
+    frame = source("sales", a=[None, 2], b=[3, 5], label=["one", "two"], suffix=["x", "y"])
+    query = frame.select(
+        pl.coalesce("a", "b").alias("coalesced"),
+        pl.concat_str("label", "suffix", separator="-").alias("text"),
+        pl.sum_horizontal("a", "b").alias("total"),
+        pl.struct("b", "label").alias("record"),
+    )
+    assert_lineage(
+        event_for(query),
+        {
+            "coalesced": {dep("sales", field, "TRANSFORMATION") for field in ["a", "b"]},
+            "text": {dep("sales", field, "TRANSFORMATION") for field in ["label", "suffix"]},
+            "total": {dep("sales", field, "TRANSFORMATION") for field in ["a", "b"]},
+            "record": {dep("sales", field, "TRANSFORMATION") for field in ["b", "label"]},
+        },
+    )
+
+
+@pytest.mark.parametrize("materialized_in_plan", [False, True], ids=["inline", "projected"])
+def test_struct_field_selects_only_its_own_sources(event_for, materialized_in_plan):
+    frame = source("sales", a=[2], b=[3], label=["one"])
+    record = pl.struct((pl.col("a") * 2).alias("amount"), pl.struct("b", "label").alias("details"))
+    if materialized_in_plan:
+        frame = frame.select(record.alias("record")).cache()
+        record = pl.col("record")
+    query = frame.select(
+        record.struct.field("amount").alias("total"),
+        record.struct.field("details").struct.field("label").alias("label"),
+    )
+    assert_lineage(
+        event_for(query),
+        {
+            "total": {dep("sales", "a", "TRANSFORMATION")},
+            "label": {dep("sales", "label", "TRANSFORMATION")},
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "how", ["vertical", "vertical_relaxed", "diagonal", "diagonal_relaxed", "horizontal", "align"]
+)
+def test_concat_strategies(event_for, how):
+    left_columns = {"id": [1], "amount": [5]}
+    right_columns = {"id": [2.0 if how.endswith("relaxed") else 2], "amount": [8]}
+    right_only = how in {"diagonal", "diagonal_relaxed", "horizontal", "align"}
+    if right_only:
+        right_columns["tax"] = right_columns.pop("amount")
+    if how == "horizontal":
+        right_columns["key"] = right_columns.pop("id")
+    query = pl.concat([source("left", **left_columns), source("right", **right_columns)], how=how)
+    expected = {
+        "id": {dep("left", "id", "TRANSFORMATION" if how.endswith("relaxed") else "IDENTITY")},
+        "amount": {dep("left", "amount")},
+    }
+    dataset = set()
+    if right_only:
+        expected["tax"] = {dep("right", "tax")}
+    else:
+        expected["amount"].add(dep("right", "amount"))
+    if how == "horizontal":
+        expected["key"] = {dep("right", "key")}
+    else:
+        expected["id"].add(dep("right", "id"))
+    if how == "align":
+        dataset = {
+            effect(name, "id", role) for name in ["left", "right"] for role in ["JOIN", "SORT"]
+        }
+    assert_lineage(event_for(query), expected, dataset=dataset)
+
+
+@pytest.mark.parametrize("keys", ["id", ["id", "amount"]], ids=["one-key", "two-keys"])
+def test_merge_sorted(event_for, keys):
+    left = source("left", id=[1, 3], amount=[2, 5])
+    right = source("right", id=[2, 4], amount=[3, 6])
+    query = left.merge_sorted(right, key=keys)
+    assert_lineage(
+        event_for(query),
+        {field: {dep(name, field) for name in ["left", "right"]} for field in ["id", "amount"]},
+        dataset={
+            effect(name, key, "SORT")
+            for name in ["left", "right"]
+            for key in ([keys] if isinstance(keys, str) else keys)
+        },
+    )
+
+
+def test_sql_cte_join_and_case(event_for):
+    orders = source("orders", customer=[7, 8, 7], amount=[12, 5, 3])
+    customers = source("customers", customer=[7, 8], region=["east", "west"], active=[True, False])
+    with pl.SQLContext(orders=orders, customers=customers) as sql:
+        query = sql.execute("""
+            WITH big_orders AS (SELECT customer, amount FROM orders WHERE amount > 4)
+            SELECT c.region, SUM(CASE WHEN c.active THEN o.amount ELSE 0 END) AS total
+            FROM big_orders AS o JOIN customers AS c ON o.customer = c.customer
+            WHERE c.region <> 'closed'
+            GROUP BY c.region
+            ORDER BY c.region
+        """)
+    assert query.collect().rows() == [("east", 12), ("west", 0)]
+    assert_lineage(
+        event_for(query),
+        {
+            "region": {dep("customers", "region")},
+            "total": {
+                dep("orders", "amount", "AGGREGATION"),
+                dep("orders", "amount", "TRANSFORMATION"),
+                # SQL SUM uses a masked count to return NULL for an empty group.
+                dep("orders", "amount", "CONDITIONAL", kind="INDIRECT", masking=True),
+                effect("customers", "active", "CONDITIONAL"),
+            },
+        },
+        dataset={
+            effect("customers", "customer", "JOIN"),
+            effect("orders", "customer", "JOIN"),
+            effect("orders", "amount", "FILTER"),
+            effect("customers", "region", "FILTER"),
+            effect("customers", "region", "GROUP_BY"),
+            effect("customers", "region", "SORT"),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("operation", "subtype"),
+    [
+        (lambda q: q.filter(pl.col("amount") > 5), "FILTER"),
+        (lambda q: q.sort("amount"), "SORT"),
+        (lambda q: q.top_k(1, by="amount"), "SORT"),
+        (lambda q: q.bottom_k(1, by="amount"), "SORT"),
+        (lambda q: q.unique(subset="amount", maintain_order=True), "FILTER"),
+        (lambda q: q.slice(1, 2), None),
+        (lambda q: q.head(2), None),
+        (lambda q: q.tail(2), None),
+    ],
+    ids=["filter", "sort", "top-k", "bottom-k", "distinct", "slice", "head", "tail"],
+)
+def test_row_operations_preserve_values(event_for, operation, subtype):
+    frame = source("sales", amount=[2, 5, 5, 8], id=[1, 2, 3, 4])
+    assert_lineage(
+        event_for(operation(frame)),
+        {name: {dep("sales", name)} for name in ["amount", "id"]},
+        dataset={effect("sales", "amount", subtype)} if subtype else (),
+    )
+
+
+def test_pipe_rename_drop_and_row_index(event_for):
+    def prepare(frame, name):
+        return frame.rename({"amount": name}).drop("unused").with_row_index("position", offset=10)
+
+    query = source("sales", id=[1, 2], amount=[2, 5], unused=[True, False]).pipe(prepare, "value")
+    assert query.collect().rows() == [(10, 1, 2), (11, 2, 5)]
+    assert_lineage(
+        event_for(query),
+        {"position": set(), "id": {dep("sales", "id")}, "value": {dep("sales", "amount")}},
+    )
+
+
+def never_execute(_):
+    raise AssertionError("lineage executed a Python UDF")
+
+
+def test_opaque_map_batches_preserves_possible_dependencies(event_for):
+    frame = source("sales", a=[1, 2], b=[4, 5])
+    query = frame.map_batches(never_execute, schema={"total": pl.Int64})
+    assert_lineage(
+        event_for(query),
+        {"total": {dep("sales", field, "TRANSFORMATION") for field in ["a", "b"]}},
+    )
+    assert json.loads(query.lineage.to_json())["fields"]["total"]["confidence"] == "inferred"
+
+
+def test_same_schema_map_batches_can_swap_columns(event_for):
+    frame = source("sales", a=[1], b=[2])
+
+    def swap(data):
+        return data.select(pl.col("b").alias("a"), pl.col("a").alias("b"))
+
+    query = frame.map_batches(swap)
+    assert query.collect().rows() == [(2, 1)]
+    possible = {dep("sales", field, "TRANSFORMATION") for field in ["a", "b"]}
+    assert_lineage(event_for(query), {"a": possible, "b": possible})
+    assert all(
+        value["confidence"] == "inferred"
+        for value in json.loads(query.lineage.to_json())["fields"].values()
+    )
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["standalone", "nested"])
+def test_opaque_map_elements_preserves_its_operand(event_for, nested):
+    frame = source("sales", amount=[2, 5], fallback=[10, 11], keep=[True, False], unused=[0, 0])
+    expr = pl.col("amount").map_elements(never_execute, return_dtype=pl.Int64)
+    expected = {dep("sales", "amount", "TRANSFORMATION")}
+    if nested:
+        expr = pl.when("keep").then(expr + 1).otherwise("fallback")
+        expected |= {
+            dep("sales", "fallback", "TRANSFORMATION"),
+            effect("sales", "keep", "CONDITIONAL"),
+        }
+    assert_lineage(event_for(frame.select(expr.alias("result"))), {"result": expected})
+
+
+def test_list_eval_keeps_its_list_source(event_for):
+    query = source("sales", items=[[1, 2], [3]], unused=[0, 0]).select(
+        pl.col("items").list.eval(pl.element() * 2).alias("doubled")
+    )
+    assert_lineage(event_for(query), {"doubled": {dep("sales", "items", "TRANSFORMATION")}})
+
+
+def test_opaque_udf_aliases_keep_their_own_join_branches(event_for):
+    left = source("left", id=[1], a=[2], b=[3]).select(
+        "id", pl.col("a").map_elements(never_execute, return_dtype=pl.Int64).alias("result")
+    )
+    right = source("right", id=[1], a=[4], b=[5]).select(
+        "id", pl.col("b").map_elements(never_execute, return_dtype=pl.Int64).alias("result")
+    )
+    assert_lineage(
+        event_for(left.join(right, on="id", suffix="_rhs")),
+        {
+            "id": {dep("left", "id")},
+            "result": {dep("left", "a", "TRANSFORMATION")},
+            "result_rhs": {dep("right", "b", "TRANSFORMATION")},
+        },
+        dataset={effect(name, "id", "JOIN") for name in ["left", "right"]},
+    )
+
+
+def test_source_destination_and_job_tags_preserve_collected_values(event_for):
+    def pipeline(orders, rates):
+        return (
+            orders.filter(pl.col("qty") > 0)
+            .join(rates, on="key")
+            .group_by("key")
+            .agg((pl.col("qty") * pl.col("rate")).sum().alias("total"))
+            .sort("key")
+        )
+
+    orders = pl.DataFrame({"key": ["a", "b", "a", "b"], "qty": [2, 3, 5, 0]}).lazy()
+    rates = pl.DataFrame({"key": ["a", "b"], "rate": [1.5, 2.0]}).lazy()
+    untagged = pipeline(orders, rates)
+    tagged = pipeline(
+        orders.lineage.add_source(name="orders"),
+        rates.lineage.add_source(name="rates"),
+    ).lineage.set_destination(name="totals", uri="gs://warehouse/rollups/totals.parquet")
+    assert tagged.lineage.set_job(name="load-totals", namespace="etl") is tagged
+    assert_frame_equal(tagged.collect(), untagged.collect(), check_exact=True)
+    event_for(untagged)
+    event = event_for(tagged)
+    assert identity(event["outputs"][0]) == ("gs://warehouse", "rollups/totals.parquet")
+    assert event["job"] == {"name": "load-totals", "namespace": "etl"}
+    assert_lineage(
+        event,
+        {
+            "key": {dep("orders", "key")},
+            "total": {
+                dep(name, field, subtype)
+                for name, field in [("orders", "qty"), ("rates", "rate")]
+                for subtype in ["TRANSFORMATION", "AGGREGATION"]
+            },
+        },
+        dataset={
+            effect("orders", "qty", "FILTER"),
+            effect("orders", "key", "JOIN"),
+            effect("rates", "key", "JOIN"),
+            effect("orders", "key", "GROUP_BY"),
+            effect("orders", "key", "SORT"),
+        },
+    )
+
+
+def test_exports_are_deterministic_and_ordered(event_for, validate_event, validate_column_facet):
+    columns = {"z": [3], "key": [1], "a": [2]}
+    frame = pl.concat([source("zebra", **columns), source("ant", **columns)]).filter(
+        pl.col("key") > 0
+    )
+    query = frame.select((pl.col("z") + pl.col("a")).alias("sum"), "key")
+    # Run metadata is caller-supplied for byte-identical RunEvents.
+    opts = {"run_id": "f3949fb3-4ee4-4cf7-ae9e-2b5c5a0f99a9", "event_time": "2026-01-02T03:04:05Z"}
+    exporters = [
+        lambda: query.lineage.to_openlineage_json(**opts),
+        lambda: json.dumps(query.lineage.column_lineage_facet(), ensure_ascii=False),
+        query.lineage.to_json,
+        query.lineage.to_markdown,
+        query.lineage.to_dot,
+    ]
+    results = [export() for export in exporters]
+    for _ in range(3):
+        assert [export().encode("utf-8") for export in exporters] == [
+            result.encode("utf-8") for result in results
+        ]
+    event = json.loads(results[0])
+    validate_event(event)
+    standalone = json.loads(results[1])
+    validate_column_facet(standalone)
+    assert standalone == facet(event) == facet(event_for(query))
+    assert [identity(item) for item in event["inputs"]] == [(MEMORY, "ant"), (MEMORY, "zebra")]
+    for item in event["inputs"]:
+        assert item["facets"]["schema"]["fields"] == schema_fields(pl.DataFrame(columns).schema)
+    assert [field["name"] for field in event["outputs"][0]["facets"]["schema"]["fields"]] == [
+        "sum",
+        "key",
+    ]
+    assert_lineage(
+        event,
+        {
+            "sum": {
+                dep(name, field, "TRANSFORMATION")
+                for name in ["ant", "zebra"]
+                for field in ["a", "z"]
+            },
+            "key": {dep(name, "key") for name in ["ant", "zebra"]},
+        },
+        dataset={effect(name, "key", "FILTER") for name in ["ant", "zebra"]},
+    )
+
+
+@pytest.mark.parametrize("separator", [None, "_"], ids=["plain", "prefixed"])
+def test_unnest_preserves_constructed_nested_field_provenance(event_for, separator):
+    frame = source("source", a=[1], b=[2], unused=[3])
+    query = (
+        frame.select(pl.struct(pl.struct("a", "b").alias("nested"), "unused").alias("outer"))
+        .unnest("outer", separator=separator)
+        .select(pl.col("nested" if separator is None else "outer_nested").struct.field("a"))
+    )
+    assert_lineage(event_for(query), {"a": {dep("source", "a", "TRANSFORMATION")}})
+
+
+def test_struct_field_after_union_keeps_only_matching_members(event_for):
+    left = source("left", a=[1], b=[2]).select(pl.struct("a", "b").alias("record"))
+    right = source("right", c=[3], d=[4]).select(
+        pl.struct(pl.col("c").alias("a"), pl.col("d").alias("b")).alias("record")
+    )
+    query = pl.concat([left, right]).select(pl.col("record").struct.field("a"))
+    assert_lineage(
+        event_for(query),
+        {"a": {dep("left", "a", "TRANSFORMATION"), dep("right", "c", "TRANSFORMATION")}},
+    )

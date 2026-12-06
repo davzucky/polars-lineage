@@ -196,7 +196,12 @@ def test_nested_expression_nodes_and_generated_values() -> None:
     assert {dep["field"] for dep in fields["gathered"]["inputFields"]} == {"a", "key"}
     assert {dep["field"] for dep in fields["filtered"]["inputFields"]} == {"a", "keep"}
     assert fields["exploded"]["inputFields"][0]["field"] == "items"
-    assert fields["constant"]["inputFields"] == fields["number"]["inputFields"] == []
+    assert fields["constant"]["inputFields"] == []
+    (rows,) = fields["number"]["inputFields"]
+    assert rows["field"] == "*"
+    assert rows["transformations"] == [
+        {"type": "DIRECT", "subtype": "AGGREGATION", "description": "len", "masking": True}
+    ]
 
 
 def test_tagged_inputs_survive_horizontal_concat_and_original_wrapper_gc() -> None:

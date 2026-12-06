@@ -84,6 +84,13 @@ impl<'py> Walker<'_, 'py> {
                     continue;
                 }
             };
+            if let ExprNode::Function { name, args } = &node {
+                if name == "as_struct" {
+                    if let Some(fields) = self.struct_members(raw, args, scope)? {
+                        node = ExprNode::Struct { fields };
+                    }
+                }
+            }
             visit_children(&mut node, |id| {
                 *id = *ids.entry(*id).or_insert_with(|| {
                     children.push(*id);
@@ -102,6 +109,52 @@ impl<'py> Walker<'_, 'py> {
             output_name,
             expr: root,
         })
+    }
+
+    fn struct_members(
+        &self,
+        raw: ExprId,
+        args: &[ExprId],
+        scope: &[FieldSchema],
+    ) -> PyResult<Option<Vec<NamedExpr>>> {
+        // The visitor exposes argument IDs without their aliases. The resolved
+        // struct dtype retains those names, using the schema the expression reads.
+        let current: usize = self.nt.call_method0("get_node")?.extract()?;
+        let inputs: Vec<usize> = self.nt.call_method0("get_inputs")?.extract()?;
+        let input = inputs
+            .into_iter()
+            .find(|input| self.nodes.contains_key(input) && self.input_schema(&[*input]) == scope)
+            .unwrap_or(current);
+        self.nt.call_method1("set_node", (input,))?;
+        let dtype = self.nt.call_method1("get_dtype", (raw,));
+        self.nt.call_method1("set_node", (current,))?;
+        let Ok(dtype) = dtype else {
+            return Ok(None);
+        };
+        let fields: Vec<Object<'py>> = attr(&dtype, "fields")?;
+        if fields.len() != args.len() {
+            return Ok(None);
+        }
+        fields
+            .iter()
+            .zip(args)
+            .map(|(field, &expr)| {
+                Ok(NamedExpr {
+                    output_name: attr(field, "name")?,
+                    expr,
+                })
+            })
+            .collect::<PyResult<_>>()
+            .map(Some)
+    }
+
+    pub(super) fn struct_field(
+        &mut self,
+        output_name: String,
+        expr: ExprId,
+        name: String,
+    ) -> NamedExpr {
+        self.insert_expr(output_name, ExprNode::StructField { expr, name })
     }
 
     pub(super) fn expression_columns(&self, expr: ExprId) -> BTreeSet<String> {
@@ -242,16 +295,15 @@ fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
             let head = if data.is_instance_of::<PyTuple>() {
                 data.get_item(0)?
             } else {
-                data
+                data.clone()
             };
-            let mut name = string(&head)?;
-            if name == "StructFunction.FieldByName" {
-                let data = expr.getattr("function_data")?;
-                let field: String = item(&data, 1)?;
-                name.push_str(&format!("({field})"));
-            }
-            let args = attr(expr, "input")?;
+            let name = string(&head)?;
+            let args: Vec<ExprId> = attr(expr, "input")?;
             match name.as_str() {
+                "StructFunction.FieldByName" if args.len() == 1 => ExprNode::StructField {
+                    expr: args[0],
+                    name: item(&data, 1)?,
+                },
                 "nan_min" | "nan_max" | "quantile" | "approx_n_unique" => {
                     ExprNode::Agg { name, args }
                 }
@@ -290,8 +342,13 @@ fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut ExprId)) {
     use ExprNode::*;
     match expr {
         Column(_) | Literal { .. } | Len | Opaque { .. } => {}
-        Alias { expr, .. } | Cast { expr, .. } | Sort { expr } | Explode { expr } => visit(expr),
+        Alias { expr, .. }
+        | Cast { expr, .. }
+        | StructField { expr, .. }
+        | Sort { expr }
+        | Explode { expr } => visit(expr),
         Agg { args, .. } | Function { args, .. } => args.iter_mut().for_each(visit),
+        Struct { fields } => fields.iter_mut().for_each(|field| visit(&mut field.expr)),
         BinaryExpr { left, right, .. } => {
             visit(left);
             visit(right);

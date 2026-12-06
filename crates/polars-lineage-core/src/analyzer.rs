@@ -27,6 +27,7 @@ use TransformationSubtype::{
 struct NodeLineage {
     columns: Columns,
     dataset_lineage: Vec<InputFieldDep>,
+    row_sources: BTreeSet<DatasetId>,
 }
 
 impl NodeLineage {
@@ -130,7 +131,14 @@ impl Analyzer<'_> {
             LineageError::PlanCycle,
         )?;
         for node in order {
-            let value = self.evaluate_node(node)?;
+            let mut value = self.evaluate_node(node)?;
+            if value.row_sources.is_empty() {
+                for child in self.children(node)? {
+                    value
+                        .row_sources
+                        .extend(self.memo[&child].row_sources.iter().cloned());
+                }
+            }
             self.memo.insert(node, Rc::new(value));
         }
         Ok(self.get(id))
@@ -271,11 +279,13 @@ impl Analyzer<'_> {
                 // Some scans (for example CSV backed by BytesIO) expose a schema
                 // but no inspectable source handle.
                 let dataset = parse_dataset_uri(None, &format!("scan_{id}"), None);
-                let value = Rc::new(self.source(vec![dataset], schema, &[]));
-                NodeLineage {
-                    columns: opaque_columns(schema, &[(&value, schema)], description),
-                    ..NodeLineage::default()
+                let mut value = self.source(vec![dataset], schema, &[]);
+                let description = format!("inferred: {description}");
+                for column in value.columns.values_mut() {
+                    *column = std::mem::take(column).direct(Transform, &description, false);
+                    column.inferred = true;
                 }
+                value
             }
             Union { inputs, .. } | HConcat { inputs, .. } | Opaque { inputs, .. } => {
                 let branches: Vec<_> = inputs.iter().map(|&input| self.get(input)).collect();
@@ -299,14 +309,7 @@ impl Analyzer<'_> {
                         }
                     }
                     Opaque { description, .. } => {
-                        let inputs = branches
-                            .iter()
-                            .zip(inputs)
-                            .map(|(branch, input)| {
-                                (branch.as_ref(), self.plan.nodes[input].schema())
-                            })
-                            .collect::<Vec<_>>();
-                        value.columns = opaque_columns(schema, &inputs, description);
+                        value.columns = opaque_columns(schema, &branches, description);
                     }
                     _ => unreachable!(),
                 }
@@ -335,13 +338,14 @@ impl Analyzer<'_> {
             | HStack { input, exprs, .. }
             | Reduce { input, exprs, .. } => {
                 let upstream = self.get(*input);
-                let exprs = self.expressions(id, &upstream.columns).named(exprs)?;
+                let exprs = self.expressions(id, &upstream).named(exprs)?;
                 let mut value = if matches!(node, HStack { .. }) {
                     upstream.as_ref().clone()
                 } else {
                     NodeLineage {
                         columns: Columns::new(),
                         dataset_lineage: upstream.dataset_lineage.clone(),
+                        ..NodeLineage::default()
                     }
                 };
                 value.columns.extend(exprs);
@@ -363,7 +367,7 @@ impl Analyzer<'_> {
             PlanNode::Sort { input, by, .. } => {
                 let mut value = self.get(*input).as_ref().clone();
                 let deps = self
-                    .expressions(id, &value.columns)
+                    .expressions(id, &value)
                     .named(by)?
                     .into_iter()
                     .map(|(_, dep)| dep);
@@ -374,13 +378,14 @@ impl Analyzer<'_> {
                 input, keys, aggs, ..
             } => {
                 let upstream = self.get(*input);
-                let mut expressions = self.expressions(id, &upstream.columns);
+                let mut expressions = self.expressions(id, &upstream);
                 let keys = expressions.named(keys)?;
                 let aggs = expressions.named(aggs)?;
                 let key_deps = Provenance::merge(keys.iter().map(|(_, value)| value.clone()));
                 let mut value = NodeLineage {
                     columns: keys.into_iter().chain(aggs).collect(),
                     dataset_lineage: upstream.dataset_lineage.clone(),
+                    ..NodeLineage::default()
                 };
                 value.add_dataset_lineage(key_deps, GroupEffect, "group by");
                 value
@@ -411,6 +416,7 @@ impl Analyzer<'_> {
                 NodeLineage {
                     columns,
                     dataset_lineage: upstream.dataset_lineage.clone(),
+                    ..NodeLineage::default()
                 }
             }
             Sink {
@@ -443,8 +449,8 @@ impl Analyzer<'_> {
         Ok(value)
     }
 
-    fn expressions<'a>(&'a self, id: NodeId, columns: &'a Columns) -> Expressions<'a> {
-        Expressions::new(&self.plan.exprs, columns, id)
+    fn expressions<'a>(&'a self, id: NodeId, input: &'a NodeLineage) -> Expressions<'a> {
+        Expressions::new(&self.plan.exprs, &input.columns, &input.row_sources, id)
     }
 
     fn scan_filter(
@@ -454,7 +460,7 @@ impl Analyzer<'_> {
         predicate: Option<&NamedExpr>,
     ) -> Result<(), LineageError> {
         if let Some(predicate) = predicate {
-            let deps = self.expressions(id, &value.columns).value(predicate.expr)?;
+            let deps = self.expressions(id, value).value(predicate.expr)?;
             value.add_dataset_lineage(deps, FilterEffect, "filter predicate");
         }
         Ok(())
@@ -497,13 +503,14 @@ impl Analyzer<'_> {
                     field.name.clone(),
                     Provenance {
                         deps,
-                        inferred: false,
+                        ..Provenance::default()
                     },
                 )
             })
             .collect();
         NodeLineage {
             columns,
+            row_sources: ids,
             ..NodeLineage::default()
         }
     }
@@ -635,36 +642,20 @@ fn union_columns(schema: &[FieldSchema], branches: &[Rc<NodeLineage>]) -> Column
 
 fn opaque_columns(
     schema: &[FieldSchema],
-    inputs: &[(&NodeLineage, &[FieldSchema])],
+    inputs: &[Rc<NodeLineage>],
     description: &str,
 ) -> Columns {
     let inferred = format!("inferred: {description}");
-    let all = Provenance::merge(
+    // An opaque transformation can replace values while keeping names and types.
+    let mut all = Provenance::merge(
         inputs
             .iter()
-            .flat_map(|(branch, _)| branch.columns.values().cloned()),
-    );
+            .flat_map(|branch| branch.columns.values().cloned()),
+    )
+    .direct(Transform, &inferred, false);
+    all.inferred = true;
     schema
         .iter()
-        .map(|field| {
-            let matching = inputs
-                .iter()
-                .filter_map(|(branch, input_schema)| {
-                    input_schema
-                        .contains(field)
-                        .then(|| branch.columns.get(&field.name))
-                        .flatten()
-                        .cloned()
-                })
-                .collect::<Vec<_>>();
-            let mut value = if matching.is_empty() {
-                all.clone()
-            } else {
-                Provenance::merge(matching)
-            }
-            .direct(Transform, &inferred, false);
-            value.inferred = true;
-            (field.name.clone(), value)
-        })
+        .map(|field| (field.name.clone(), all.clone()))
         .collect()
 }

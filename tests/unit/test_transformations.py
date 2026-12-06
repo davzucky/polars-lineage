@@ -143,13 +143,13 @@ def test_dynamic_and_rolling_group_indexes() -> None:
         "time", every="1d", include_boundaries=True, group_by="group"
     ).agg(pl.col("amount").sum())
     rolling = lf.rolling("time", period="1d", group_by="group").agg(pl.col("amount").sum())
-    for query in [dynamic, rolling]:
+    for query, time_subtype in [(dynamic, "TRANSFORMATION"), (rolling, "IDENTITY")]:
         facet = query.lineage.column_lineage_facet()
         assert _dataset_steps(facet) == {
             ("source", "group", "GROUP_BY"),
             ("source", "time", "GROUP_BY"),
         }
-        assert _steps(facet, "time") == {("time", "DIRECT", "IDENTITY", False)}
+        assert _steps(facet, "time") == {("time", "DIRECT", time_subtype, False)}
         assert _steps(facet, "amount") == {("amount", "DIRECT", "AGGREGATION", False)}
     facet = dynamic.lineage.column_lineage_facet()
     for boundary in ["_lower_boundary", "_upper_boundary"]:

@@ -281,6 +281,13 @@ pub enum ExprNode {
         name: String,
         args: Vec<ExprId>,
     },
+    Struct {
+        fields: Vec<NamedExpr>,
+    },
+    StructField {
+        expr: ExprId,
+        name: String,
+    },
     Sort {
         expr: ExprId,
     },

@@ -1,6 +1,9 @@
 //! Decode Polars' Python traversal API into the core's typed arenas.
 
 mod expr;
+mod scan;
+
+use self::scan::IpcScan;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,6 +49,7 @@ pub(crate) fn graph<'py>(
         next_synthetic_node: usize::MAX,
         explain_scope: None,
         tagged_caches: source_tags.keys().copied().collect(),
+        ipc_scans: None,
     };
     let result = walker.walk(root, &source_tags);
     let reset = walker.nt.call_method1("set_node", (root,));
@@ -70,6 +74,7 @@ struct Walker<'a, 'py> {
     next_synthetic_node: NodeId,
     explain_scope: Option<(&'static str, usize)>,
     tagged_caches: BTreeSet<u128>,
+    ipc_scans: Option<BTreeMap<NodeId, IpcScan>>,
 }
 
 enum Visit<'py> {
@@ -156,25 +161,7 @@ impl<'py> Walker<'_, 'py> {
                     self.nt.call_method1("set_node", (id,))?;
                     let plan = match node {
                         Ok(node) => self.plan_node(id, &node, schema, inputs)?,
-                        Err(error) => {
-                            let message = error.value(self.nt.py()).str()?.to_str()?.to_owned();
-                            let (description, schema) = if message.contains("in-memory sink target")
-                            {
-                                // Polars cannot serialize file objects in Sink.payload.
-                                (message, self.input_schema(&inputs))
-                            } else if message.contains("opaque python mapfunction") {
-                                ("opaque_udf:map_batches".to_owned(), schema)
-                            } else if message.starts_with("apply inside GroupBy") {
-                                ("opaque_udf:map_groups".to_owned(), schema)
-                            } else {
-                                (message, schema)
-                            };
-                            PlanNode::Opaque {
-                                inputs,
-                                description,
-                                schema,
-                            }
-                        }
+                        Err(error) => self.opaque_node(root, id, &error, inputs, schema)?,
                     };
                     visiting.remove(&id);
                     self.nodes.insert(id, plan);
@@ -577,7 +564,16 @@ impl<'py> Walker<'_, 'py> {
             if let Some(options) = opt_attr::<Object<'py>>(&options, name)? {
                 let index: String = attr(&options, "index_column")?;
                 if !keys.iter().any(|key| key.output_name == index) {
-                    keys.push(self.column(index.clone()));
+                    let column = self.column(index.clone());
+                    let label = opt_attr::<String>(&options, "label")?;
+                    keys.push(match label.as_deref() {
+                        Some(label @ ("left" | "right")) => self.transformation(
+                            index.clone(),
+                            format!("dynamic group {label} boundary"),
+                            vec![column.expr],
+                        ),
+                        _ => column,
+                    });
                 }
                 if opt_attr(&options, "include_boundaries")?.unwrap_or(false) {
                     for name in ["_lower_boundary", "_upper_boundary"] {
@@ -650,7 +646,7 @@ impl<'py> Walker<'_, 'py> {
                 let column = self.column(field.name.clone());
                 for child in field.children {
                     let name = format!("{}{separator}{}", field.name, child.name);
-                    exprs.push(self.transformation(name, "unnest".into(), vec![column.expr]));
+                    exprs.push(self.struct_field(name, column.expr, child.name));
                 }
             } else {
                 exprs.push(self.column(field.name));
