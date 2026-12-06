@@ -112,7 +112,7 @@ pub(super) fn map_columns(
         }
         MapFunctionKind::Rechunk => {}
         MapFunctionKind::Other { name } => {
-            return Ok(opaque_columns(schema, std::slice::from_ref(input), name))
+            return Ok(opaque_columns(schema, &[(input, input_schema)], name))
         }
     }
     Ok(output)
