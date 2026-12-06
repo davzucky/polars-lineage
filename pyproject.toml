@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "polars-lineage"
-version = "2.0.0"
+version = "2.0.1"
 description = "Column-level lineage for Polars query plans."
 readme = "README.md"
 authors = [{ name = "David Zucker", email = "david@programmableproduction.com" }]
