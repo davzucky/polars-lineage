@@ -270,8 +270,12 @@ dependencies = [
 name = "polars-lineage-py"
 version = "2.0.0"
 dependencies = [
+ "chrono",
  "polars-lineage-core",
  "pyo3",
+ "serde_json",
+ "url",
+ "uuid",
 ]
 
 [[package]]

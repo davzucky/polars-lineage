@@ -1,0 +1,737 @@
+//! Decode Polars' Python traversal API into the core's typed arenas.
+
+mod expr;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use polars_lineage_core::ir::*;
+use pyo3::exceptions::{PyAttributeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyTuple};
+use serde_json::Value;
+
+type Object<'py> = Bound<'py, PyAny>;
+
+pub(crate) fn traverser<'py>(frame: &Object<'py>) -> PyResult<Object<'py>> {
+    if frame.hasattr("get_node")? {
+        return Ok(frame.clone());
+    }
+
+    let flags = frame
+        .py()
+        .import("polars")?
+        .getattr("QueryOptFlags")?
+        .call_method0("none")?
+        .getattr("_pyoptflags")?;
+    frame
+        .getattr("_ldf")?
+        .call_method1("with_optimizations", (flags,))?
+        .call_method0("visit")
+}
+
+pub(crate) fn graph<'py>(
+    frame: &Object<'py>,
+    source_tags: BTreeMap<u128, SourceTag>,
+    destination: Option<DatasetSpec>,
+    explain_plan: Option<String>,
+) -> PyResult<PlanGraph> {
+    let nt = traverser(frame)?;
+    let root = nt.call_method0("get_node")?.extract()?;
+    let mut walker = Walker {
+        nt,
+        frame,
+        explain_plan,
+        nodes: BTreeMap::new(),
+        exprs: BTreeMap::new(),
+        next_synthetic_node: usize::MAX,
+        explain_scope: None,
+        tagged_caches: source_tags.keys().copied().collect(),
+    };
+    let result = walker.walk(root, &source_tags);
+    let reset = walker.nt.call_method1("set_node", (root,));
+    result?;
+    reset?;
+    Ok(PlanGraph {
+        root,
+        nodes: walker.nodes,
+        exprs: walker.exprs,
+        source_tags,
+        destination,
+        job: None,
+    })
+}
+
+struct Walker<'a, 'py> {
+    nt: Object<'py>,
+    frame: &'a Object<'py>,
+    explain_plan: Option<String>,
+    nodes: BTreeMap<NodeId, PlanNode>,
+    exprs: BTreeMap<ExprId, ExprNode>,
+    next_synthetic_node: NodeId,
+    explain_scope: Option<(&'static str, usize)>,
+    tagged_caches: BTreeSet<u128>,
+}
+
+enum Visit<'py> {
+    Enter(NodeId),
+    Leave {
+        id: NodeId,
+        schema: Vec<FieldSchema>,
+        node: Result<Object<'py>, PyErr>,
+        inputs: Vec<NodeId>,
+        explain_scope: Option<(&'static str, usize)>,
+    },
+}
+
+impl<'py> Walker<'_, 'py> {
+    fn walk(&mut self, root: NodeId, tags: &BTreeMap<u128, SourceTag>) -> PyResult<()> {
+        let mut stack = vec![Visit::Enter(root)];
+        let mut visiting = BTreeSet::new();
+        let mut occurrences = BTreeMap::new();
+        while let Some(visit) = stack.pop() {
+            match visit {
+                Visit::Enter(id) => {
+                    if self.nodes.contains_key(&id) {
+                        continue;
+                    }
+
+                    self.nt.call_method1("set_node", (id,))?;
+                    let schema = node_schema(&self.nt)?;
+                    let node = self.nt.call_method0("view_current_node");
+                    let mut explain_scope = None;
+                    if let Ok(node) = &node {
+                        let kind = kind(node)?;
+                        if kind == "Cache" {
+                            let cache_id = attr(node, "id_")?;
+                            if tags.contains_key(&cache_id) {
+                                self.nodes.insert(
+                                    id,
+                                    PlanNode::Cache {
+                                        input: attr(node, "input")?,
+                                        cache_id,
+                                        schema,
+                                    },
+                                );
+                                continue;
+                            }
+                        }
+                        let label = match kind.as_str() {
+                            "Select" => Some("SELECT ["),
+                            "HStack" => Some("WITH_COLUMNS:"),
+                            "GroupBy" => Some("AGGREGATE"),
+                            "Filter" => Some("FILTER "),
+                            "Sort" => Some("SORT BY ["),
+                            _ => None,
+                        };
+                        if let Some(label) = label {
+                            let index = occurrences.entry(label).or_insert(0);
+                            explain_scope = Some((label, *index));
+                            *index += 1;
+                        }
+                    }
+
+                    if !visiting.insert(id) {
+                        return Err(PyValueError::new_err(format!(
+                            "cycle in Polars plan at node {id}"
+                        )));
+                    }
+                    let inputs: Vec<NodeId> = self.nt.call_method0("get_inputs")?.extract()?;
+                    stack.push(Visit::Leave {
+                        id,
+                        schema,
+                        node,
+                        inputs: inputs.clone(),
+                        explain_scope,
+                    });
+                    stack.extend(inputs.into_iter().rev().map(Visit::Enter));
+                }
+                Visit::Leave {
+                    id,
+                    schema,
+                    node,
+                    inputs,
+                    explain_scope,
+                } => {
+                    self.explain_scope = explain_scope;
+                    self.nt.call_method1("set_node", (id,))?;
+                    let plan = match node {
+                        Ok(node) => self.plan_node(id, &node, schema, inputs)?,
+                        Err(error) => {
+                            let message = error.value(self.nt.py()).str()?.to_str()?.to_owned();
+                            let (description, schema) = if message.contains("in-memory sink target")
+                            {
+                                // Polars cannot serialize file objects in Sink.payload.
+                                (message, self.input_schema(&inputs))
+                            } else if message.contains("opaque python mapfunction") {
+                                ("opaque_udf:map_batches".to_owned(), schema)
+                            } else if message.starts_with("apply inside GroupBy") {
+                                ("opaque_udf:map_groups".to_owned(), schema)
+                            } else {
+                                (message, schema)
+                            };
+                            PlanNode::Opaque {
+                                inputs,
+                                description,
+                                schema,
+                            }
+                        }
+                    };
+                    visiting.remove(&id);
+                    self.nodes.insert(id, plan);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn input_schema(&self, inputs: &[NodeId]) -> Vec<FieldSchema> {
+        let mut fields = Vec::new();
+        for input in inputs {
+            let node = &self.nodes[input];
+            if let PlanNode::DataFrameScan {
+                projection: Some(names),
+                schema,
+                ..
+            } = node
+            {
+                fields.extend(
+                    names
+                        .iter()
+                        .filter_map(|name| schema.iter().find(|field| &field.name == name))
+                        .cloned(),
+                );
+            } else {
+                fields.extend_from_slice(node.schema());
+            }
+        }
+        fields
+    }
+
+    fn plan_node(
+        &mut self,
+        id: NodeId,
+        node: &Object<'py>,
+        schema: Vec<FieldSchema>,
+        inputs: Vec<NodeId>,
+    ) -> PyResult<PlanNode> {
+        let kind = kind(node)?;
+        Ok(match kind.as_str() {
+            "Cache" => PlanNode::Cache {
+                input: attr(node, "input")?,
+                cache_id: attr(node, "id_")?,
+                schema,
+            },
+            "DataFrameScan" => {
+                let mut schema = schema;
+                let projection: Option<Vec<String>> = opt_attr(node, "projection")?;
+                if projection.is_some() {
+                    // get_schema reports only projected fields. Selection can still use others.
+                    let df = node.getattr("df")?;
+                    let names: Vec<String> = df.call_method0("columns")?.extract()?;
+                    let dtypes: Vec<Object<'py>> = df.call_method0("dtypes")?.extract()?;
+                    let resolved = schema;
+                    schema = names
+                        .into_iter()
+                        .zip(dtypes)
+                        .map(|(name, dtype)| {
+                            if let Some(field) = resolved.iter().find(|field| field.name == name) {
+                                return Ok(field.clone());
+                            }
+                            let mut field = field_schema(name, &dtype)?;
+                            if field.dtype == "Struct" && field.children.is_empty() {
+                                // Optimized Polars plans can replace unused physical columns
+                                // with empty placeholder structs.
+                                field.dtype = "Unknown".into();
+                            }
+                            Ok(field)
+                        })
+                        .collect::<PyResult<_>>()?;
+                }
+                PlanNode::DataFrameScan {
+                    scan_id: id,
+                    projection,
+                    selection: self.optional_expr(node, "selection", &schema)?,
+                    schema,
+                }
+            }
+            "Scan" => {
+                let file_options = node.getattr("file_options")?;
+                let row_index: Option<(String, u32)> = opt_attr(&file_options, "row_index")?;
+                PlanNode::Scan {
+                    paths: attr(node, "paths")?,
+                    scan_type: item(&node.getattr("scan_type")?, 0)?,
+                    predicate: self.optional_expr(node, "predicate", &schema)?,
+                    row_index: row_index.map(|(name, _)| name),
+                    include_file_paths: opt_attr(&file_options, "include_file_paths")?,
+                    schema,
+                }
+            }
+            "PythonScan" => {
+                // Polars 2.2 exposes the scan kind and pushed predicate in options.
+                let options: Option<Object<'py>> = opt_attr(node, "options")?;
+                let source_name = opt_attr(node, "source_name")?;
+                let mut predicate = self.optional_expr(node, "predicate", &schema)?;
+                if let Some(options) = options {
+                    if predicate.is_none() {
+                        if let Some(expr) = item::<Option<Object<'py>>>(&options, 3)? {
+                            if expr.hasattr("node")? {
+                                predicate = Some(self.named_expr(&expr, &schema)?);
+                            } else if expr.is_instance_of::<PyTuple>()
+                                && item::<String>(&expr, 0)? == "polars"
+                            {
+                                predicate = Some(self.expression(
+                                    item(&expr, 1)?,
+                                    String::new(),
+                                    &schema,
+                                )?);
+                            }
+                        }
+                    }
+                }
+                PlanNode::PythonScan {
+                    source_name,
+                    predicate,
+                    schema,
+                }
+            }
+            "Select" | "HStack" | "Reduce" => {
+                let input = attr(node, "input")?;
+                let scope = self.input_schema(&[input]);
+                let attr_name = if kind == "HStack" { "exprs" } else { "expr" };
+                let exprs = self.named_exprs(&node.getattr(attr_name)?, &scope)?;
+                match kind.as_str() {
+                    "Select" => PlanNode::Select {
+                        input,
+                        exprs,
+                        schema,
+                    },
+                    "HStack" => PlanNode::HStack {
+                        input,
+                        exprs,
+                        schema,
+                    },
+                    _ => PlanNode::Reduce {
+                        input,
+                        exprs,
+                        schema,
+                    },
+                }
+            }
+            "SimpleProjection" => PlanNode::SimpleProjection {
+                input: attr(node, "input")?,
+                columns: schema.iter().map(|field| field.name.clone()).collect(),
+                schema,
+            },
+            "Filter" => self.filter(node, schema)?,
+            "Join" => self.join(node, schema)?,
+            "GroupBy" => self.group_by(node, schema)?,
+            "Union" => PlanNode::Union {
+                inputs: attr(node, "inputs")?,
+                schema,
+            },
+            "HConcat" => PlanNode::HConcat {
+                inputs: attr(node, "inputs")?,
+                schema,
+            },
+            "MergeSorted" => {
+                let key = node.getattr("key")?;
+                if let Ok(key) = key.extract::<String>() {
+                    PlanNode::MergeSorted {
+                        input_left: attr(node, "input_left")?,
+                        input_right: attr(node, "input_right")?,
+                        key,
+                        schema,
+                    }
+                } else {
+                    let mut keys: Vec<String> = key.extract()?;
+                    if keys.len() == 1 {
+                        PlanNode::MergeSorted {
+                            input_left: attr(node, "input_left")?,
+                            input_right: attr(node, "input_right")?,
+                            key: keys.remove(0),
+                            schema,
+                        }
+                    } else {
+                        // MergeSorted has a single key in the canonical IR. A union
+                        // followed by sort preserves its multi-key lineage semantics.
+                        let merged = self.synthetic_node(PlanNode::Union {
+                            inputs,
+                            schema: schema.clone(),
+                        });
+                        let by = keys.into_iter().map(|key| self.column(key)).collect();
+                        PlanNode::Sort {
+                            input: merged,
+                            by,
+                            schema,
+                        }
+                    }
+                }
+            }
+            "Distinct" => PlanNode::Distinct {
+                input: attr(node, "input")?,
+                subset: item(&node.getattr("options")?, 1)?,
+                schema,
+            },
+            "Sort" => {
+                let by = match opt_attr::<Object<'py>>(node, "by_column")? {
+                    Some(by) => by,
+                    None => node.getattr("by")?,
+                };
+                PlanNode::Sort {
+                    input: attr(node, "input")?,
+                    by: self.named_exprs(&by, &self.input_schema(&inputs))?,
+                    schema,
+                }
+            }
+            "Slice" => PlanNode::Slice {
+                input: attr(node, "input")?,
+                offset: attr(node, "offset")?,
+                len: attr(node, "len")?,
+                schema,
+            },
+            "MapFunction" => self.map_function(node, schema)?,
+            "Sink" => self.sink(id, node, schema)?,
+            _ => PlanNode::Opaque {
+                inputs,
+                description: kind,
+                schema,
+            },
+        })
+    }
+
+    fn sink(
+        &mut self,
+        id: NodeId,
+        node: &Object<'py>,
+        mut schema: Vec<FieldSchema>,
+    ) -> PyResult<PlanNode> {
+        let mut input = attr(node, "input")?;
+        let payload: String = attr(node, "payload")?;
+        let payload: Value = serde_json::from_str(&payload).map_err(|error| {
+            PyValueError::new_err(format!("invalid Polars sink payload: {error}"))
+        })?;
+        let (target_uri, format) = sink_target(&payload);
+        let input_schema = self.input_schema(&[input]);
+        if schema.is_empty() {
+            schema.clone_from(&input_schema);
+        }
+
+        if let Some(include) =
+            payload["Partitioned"]["partition_strategy"]["Keyed"]["include_keys"].as_bool()
+        {
+            let keys: Vec<Object<'py>> = self.nt.call_method0("get_exprs")?.extract()?;
+            if include {
+                let mut exprs = Vec::with_capacity(keys.len());
+                self.nt.call_method1("set_node", (input,))?;
+                for key in keys {
+                    let raw: ExprId = attr(&key, "node")?;
+                    let expr = self.named_expr(&key, &input_schema)?;
+                    let dtype = self.nt.call_method1("get_dtype", (raw,))?;
+                    let field = field_schema(expr.output_name.clone(), &dtype)?;
+                    if let Some(slot) = schema.iter_mut().find(|slot| slot.name == field.name) {
+                        *slot = field;
+                    } else {
+                        schema.push(field);
+                    }
+                    exprs.push(expr);
+                }
+                self.nt.call_method1("set_node", (id,))?;
+                input = self.synthetic_node(PlanNode::HStack {
+                    input,
+                    exprs,
+                    schema: schema.clone(),
+                });
+            } else {
+                let names = keys
+                    .iter()
+                    .map(|key| attr::<String>(key, "output_name"))
+                    .collect::<PyResult<BTreeSet<_>>>()?;
+                schema.retain(|field| !names.contains(&field.name));
+            }
+        }
+        Ok(PlanNode::Sink {
+            input,
+            target_uri,
+            format,
+            schema,
+        })
+    }
+
+    fn synthetic_node(&mut self, node: PlanNode) -> NodeId {
+        // Polars node handles index an arena. Allocate adapter-only nodes from the far end.
+        let id = self.next_synthetic_node;
+        self.next_synthetic_node -= 1;
+        self.nodes.insert(id, node);
+        id
+    }
+
+    fn filter(&mut self, node: &Object<'py>, schema: Vec<FieldSchema>) -> PyResult<PlanNode> {
+        let input = attr(node, "input")?;
+        let predicate =
+            self.named_expr(&node.getattr("predicate")?, &self.input_schema(&[input]))?;
+        // Unoptimized join_where is represented as a filter on a cross join.
+        // A predicate that reads both sides is a join condition.
+        if let PlanNode::Join {
+            input_left,
+            input_right,
+            join_type: JoinKind::Cross,
+            suffix,
+            predicate: None,
+            ..
+        } = &self.nodes[&input]
+        {
+            let left = self.input_schema(&[*input_left]);
+            let right = self.input_schema(&[*input_right]);
+            let columns = self.expression_columns(predicate.expr);
+            let uses_left = left.iter().any(|field| columns.contains(&field.name));
+            let uses_right = right.iter().any(|field| {
+                let mut name = field.name.clone();
+                if left.iter().any(|left| left.name == name) {
+                    name.push_str(suffix);
+                }
+                columns.contains(&name)
+            });
+            if uses_left && uses_right {
+                return Ok(PlanNode::Join {
+                    input_left: *input_left,
+                    input_right: *input_right,
+                    join_type: JoinKind::Cross,
+                    left_on: Vec::new(),
+                    right_on: Vec::new(),
+                    suffix: suffix.clone(),
+                    predicate: Some(predicate),
+                    coalesce: Some(false),
+                    schema,
+                });
+            }
+        }
+        Ok(PlanNode::Filter {
+            input,
+            predicate,
+            schema,
+        })
+    }
+
+    fn join(&mut self, node: &Object<'py>, schema: Vec<FieldSchema>) -> PyResult<PlanNode> {
+        let input_left = attr(node, "input_left")?;
+        let input_right = attr(node, "input_right")?;
+        let left_schema = self.input_schema(&[input_left]);
+        let right_schema = self.input_schema(&[input_right]);
+        let mut left_on = self.named_exprs(&node.getattr("left_on")?, &left_schema)?;
+        let mut right_on = self.named_exprs(&node.getattr("right_on")?, &right_schema)?;
+
+        let options = node.getattr("options")?;
+        let how = options.get_item(0)?;
+        let name = if how.is_instance_of::<PyTuple>() {
+            item(&how, 0)?
+        } else {
+            how.extract::<String>()?
+        };
+        let join_type = match name.as_str() {
+            "Inner" => JoinKind::Inner,
+            "Left" => JoinKind::Left,
+            "Right" => JoinKind::Right,
+            "Full" => JoinKind::Full,
+            "Semi" => JoinKind::Semi,
+            "Anti" => JoinKind::Anti,
+            "Cross" => JoinKind::Cross,
+            "AsOf" => {
+                for (position, keys) in [(4, &mut left_on), (5, &mut right_on)] {
+                    if let Some(by) = item::<Option<Vec<String>>>(&how, position)? {
+                        keys.extend(by.into_iter().map(|name| self.column(name)));
+                    }
+                }
+                JoinKind::AsOf
+            }
+            "IEJoin" => JoinKind::IeJoin,
+            _ => JoinKind::Other(name),
+        };
+        let suffix: String = item(&options, 3)?;
+        let mut scope = left_schema.clone();
+        for mut field in right_schema {
+            if left_schema.iter().any(|left| left.name == field.name) {
+                field.name.push_str(&suffix);
+            }
+            scope.push(field);
+        }
+
+        Ok(PlanNode::Join {
+            input_left,
+            input_right,
+            left_on,
+            right_on,
+            join_type,
+            suffix,
+            predicate: self.optional_expr(node, "predicate", &scope)?,
+            coalesce: item(&options, 4)?,
+            schema,
+        })
+    }
+
+    fn group_by(&mut self, node: &Object<'py>, schema: Vec<FieldSchema>) -> PyResult<PlanNode> {
+        let input = attr(node, "input")?;
+        let scope = self.input_schema(&[input]);
+        let mut keys = self.named_exprs(&node.getattr("keys")?, &scope)?;
+        let options = node.getattr("options")?;
+        for name in ["dynamic", "rolling"] {
+            if let Some(options) = opt_attr::<Object<'py>>(&options, name)? {
+                let index: String = attr(&options, "index_column")?;
+                if !keys.iter().any(|key| key.output_name == index) {
+                    keys.push(self.column(index.clone()));
+                }
+                if opt_attr(&options, "include_boundaries")?.unwrap_or(false) {
+                    for name in ["_lower_boundary", "_upper_boundary"] {
+                        let column = self.column(index.clone());
+                        keys.push(self.transformation(name.into(), name.into(), vec![column.expr]));
+                    }
+                }
+            }
+        }
+        Ok(PlanNode::GroupBy {
+            input,
+            keys,
+            aggs: self.named_exprs(&node.getattr("aggs")?, &scope)?,
+            schema,
+        })
+    }
+
+    fn map_function(&mut self, node: &Object<'py>, schema: Vec<FieldSchema>) -> PyResult<PlanNode> {
+        let input = attr(node, "input")?;
+        let function = node.getattr("function")?;
+        let name: String = item(&function, 0)?;
+        let function = match name.as_str() {
+            "unpivot" => MapFunctionKind::Unpivot {
+                index: item(&function, 1)?,
+                on: item(&function, 2)?,
+                variable_name: item::<Option<String>>(&function, 3)?
+                    .unwrap_or_else(|| "variable".into()),
+                value_name: item::<Option<String>>(&function, 4)?.unwrap_or_else(|| "value".into()),
+            },
+            "explode" => MapFunctionKind::Explode {
+                columns: item(&function, 1)?,
+            },
+            "unnest" => {
+                let columns = item(&function, 1)?;
+                if function.len()? > 2 {
+                    if let Some(separator) = item::<Option<String>>(&function, 2)? {
+                        return Ok(self.unnest_with_separator(input, schema, columns, &separator));
+                    }
+                }
+                MapFunctionKind::Unnest { columns }
+            }
+            "rename" => MapFunctionKind::Rename {
+                existing: item(&function, 1)?,
+                new_names: item(&function, 2)?,
+            },
+            "row_index" => MapFunctionKind::RowIndex {
+                name: item(&function, 1)?,
+                offset: item::<Option<u32>>(&function, 2)?.unwrap_or_default(),
+            },
+            "rechunk" => MapFunctionKind::Rechunk,
+            _ => MapFunctionKind::Other { name },
+        };
+        Ok(PlanNode::MapFunction {
+            input,
+            function,
+            schema,
+        })
+    }
+
+    fn unnest_with_separator(
+        &mut self,
+        input: NodeId,
+        schema: Vec<FieldSchema>,
+        columns: Vec<String>,
+        separator: &str,
+    ) -> PlanNode {
+        let mut exprs = Vec::new();
+        for field in self.input_schema(&[input]) {
+            if columns.contains(&field.name) {
+                let column = self.column(field.name.clone());
+                for child in field.children {
+                    let name = format!("{}{separator}{}", field.name, child.name);
+                    exprs.push(self.transformation(name, "unnest".into(), vec![column.expr]));
+                }
+            } else {
+                exprs.push(self.column(field.name));
+            }
+        }
+        PlanNode::Select {
+            input,
+            exprs,
+            schema,
+        }
+    }
+}
+
+fn sink_target(value: &Value) -> (Option<String>, Option<String>) {
+    let sink = value.get("File").or_else(|| value.get("Partitioned"));
+    let Some(sink) = sink else {
+        return (None, None);
+    };
+    let target = sink.get("target").or_else(|| sink.get("base_path"));
+    let uri = target.and_then(|target| target.as_str().or_else(|| target["inner"].as_str()));
+    let format = &sink["file_format"];
+    let format = format
+        .as_str()
+        .or_else(|| format.as_object()?.keys().next().map(String::as_str));
+    (uri.map(str::to_owned), format.map(str::to_ascii_lowercase))
+}
+
+pub(crate) fn kind(object: &Object<'_>) -> PyResult<String> {
+    object.get_type().name()?.extract()
+}
+
+fn attr<'py, T: for<'a> FromPyObject<'a, 'py>>(object: &Object<'py>, name: &str) -> PyResult<T> {
+    object.getattr(name)?.extract().map_err(Into::into)
+}
+
+fn opt_attr<'py, T: for<'a> FromPyObject<'a, 'py>>(
+    object: &Object<'py>,
+    name: &str,
+) -> PyResult<Option<T>> {
+    match object.getattr(name) {
+        Ok(value) => value.extract().map_err(Into::into),
+        Err(error) if error.is_instance_of::<PyAttributeError>(object.py()) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn item<'py, T: for<'a> FromPyObject<'a, 'py>>(object: &Object<'py>, index: usize) -> PyResult<T> {
+    object.get_item(index)?.extract().map_err(Into::into)
+}
+
+fn string(object: &Object<'_>) -> PyResult<String> {
+    object.str()?.extract()
+}
+
+fn node_schema(nt: &Object<'_>) -> PyResult<Vec<FieldSchema>> {
+    nt.call_method0("get_schema")?
+        .cast_into::<PyDict>()?
+        .iter()
+        .map(|(name, dtype)| field_schema(name.extract()?, &dtype))
+        .collect()
+}
+
+fn field_schema(name: String, dtype: &Object<'_>) -> PyResult<FieldSchema> {
+    let dtype_name = string(dtype)?;
+    let children = if dtype_name.starts_with("Struct(") {
+        let fields: Vec<Object<'_>> = attr(dtype, "fields")?;
+        fields
+            .iter()
+            .map(|field| field_schema(attr(field, "name")?, &field.getattr("dtype")?))
+            .collect::<PyResult<_>>()?
+    } else {
+        Vec::new()
+    };
+    let dtype = if dtype_name.starts_with("Struct(") {
+        "Struct".into()
+    } else {
+        dtype_name
+    };
+    Ok(FieldSchema {
+        name,
+        dtype,
+        children,
+    })
+}

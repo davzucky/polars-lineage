@@ -15,3 +15,7 @@ crate-type = ["cdylib"]
 [dependencies]
 polars-lineage-core = { path = "../polars-lineage-core" }
 pyo3 = { version = "0.28", features = ["abi3-py312"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false }
+url = "2"
+uuid = "1"
