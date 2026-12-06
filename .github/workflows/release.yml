@@ -80,8 +80,9 @@ jobs:
 
       - name: Ensure release tag does not exist
         shell: bash
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
-          TAG="${{ steps.version.outputs.tag }}"
           if [[ -z "${TAG}" ]]; then
             echo "Derived tag output is empty"
             exit 1
@@ -401,10 +402,10 @@ jobs:
 
       - name: Commit and push version bump
         shell: bash
+        env:
+          NEXT_VERSION: ${{ needs.validate.outputs.next_version }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          NEXT_VERSION="${{ needs.validate.outputs.next_version }}"
-          DEFAULT_BRANCH="${{ github.event.repository.default_branch }}"
-
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 

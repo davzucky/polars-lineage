@@ -11,7 +11,7 @@ Rust-powered column-level lineage for **any Polars v2 `LazyFrame`**, emitting sp
 
 ## Installation
 
-Requires **Python >= 3.11** and **Polars >= 2.0.0**.
+Requires **Python >= 3.11** and **Polars >= 2.1.0**.
 
 ```sh
 pip install polars-lineage
