@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-use crate::ir::{ExprNode, JoinKind, NodeId, PlanNode};
+use crate::ir::{ExprId, ExprNode, JoinKind, NodeId, PlanNode};
 use crate::model::TransformationSubtype::Join;
 use crate::LineageError;
 
-use super::provenance::Provenance;
+use super::provenance::{Columns, Provenance};
 use super::{Analyzer, NodeLineage};
 
 impl Analyzer<'_> {
@@ -22,7 +23,7 @@ impl Analyzer<'_> {
             suffix,
             predicate,
             coalesce,
-            ..
+            schema,
         } = node
         else {
             unreachable!("called for a join node")
@@ -37,61 +38,85 @@ impl Analyzer<'_> {
             .chain(self.expressions(id, &right).named(right_on)?)
             .map(|(_, value)| value);
 
-        let plain_keys = left_on
+        let keys: Vec<_> = left_on
             .iter()
-            .chain(right_on)
-            .all(|key| matches!(self.plan.exprs.get(&key.expr), Some(ExprNode::Column(_))));
-        let coalesce = plain_keys
-            && coalesce.unwrap_or(matches!(
-                join_type,
-                JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::AsOf
-            ));
+            .zip(right_on)
+            .map(|(l, r)| self.join_column(l.expr).zip(self.join_column(r.expr)))
+            .collect();
         let left_only = matches!(join_type, JoinKind::Semi | JoinKind::Anti);
 
         let mut value = NodeLineage {
             columns: left.columns.clone(),
             ..NodeLineage::default()
         };
+        let mut dropped_left = BTreeSet::new();
         let mut dropped_right = BTreeSet::new();
-        for (index, (left_key, right_key)) in left_on.iter().zip(right_on).enumerate() {
-            let (Some(ExprNode::Column(l)), Some(ExprNode::Column(r))) = (
-                self.plan.exprs.get(&left_key.expr),
-                self.plan.exprs.get(&right_key.expr),
-            ) else {
-                continue;
-            };
+        if *join_type == JoinKind::AsOf {
+            // The primary key comes first. Remaining pairs are the as-of "by" keys.
+            dropped_right.extend(keys.iter().skip(1).flatten().map(|&(_, r)| r));
+        }
+        let coalesce = coalesce.unwrap_or(matches!(
+            join_type,
+            JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::AsOf
+        ));
+        if coalesce
+            && !keys.is_empty()
+            && left_on.len() == right_on.len()
+            && keys.iter().all(Option::is_some)
+        {
+            let mut coalesced_right = dropped_right.clone();
+            let mut coalesced_left = BTreeSet::new();
             match join_type {
-                JoinKind::AsOf if index > 0 || (coalesce && l == r) => {
-                    // The primary key comes first. Remaining pairs are the as-of "by" keys.
-                    dropped_right.insert(r);
+                JoinKind::Right => coalesced_left.extend(keys.iter().flatten().map(|&(l, _)| l)),
+                JoinKind::Inner | JoinKind::Left | JoinKind::Full => {
+                    coalesced_right.extend(keys.iter().flatten().map(|&(_, r)| r));
                 }
-                JoinKind::Right if coalesce => {
-                    value.columns.remove(l);
-                }
-                JoinKind::Inner | JoinKind::Left | JoinKind::Full if coalesce => {
-                    dropped_right.insert(r);
-                    if matches!(join_type, JoinKind::Full) {
-                        value.columns.insert(
-                            l.clone(),
-                            Provenance::merge([left.columns[l].clone(), right.columns[r].clone()]),
-                        );
-                    }
+                JoinKind::AsOf => {
+                    coalesced_right.extend(keys.first().and_then(|key| key.map(|(_, r)| r)));
                 }
                 _ => {}
             }
+            // A cast can also be a user-authored key. The output schema confirms
+            // whether Polars actually coalesced the keys and how it resolved collisions.
+            let retained_left = left
+                .columns
+                .keys()
+                .filter(|name| !coalesced_left.contains(name.as_str()))
+                .map(|name| Cow::Borrowed(name.as_str()));
+            let retained_right = right
+                .columns
+                .keys()
+                .filter(|name| !coalesced_right.contains(name.as_str()))
+                .map(|name| right_output_name(name, suffix, &left.columns, &coalesced_left));
+            let mut output_names: BTreeSet<_> =
+                schema.iter().map(|field| field.name.as_str()).collect();
+            if retained_left
+                .chain(retained_right)
+                .all(|name| output_names.remove(name.as_ref()))
+                && output_names.is_empty()
+            {
+                dropped_right = coalesced_right;
+                dropped_left = coalesced_left;
+                for &name in &dropped_left {
+                    value.columns.remove(name);
+                }
+                if *join_type == JoinKind::Full {
+                    for &(l, r) in keys.iter().flatten() {
+                        let source = value.columns.get_mut(l).expect("resolved left key");
+                        *source =
+                            Provenance::merge([std::mem::take(source), right.columns[r].clone()]);
+                    }
+                }
+            }
         }
 
-        let retained_left: BTreeSet<_> = value.columns.keys().cloned().collect();
         if !left_only {
             for (name, source) in &right.columns {
-                if dropped_right.contains(name) {
+                if dropped_right.contains(name.as_str()) {
                     continue;
                 }
-                let output_name = if retained_left.contains(name) {
-                    format!("{name}{suffix}")
-                } else {
-                    name.clone()
-                };
+                let output_name =
+                    right_output_name(name, suffix, &left.columns, &dropped_left).into_owned();
                 if value
                     .columns
                     .insert(output_name.clone(), source.clone())
@@ -139,5 +164,28 @@ impl Analyzer<'_> {
         }
         value.inherit(&[left, right]);
         Ok(value)
+    }
+
+    fn join_column(&self, mut expr: ExprId) -> Option<&str> {
+        loop {
+            match self.plan.exprs.get(&expr)? {
+                ExprNode::Column(name) => return Some(name),
+                ExprNode::Cast { expr: inner, .. } => expr = *inner,
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn right_output_name<'a>(
+    name: &'a str,
+    suffix: &str,
+    left: &Columns,
+    dropped_left: &BTreeSet<&str>,
+) -> Cow<'a, str> {
+    if left.contains_key(name) && !dropped_left.contains(name) {
+        Cow::Owned(format!("{name}{suffix}"))
+    } else {
+        Cow::Borrowed(name)
     }
 }

@@ -3,8 +3,7 @@ use std::rc::Rc;
 
 use crate::ir::{ExprId, ExprNode, NamedExpr, NodeId};
 use crate::model::{
-    DatasetId, InputFieldDep, Transformation as Step, TransformationSubtype::*,
-    TransformationType::Direct,
+    DatasetId, Transformation as Step, TransformationSubtype::*, TransformationType::Direct,
 };
 use crate::LineageError;
 
@@ -116,24 +115,19 @@ impl<'a> Expressions<'a> {
         let result = match expr {
             ExprNode::Column(name) => column(self.columns, self.node, name)?.clone(),
             ExprNode::Literal { .. } => Provenance::default(),
-            ExprNode::Len => Provenance {
+            ExprNode::Len => {
                 // Row counts read the dataset's rows without reading any particular field.
-                deps: self
-                    .row_sources
-                    .iter()
-                    .map(|dataset| InputFieldDep {
-                        dataset: dataset.clone(),
-                        field: "*".into(),
-                        transformations: vec![Step {
-                            r#type: Direct,
-                            subtype: Aggregation,
-                            description: "len".into(),
-                            masking: true,
-                        }],
-                    })
-                    .collect(),
-                ..Provenance::default()
-            },
+                Provenance::source(
+                    self.row_sources,
+                    "*",
+                    Step {
+                        r#type: Direct,
+                        subtype: Aggregation,
+                        description: "len".into(),
+                        masking: true,
+                    },
+                )
+            }
             ExprNode::Alias { expr, .. } => return Ok(Rc::clone(&self.memo[expr])),
             ExprNode::BinaryExpr { left, op, right } => {
                 self.many(&[*left, *right])
@@ -183,12 +177,7 @@ impl<'a> Expressions<'a> {
                 order_by,
             } => {
                 let mut value = self.get(*function);
-                if value
-                    .deps
-                    .iter()
-                    .flat_map(|dep| &dep.transformations)
-                    .any(|step| step.r#type == Direct && step.subtype == Identity)
-                {
+                if value.has_identity() {
                     value = value.direct(Transformation, "window function", false);
                 }
                 Provenance::merge([

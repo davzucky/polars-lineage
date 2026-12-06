@@ -131,6 +131,37 @@ fn masking_carries_into_later_direct_transformations() {
 }
 
 #[test]
+fn masking_is_inherited_after_an_earlier_unmasked_transformation() {
+    let out = expressions([
+        col("a"),
+        ExprNode::Cast {
+            expr: 0,
+            dtype: "UInt64".into(),
+        },
+        ExprNode::Function {
+            name: "hash".into(),
+            args: vec![1],
+        },
+        ExprNode::Cast {
+            expr: 2,
+            dtype: "String".into(),
+        },
+    ]);
+    let steps = &deps(&out, "out")[0].transformations;
+    assert_eq!(
+        steps
+            .iter()
+            .map(|step| (step.description.as_str(), step.masking))
+            .collect::<Vec<_>>(),
+        [
+            ("cast to String", true),
+            ("cast to UInt64", false),
+            ("hash", true)
+        ]
+    );
+}
+
+#[test]
 fn ternary_keeps_separate_roles_for_a_column_used_in_both() {
     let out = expressions([
         col("a"),

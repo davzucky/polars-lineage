@@ -46,7 +46,7 @@ impl NodeLineage {
         description: &str,
     ) {
         self.dataset_lineage
-            .extend(value.indirect(subtype, description).deps);
+            .extend(value.indirect(subtype, description).dependencies());
     }
 }
 
@@ -111,7 +111,7 @@ pub fn analyze(plan: &PlanGraph) -> Result<LineageResult, LineageError> {
                     name.clone(),
                     OutputFieldLineage {
                         output_field: name.clone(),
-                        input_fields: value.deps.clone(),
+                        input_fields: value.dependencies(),
                         confidence,
                     },
                 )
@@ -483,29 +483,21 @@ impl Analyzer<'_> {
         let columns = schema
             .iter()
             .map(|field| {
-                let deps = if generated.contains(&field.name.as_str()) {
-                    Vec::new()
+                let provenance = if generated.contains(&field.name.as_str()) {
+                    Provenance::default()
                 } else {
-                    ids.iter()
-                        .map(|dataset| InputFieldDep {
-                            dataset: dataset.clone(),
-                            field: field.name.clone(),
-                            transformations: vec![Transformation {
-                                r#type: TransformationType::Direct,
-                                subtype: Identity,
-                                description: "identity".into(),
-                                masking: false,
-                            }],
-                        })
-                        .collect()
+                    Provenance::source(
+                        &ids,
+                        &field.name,
+                        Transformation {
+                            r#type: TransformationType::Direct,
+                            subtype: Identity,
+                            description: "identity".into(),
+                            masking: false,
+                        },
+                    )
                 };
-                (
-                    field.name.clone(),
-                    Provenance {
-                        deps,
-                        ..Provenance::default()
-                    },
-                )
+                (field.name.clone(), provenance)
             })
             .collect();
         NodeLineage {
