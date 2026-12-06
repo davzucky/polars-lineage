@@ -31,10 +31,10 @@ impl Analyzer<'_> {
         let left = self.get(*input_left);
         let right = self.get(*input_right);
         let key_deps = self
-            .expressions(id, &left.columns)
+            .expressions(id, &left)
             .named(left_on)?
             .into_iter()
-            .chain(self.expressions(id, &right.columns).named(right_on)?)
+            .chain(self.expressions(id, &right).named(right_on)?)
             .map(|(_, value)| value);
 
         let plain_keys = left_on
@@ -125,7 +125,16 @@ impl Analyzer<'_> {
                     .entry(name.clone())
                     .or_insert_with(|| source.clone());
             }
-            let deps = self.expressions(id, &columns).value(predicate.expr)?;
+            let scope = NodeLineage {
+                columns,
+                row_sources: left
+                    .row_sources
+                    .union(&right.row_sources)
+                    .cloned()
+                    .collect(),
+                ..NodeLineage::default()
+            };
+            let deps = self.expressions(id, &scope).value(predicate.expr)?;
             value.add_dataset_lineage(deps, Join, "join predicate");
         }
         value.inherit(&[left, right]);

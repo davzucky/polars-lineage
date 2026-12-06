@@ -1,8 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::ir::{ExprId, ExprNode, NamedExpr, NodeId};
-use crate::model::{TransformationSubtype::*, TransformationType::Direct};
+use crate::model::{
+    DatasetId, InputFieldDep, Transformation as Step, TransformationSubtype::*,
+    TransformationType::Direct,
+};
 use crate::LineageError;
 
 use super::postorder;
@@ -14,15 +17,22 @@ pub(super) struct Expressions<'a> {
     pub arena: &'a BTreeMap<ExprId, ExprNode>,
     pub columns: &'a Columns,
     pub node: NodeId,
+    row_sources: &'a BTreeSet<DatasetId>,
     memo: BTreeMap<ExprId, Rc<Provenance>>,
 }
 
 impl<'a> Expressions<'a> {
-    pub fn new(arena: &'a BTreeMap<ExprId, ExprNode>, columns: &'a Columns, node: NodeId) -> Self {
+    pub fn new(
+        arena: &'a BTreeMap<ExprId, ExprNode>,
+        columns: &'a Columns,
+        row_sources: &'a BTreeSet<DatasetId>,
+        node: NodeId,
+    ) -> Self {
         Self {
             arena,
             columns,
             node,
+            row_sources,
             memo: BTreeMap::new(),
         }
     }
@@ -68,10 +78,13 @@ impl<'a> Expressions<'a> {
             .ok_or(LineageError::MissingExpression(id))?;
         Ok(match expr {
             Column(_) | Literal { .. } | Len | Opaque { .. } => vec![],
-            Alias { expr, .. } | Cast { expr, .. } | Sort { expr } | Explode { expr } => {
-                vec![*expr]
-            }
+            Alias { expr, .. }
+            | Cast { expr, .. }
+            | StructField { expr, .. }
+            | Sort { expr }
+            | Explode { expr } => vec![*expr],
             Agg { args, .. } | Function { args, .. } => args.clone(),
+            Struct { fields } => fields.iter().map(|field| field.expr).collect(),
             BinaryExpr { left, right, .. } => vec![*left, *right],
             Ternary {
                 predicate,
@@ -102,7 +115,25 @@ impl<'a> Expressions<'a> {
         let expr = &self.arena[&id];
         let result = match expr {
             ExprNode::Column(name) => column(self.columns, self.node, name)?.clone(),
-            ExprNode::Literal { .. } | ExprNode::Len => Provenance::default(),
+            ExprNode::Literal { .. } => Provenance::default(),
+            ExprNode::Len => Provenance {
+                // Row counts read the dataset's rows without reading any particular field.
+                deps: self
+                    .row_sources
+                    .iter()
+                    .map(|dataset| InputFieldDep {
+                        dataset: dataset.clone(),
+                        field: "*".into(),
+                        transformations: vec![Step {
+                            r#type: Direct,
+                            subtype: Aggregation,
+                            description: "len".into(),
+                            masking: true,
+                        }],
+                    })
+                    .collect(),
+                ..Provenance::default()
+            },
             ExprNode::Alias { expr, .. } => return Ok(Rc::clone(&self.memo[expr])),
             ExprNode::BinaryExpr { left, op, right } => {
                 self.many(&[*left, *right])
@@ -116,6 +147,23 @@ impl<'a> Expressions<'a> {
                 self.many(args)
                     .direct(Transformation, name, is_masking(name))
             }
+            ExprNode::Struct { fields } => {
+                let fields: Columns = fields
+                    .iter()
+                    .map(|field| {
+                        (
+                            field.output_name.clone(),
+                            self.get(field.expr).transform_struct("as_struct"),
+                        )
+                    })
+                    .collect();
+                let mut value = Provenance::merge(fields.values().cloned());
+                value.members = Some(Rc::new(fields));
+                value
+            }
+            ExprNode::StructField { expr, name } => self
+                .get(*expr)
+                .struct_field(name, &format!("StructFunction.FieldByName({name})")),
             ExprNode::Agg { name, args } => {
                 self.many(args).direct(Aggregation, name, is_masking(name))
             }

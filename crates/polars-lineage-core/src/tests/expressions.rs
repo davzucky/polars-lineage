@@ -35,10 +35,18 @@ fn column_and_alias_are_identity() {
 }
 
 #[test]
-fn literals_and_len_have_no_column_inputs() {
-    for expr in [literal(), ExprNode::Len] {
-        assert!(deps(&expressions([expr]), "out").is_empty());
-    }
+fn literals_have_no_inputs_and_len_counts_source_rows() {
+    assert!(deps(&expressions([literal()]), "out").is_empty());
+    let out = expressions([ExprNode::Len]);
+    let rows = deps(&out, "out");
+    assert_eq!(refs(rows), [("dataframe_0", "*")]);
+    let [step] = rows[0].transformations.as_slice() else {
+        panic!("expected a single row count transformation");
+    };
+    assert_eq!(
+        (step.r#type, &step.subtype, step.masking),
+        (Direct, &Aggregation, true)
+    );
 }
 
 #[test]

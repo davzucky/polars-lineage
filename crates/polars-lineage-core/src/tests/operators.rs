@@ -32,7 +32,7 @@ fn scan_registers_each_unique_path_and_filters_without_sourcing_row_index() {
 }
 
 #[test]
-fn opaque_node_matches_names_only_when_field_types_agree() {
+fn opaque_node_with_changed_dtype_keeps_possible_sources() {
     let mut output = schema(&["a"]);
     output[0].dtype = "String".into();
     let out = analyze(&plan(
@@ -584,7 +584,7 @@ fn row_index_is_generated_and_rechunk_keeps_input_values() {
 }
 
 #[test]
-fn opaque_node_matches_existing_columns_and_infers_all_sources_for_new_fields() {
+fn opaque_node_infers_all_sources_even_for_matching_fields() {
     let out = analyze(&plan(
         [
             memory(0, &["a", "b"]),
@@ -598,20 +598,16 @@ fn opaque_node_matches_existing_columns_and_infers_all_sources_for_new_fields() 
         [],
     ))
     .unwrap();
-    assert_eq!(
-        refs(deps(&out, "a")),
-        [("dataframe_0", "a"), ("dataframe_1", "a")]
-    );
-    assert_eq!(
-        refs(deps(&out, "new")),
-        [
-            ("dataframe_0", "a"),
-            ("dataframe_0", "b"),
-            ("dataframe_1", "a"),
-            ("dataframe_1", "c"),
-        ]
-    );
     for name in ["a", "new"] {
+        assert_eq!(
+            refs(deps(&out, name)),
+            [
+                ("dataframe_0", "a"),
+                ("dataframe_0", "b"),
+                ("dataframe_1", "a"),
+                ("dataframe_1", "c"),
+            ]
+        );
         assert_eq!(out.fields[name].confidence, Confidence::Inferred);
         assert!(deps(&out, name).iter().all(|dep| {
             has(dep, Direct, Transformation)

@@ -67,15 +67,18 @@ pub(super) fn map_columns(
             let mut children: BTreeMap<&str, Vec<Provenance>> = BTreeMap::new();
             let mut unspecified = Vec::new();
             for name in unnested {
-                let value = lookup(name)?.direct(Transformation, "unnest", false);
+                let value = lookup(name)?;
                 let field = input_schema.iter().find(|field| &field.name == name);
                 match field {
                     Some(field) if !field.children.is_empty() => {
                         for child in &field.children {
-                            children.entry(&child.name).or_default().push(value.clone());
+                            children
+                                .entry(&child.name)
+                                .or_default()
+                                .push(value.struct_field(&child.name, "unnest"));
                         }
                     }
-                    _ => unspecified.push(value),
+                    _ => unspecified.push(value.direct(Transformation, "unnest", false)),
                 }
                 output.remove(name);
             }
@@ -112,7 +115,7 @@ pub(super) fn map_columns(
         }
         MapFunctionKind::Rechunk => {}
         MapFunctionKind::Other { name } => {
-            return Ok(opaque_columns(schema, &[(input, input_schema)], name))
+            return Ok(opaque_columns(schema, std::slice::from_ref(input), name))
         }
     }
     Ok(output)
