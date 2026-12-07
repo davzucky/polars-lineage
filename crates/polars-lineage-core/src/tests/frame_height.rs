@@ -2286,6 +2286,10 @@ fn grouped_permutations_and_filters_keep_their_distinct_dependencies() {
         assert_eq!(refs(deps(&result, "len")), height_deps, "{agg} {options:?}");
         for name in ["sum", "count"] {
             let actual = refs(deps(&result, name));
+            if name == "count" && matches!(agg, 31 | 37 | 39) {
+                assert!(actual.is_empty(), "{agg}: {actual:?}");
+                continue;
+            }
             assert!(actual.contains(&("dataframe_0", "x")), "{agg} {name}");
             assert_eq!(
                 actual.contains(&("dataframe_0", "g")),
@@ -2811,5 +2815,199 @@ fn equal_group_filters_preserve_pairing_across_a_joint_explode() {
         for field in ["x", "y", "a"] {
             assert!(actual.contains(&("dataframe_0", field)));
         }
+    }
+}
+
+#[test]
+fn materialized_padding_supplies_null_free_masks_and_constant_reductions() {
+    let mut null = literal();
+    if let ExprNode::Literal {
+        value,
+        dtype,
+        non_null,
+        ..
+    } = &mut null
+    {
+        *value = "None".into();
+        *dtype = "Null".into();
+        *non_null = false;
+    }
+    let output = analyze(&plan(
+        [
+            memory(0, &["x", "alive"]),
+            filter(0, 1, &["x", "alive"]),
+            memory(2, &["keep"]),
+            filter(2, 2, &["keep"]),
+            PlanNode::HConcat {
+                inputs: vec![1, 3],
+                strict: false,
+                schema: schema(&["x", "alive", "keep"]),
+            },
+            PlanNode::HStack {
+                input: 4,
+                exprs: vec![named("v", 10)],
+                schema: schema(&["x", "alive", "keep", "v"]),
+            },
+            select(
+                5,
+                &[
+                    ("count", 13),
+                    ("max", 14),
+                    ("product", 15),
+                    ("null_count", 16),
+                    ("missing_count", 18),
+                    ("coalesced_count", 20),
+                    ("cast_count", 23),
+                ],
+            ),
+        ],
+        [
+            col("x"),
+            col("alive"),
+            col("keep"),
+            literal(),
+            null,
+            ExprNode::Function {
+                name: "shift".into(),
+                args: vec![0, 3],
+                height: FunctionHeight::Preserving,
+                options: Some("()".into()),
+            },
+            function(
+                "BooleanFunction.IsNotNull",
+                vec![5],
+                FunctionHeight::Elementwise,
+            ),
+            ExprNode::Ternary {
+                predicate: 6,
+                truthy: 5,
+                falsy: 3,
+            },
+            function(
+                "BooleanFunction.IsNotNull",
+                vec![7],
+                FunctionHeight::Elementwise,
+            ),
+            ExprNode::Cast {
+                expr: 8,
+                dtype: "Int64".into(),
+                options: Some(0),
+            },
+            function("abs", vec![9], FunctionHeight::Elementwise),
+            col("v"),
+            function("shift", vec![11, 3], FunctionHeight::Preserving),
+            agg("count", 12),
+            agg("max", 11),
+            agg("product", 11),
+            agg("null_count", 11),
+            binary("EqValidity", 5, 4),
+            agg("count", 17),
+            function("coalesce", vec![5, 3], FunctionHeight::Elementwise),
+            agg("count", 19),
+            ExprNode::Cast {
+                expr: 0,
+                dtype: "Null".into(),
+                options: Some(1),
+            },
+            function(
+                "BooleanFunction.IsNull",
+                vec![21],
+                FunctionHeight::Elementwise,
+            ),
+            agg("count", 22),
+        ],
+    ))
+    .unwrap();
+    for field in [
+        "count",
+        "max",
+        "missing_count",
+        "coalesced_count",
+        "cast_count",
+    ] {
+        let actual = refs(deps(&output, field));
+        assert!(
+            actual.contains(&("dataframe_2", "keep")),
+            "{field}: {actual:?}"
+        );
+        assert!(
+            actual.contains(&("dataframe_2", "*")),
+            "{field}: {actual:?}"
+        );
+        assert!(
+            !actual.contains(&("dataframe_0", "x")),
+            "{field}: {actual:?}"
+        );
+    }
+    for field in ["product", "null_count"] {
+        assert!(deps(&output, field).is_empty(), "{field}");
+    }
+}
+
+#[test]
+fn unique_extrema_ignore_trailing_padding_but_observe_leading_padding() {
+    let mut stop = literal();
+    if let ExprNode::Literal { value, .. } = &mut stop {
+        *value = "3".into();
+    }
+    let output = analyze(&plan(
+        [
+            memory(0, &["x"]),
+            select(0, &[("r", 2)]),
+            memory(2, &["keep"]),
+            filter(2, 4, &["keep"]),
+            PlanNode::HConcat {
+                inputs: vec![1, 3],
+                strict: false,
+                schema: schema(&["r", "keep"]),
+            },
+            select(4, &[("min", 5), ("max", 6), ("reversed", 8)]),
+        ],
+        [
+            literal(),
+            stop,
+            ExprNode::Function {
+                name: "RangeFunction.IntRange".into(),
+                args: vec![0, 1],
+                height: FunctionHeight::Generating,
+                options: Some("1".into()),
+            },
+            col("r"),
+            col("keep"),
+            agg("arg_min", 3),
+            agg("arg_max", 3),
+            function("reverse", vec![3], FunctionHeight::Preserving),
+            agg("arg_min", 7),
+        ],
+    ))
+    .unwrap();
+    assert!(deps(&output, "min").is_empty());
+    assert!(deps(&output, "max").is_empty());
+    assert!(refs(deps(&output, "reversed")).contains(&("dataframe_2", "keep")));
+}
+
+#[test]
+fn distinct_masks_count_rows_without_reading_payloads() {
+    for name in [
+        "BooleanFunction.IsFirstDistinct",
+        "BooleanFunction.IsLastDistinct",
+        "BooleanFunction.IsUnique",
+        "BooleanFunction.IsDuplicated",
+    ] {
+        let output = analyze(&plan(
+            [
+                memory(0, &["x"]),
+                select(0, &[("count", 2), ("null_count", 3)]),
+            ],
+            [
+                col("x"),
+                function(name, vec![0], FunctionHeight::Preserving),
+                agg("count", 1),
+                agg("null_count", 1),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(refs(deps(&output, "count")), [("dataframe_0", "*")]);
+        assert!(deps(&output, "null_count").is_empty());
     }
 }

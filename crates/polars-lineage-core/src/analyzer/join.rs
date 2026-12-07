@@ -216,6 +216,45 @@ impl Analyzer<'_> {
 
         let empty_left = is_provably_empty(&left);
         let empty_right = is_provably_empty(&right);
+        let predicate_deps = if let Some(predicate) = predicate
+            .as_ref()
+            .filter(|_| !cartesian || empty_left || empty_right)
+        {
+            // Predicates refer to names in the joined scope, including right-side suffixes.
+            // Pre-coalescing keys and keys from a semi/anti join can also be referenced.
+            let mut columns: Columns = value
+                .columns
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone().expose_null_padding()))
+                .collect();
+            for (name, source) in &right.columns {
+                if left.columns.contains_key(name) {
+                    columns
+                        .entry(format!("{name}{suffix}"))
+                        .or_insert_with(|| source.clone());
+                }
+                columns
+                    .entry(name.clone())
+                    .or_insert_with(|| source.clone());
+            }
+            for (name, source) in &left.columns {
+                columns
+                    .entry(name.clone())
+                    .or_insert_with(|| source.clone());
+            }
+            let scope = NodeLineage {
+                columns,
+                rows: RowSources {
+                    presence: Provenance::merge([left.rows.all(), right.rows.all()]),
+                    ..RowSources::default()
+                },
+                ..NodeLineage::default()
+            };
+            self.expressions(id, &scope).value(predicate.expr)?
+        } else {
+            Provenance::default()
+        };
+
         let empty_output = match join_type {
             JoinKind::Inner | JoinKind::Semi | JoinKind::Cross | JoinKind::IeJoin => {
                 empty_left || empty_right
@@ -230,9 +269,10 @@ impl Analyzer<'_> {
             value.inherit(&[left.clone(), right.clone()]);
             value.rows = RowSources::default();
             value.add_dataset_lineage(key_deps, Join, "join key");
+            value.add_dataset_lineage(predicate_deps, Join, "join predicate");
             return Ok(value);
         }
-        if predicate.is_none() {
+        {
             let preserved = match join_type {
                 JoinKind::Left | JoinKind::Full | JoinKind::Anti | JoinKind::AsOf
                     if empty_right =>
@@ -289,6 +329,7 @@ impl Analyzer<'_> {
                     .cloned()
                     .collect();
                 result.add_dataset_lineage(key_deps, Join, "join key");
+                result.add_dataset_lineage(predicate_deps, Join, "join predicate");
                 return Ok(result);
             }
         }
@@ -350,36 +391,9 @@ impl Analyzer<'_> {
             key_deps.indirect(Join, "join key"),
             key_input_rows.indirect(Join, "join key input rows"),
         ];
-        if let Some(predicate) = predicate.as_ref().filter(|_| !cartesian) {
-            // Predicates refer to names in the joined scope, including right-side suffixes.
-            // Pre-coalescing keys and keys from a semi/anti join can also be referenced.
-            let mut columns = value.columns.clone();
-            for (name, source) in &right.columns {
-                if left.columns.contains_key(name) {
-                    columns
-                        .entry(format!("{name}{suffix}"))
-                        .or_insert_with(|| source.clone());
-                }
-                columns
-                    .entry(name.clone())
-                    .or_insert_with(|| source.clone());
-            }
-            for (name, source) in &left.columns {
-                columns
-                    .entry(name.clone())
-                    .or_insert_with(|| source.clone());
-            }
-            let scope = NodeLineage {
-                columns,
-                rows: RowSources {
-                    presence: Provenance::merge([left.rows.all(), right.rows.all()]),
-                    ..RowSources::default()
-                },
-                ..NodeLineage::default()
-            };
-            let deps = self.expressions(id, &scope).value(predicate.expr)?;
-            value.add_row_dependencies(deps.clone(), Join, "join predicate");
-            match_controls.push(deps.indirect(Join, "join predicate"));
+        if !cartesian {
+            value.add_row_dependencies(predicate_deps.clone(), Join, "join predicate");
+            match_controls.push(predicate_deps.indirect(Join, "join predicate"));
         }
         let matches = Provenance::merge(match_controls);
         if matches!(

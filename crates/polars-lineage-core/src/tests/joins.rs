@@ -1757,3 +1757,76 @@ fn empty_full_join_retains_coalesced_right_key_and_dataset_join_step() {
         .iter()
         .any(|dep| dep.field == "id" && has(dep, Indirect, Join)));
 }
+
+#[test]
+fn predicate_join_records_empty_branch_metadata_through_union() {
+    for kind in [
+        JoinKind::Inner,
+        JoinKind::Left,
+        JoinKind::Full,
+        JoinKind::Cross,
+    ] {
+        let preserved = matches!(kind, JoinKind::Left | JoinKind::Full);
+        let graph = plan(
+            [
+                memory(0, &["x"]),
+                PlanNode::EmptySliceScan {
+                    scan_id: 1,
+                    schema: schema(&["y"]),
+                },
+                PlanNode::Join {
+                    input_left: 0,
+                    input_right: 1,
+                    left_on: vec![],
+                    right_on: vec![],
+                    join_type: kind,
+                    validation: JoinValidation::default(),
+                    maintain_order: JoinOrder::None,
+                    suffix: "_r".into(),
+                    predicate: Some(named("predicate", 2)),
+                    coalesce: Some(false),
+                    schema: schema(&["x", "y"]),
+                },
+                memory(3, &["x", "y"]),
+                PlanNode::Union {
+                    inputs: vec![2, 3],
+                    schema: schema(&["x", "y"]),
+                },
+                PlanNode::Select {
+                    input: if preserved { 2 } else { 4 },
+                    exprs: vec![named("count", 3), named("nulls", 4)],
+                    schema: schema(&["count", "nulls"]),
+                },
+            ],
+            [
+                col("x"),
+                col("y"),
+                ExprNode::BinaryExpr {
+                    op: "Operator.Lt".into(),
+                    left: 0,
+                    right: 1,
+                },
+                ExprNode::Agg {
+                    name: "count".into(),
+                    args: vec![1],
+                },
+                ExprNode::Agg {
+                    name: "null_count".into(),
+                    args: vec![1],
+                },
+            ],
+        );
+        let result = analyze(&graph).unwrap();
+        assert_eq!(refs(&result.dataset_lineage), [("dataframe_0", "x")]);
+        assert!(has(&result.dataset_lineage[0], Indirect, Join));
+        if preserved {
+            assert!(deps(&result, "count").is_empty());
+            assert_eq!(refs(deps(&result, "nulls")), [("dataframe_0", "*")]);
+        } else {
+            assert_eq!(
+                refs(deps(&result, "count")),
+                [("dataframe_3", "*"), ("dataframe_3", "y")]
+            );
+        }
+    }
+}

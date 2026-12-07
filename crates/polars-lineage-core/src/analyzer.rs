@@ -698,6 +698,10 @@ fn sum_heights(inputs: &[Rc<NodeLineage>]) -> Option<usize> {
 }
 
 impl NodeLineage {
+    fn has_rows(&self) -> bool {
+        self.exact_height.map_or(self.nonempty, |height| height > 0)
+    }
+
     fn inherit(&mut self, inputs: &[Rc<Self>]) {
         self.dataset_lineage.extend(
             inputs
@@ -1010,12 +1014,21 @@ impl Analyzer<'_> {
                 opaque_node(schema, &inputs, description)
             }
             Union { inputs, .. } | HConcat { inputs, .. } => {
+                let mut value = NodeLineage::default();
                 let branches: Vec<_> = inputs
                     .iter()
                     .map(|&input| self.get(input))
-                    .filter(|branch| !matches!(node, Union { .. }) || !is_provably_empty(branch))
+                    .filter(|branch| {
+                        if matches!(node, Union { .. }) && is_provably_empty(branch) {
+                            value
+                                .dataset_lineage
+                                .extend(branch.dataset_lineage.iter().cloned());
+                            false
+                        } else {
+                            true
+                        }
+                    })
                     .collect();
-                let mut value = NodeLineage::default();
                 value.inherit(&branches);
                 if !matches!(node, Union { .. }) {
                     value.rows.include_multiplicity_in_presence();
@@ -1023,6 +1036,7 @@ impl Analyzer<'_> {
                 match node {
                     Union { .. } => {
                         value.exact_height = sum_heights(&branches);
+                        value.nonempty = branches.iter().any(|branch| branch.has_rows());
                         value.columns = union_columns(schema, &branches);
                         value.rows.epochs =
                             RowSources::union_epochs(id, branches.iter().map(|b| &b.rows.epochs));
@@ -1090,11 +1104,7 @@ impl Analyzer<'_> {
                                 })
                             })
                             .collect();
-                        value.nonempty = !strict
-                            && branches.iter().any(|branch| {
-                                branch.nonempty
-                                    || branch.exact_height.is_some_and(|height| height > 0)
-                            });
+                        value.nonempty = !strict && branches.iter().any(|branch| branch.has_rows());
                         if padding.iter().any(Option::is_some) {
                             value.rows.padding_layout = Provenance::merge([
                                 value.rows.padding_layout.clone(),
@@ -1215,7 +1225,9 @@ impl Analyzer<'_> {
                     if !retains_input {
                         value.rows = height.rows(&upstream.rows);
                     }
-                    value.nonempty = upstream.nonempty && height.preserves_input_height();
+                    value.nonempty = upstream.has_rows()
+                        && (height.preserves_input_height()
+                            || (retains_input && height.exact == Some(1)));
                     // Any full-height operand anchors a materialized non-singleton.
                     // A one-row input can still broadcast to a longer sibling.
                     anchors_frame |= height.preserves_input_height();
@@ -1304,6 +1316,12 @@ impl Analyzer<'_> {
                                 .insert(expr.output_name.clone(), binding);
                         }
                         let height = expressions.projection_height([expr.expr])?;
+                        if (retains_input || exprs.len() > 1)
+                            && !height.exact.is_some_and(|len| len > 1)
+                        {
+                            column.unique_values = false;
+                            column.invalidate_positional_nulls();
+                        }
                         let mut rows = expressions.projected_rows(expr.expr)?;
                         let separate_fixed_scope = fixed_height
                             && (!height.inherits_input || !retains_input || carry_input_membership);
@@ -1848,6 +1866,10 @@ impl Analyzer<'_> {
                         &Provenance::default(),
                     );
                     value.rows.column_rows.insert(name.clone(), Rc::new(rows));
+                    if let Some(column) = value.columns.get_mut(name) {
+                        column.unique_values = true;
+                        column.outer_non_null = true;
+                    }
                 } else if let MapFunctionKind::Rename {
                     existing,
                     new_names,
@@ -1931,6 +1953,7 @@ impl Analyzer<'_> {
         if !matches!(
             node,
             HConcat { .. }
+                | Union { .. }
                 | Join { .. }
                 | HStack { .. }
                 | Select { .. }
@@ -2024,6 +2047,34 @@ impl Analyzer<'_> {
             value.rows = RowSources::default();
             for column in value.columns.values_mut() {
                 *column = Provenance::default();
+            }
+        }
+        // Row selection can change how many shift-created nulls survive.
+        // Row multiplication can also repeat previously unique values.
+        let preserves_positions = matches!(
+            node,
+            HStack { .. }
+                | Select { .. }
+                | SimpleProjection { .. }
+                | Sort { .. }
+                | Cache { .. }
+                | Sink { .. }
+                | MapFunction {
+                    function: MapFunctionKind::Hint
+                        | MapFunctionKind::Rename { .. }
+                        | MapFunctionKind::RowIndex { .. }
+                        | MapFunctionKind::Rechunk,
+                    ..
+                }
+        );
+        if !preserves_positions {
+            let preserves_unique = matches!(
+                node,
+                HConcat { strict: false, .. } | Filter { .. } | Slice { .. }
+            );
+            for column in value.columns.values_mut() {
+                column.unique_values &= preserves_unique;
+                column.invalidate_positional_nulls();
             }
         }
         normalize(&mut value.dataset_lineage);

@@ -229,6 +229,13 @@ Every Polars IR operator and expression form maps to canonical OpenLineage `Colu
 | Grouping keys (`group_by(keys)`, `group_by_dynamic(...)`, `rolling(...)`) | `dataset` (+ `fields` for key cols) | `INDIRECT` (grouping impact) / `DIRECT` (projected key) | `GROUP_BY` / `IDENTITY` | `false` | Grouping columns determine aggregation buckets across the dataset (`dataset`: `INDIRECT` / `GROUP_BY`) while passing through as `DIRECT` / `IDENTITY` when projected as output columns. |
 | Sorting & ordered merges (`.sort(by)`, `.top_k(by)`, `.bottom_k(by)`, `MergeSorted(key)`) | `dataset` | `INDIRECT` | `SORT` | `false` | Sort/merge key columns determine row order (and `top_k`/`bottom_k` row selection). |
 
+Polars 2.1 and 2.2 lower literal zero-length frame slices into empty
+DataFrame scans before exposing their IR. On import, the Python bridge wraps
+Polars' slice and tail constructors to add a false predicate with a private alias
+after the native zero slice. The visitor recognizes that predicate in one pass,
+even below a cache or schema callback. Empty scans without this marker retain
+their source lineage, including scans in plans constructed before import.
+
 ### 5.5 Transitive Composition Rules
 
 When composing transformations across multiple stages in a DAG (from source leaf to final output column), `polars-lineage-core` (`crates/polars-lineage-core/src/analyzer/provenance.rs`) applies deterministic composition rules:

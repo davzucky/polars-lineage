@@ -89,6 +89,10 @@ pub(super) struct Provenance {
     // Keep these controls visible when a source-less value is merged with
     // other values, and when a transformation exposes deferred nullability.
     exposed_nullability: Option<Rc<Self>>,
+    // A scalar numeric or Boolean value known to be zero or one on every row.
+    pub zero_or_one: Option<bool>,
+    pub unique_values: bool,
+    pub positional_shift_nulls: bool,
     pub outer_non_null: bool,
     pub outer_all_null: bool,
     pub is_frame_constant_scalar: bool,
@@ -488,6 +492,10 @@ impl Provenance {
                 }
             }
         }
+        let constant = parts
+            .first()
+            .and_then(|part| part.zero_or_one)
+            .filter(|&constant| parts.iter().all(|part| part.zero_or_one == Some(constant)));
         let outer_non_null = !parts.is_empty() && parts.iter().all(|part| part.outer_non_null);
         let outer_all_null = !parts.is_empty() && parts.iter().all(|part| part.outer_all_null);
         // A branch can contribute a different element sequence even when it
@@ -506,6 +514,7 @@ impl Provenance {
         if !common_order {
             value.renew_list_order();
         }
+        value.zero_or_one = constant;
         value.outer_non_null = outer_non_null;
         value.outer_all_null = outer_all_null;
         value.fixed_list_len = width;
@@ -674,6 +683,8 @@ impl Provenance {
 
     pub fn with_nullability(mut self, control: &Rc<Self>) -> Self {
         self.is_frame_constant_scalar = false;
+        self.zero_or_one = None;
+        self.invalidate_positional_nulls();
         if self.outer_non_null {
             self.outer_nulls = Some(Rc::new(Self::default()));
         }
@@ -705,6 +716,8 @@ impl Provenance {
     pub fn with_padding(mut self, control: &Rc<Self>, position: NullPadPosition) -> Self {
         self.map_members(|field| field.with_padding(control, position));
         self.is_frame_constant_scalar = false;
+        self.zero_or_one = None;
+        self.invalidate_positional_nulls();
         if self.outer_non_null {
             self.outer_nulls = Some(Rc::new(Self::default()));
         }
@@ -887,6 +900,13 @@ impl Provenance {
         self
     }
 
+    pub fn invalidate_positional_nulls(&mut self) {
+        if self.positional_shift_nulls {
+            self.positional_shift_nulls = false;
+            self.outer_nulls = None;
+        }
+    }
+
     pub fn all_null() -> Self {
         Self {
             outer_all_null: true,
@@ -1030,7 +1050,13 @@ impl Provenance {
         let outer_nulls = self.outer_nulls.take();
         let outer_non_null = self.outer_non_null;
         let outer_all_null = self.outer_all_null;
+        let constant = self.zero_or_one;
+        let unique = self.unique_values;
+        let shift_nulls = self.positional_shift_nulls;
         let mut value = Self::merge([self, control.clone()]);
+        value.zero_or_one = constant;
+        value.unique_values = unique;
+        value.positional_shift_nulls = shift_nulls;
         value.outer_non_null = outer_non_null;
         value.outer_all_null = outer_all_null;
         value.members = members.map(|fields| {
@@ -1089,6 +1115,9 @@ impl Provenance {
         self.fixed_list_len = None;
         self.outer_nulls = None;
         self.outer_non_null = false;
+        self.zero_or_one = None;
+        self.unique_values = false;
+        self.positional_shift_nulls = false;
         for (mut path, mut steps) in std::mem::take(&mut self.paths) {
             // A later value transformation only changes value paths. Control dependencies
             // inherited from upstream expressions stay indirect.
