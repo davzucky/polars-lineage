@@ -128,6 +128,7 @@ pub enum GroupKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlanNode {
     Scan {
+        /// Physical scan paths as emitted by the reader, including literal file names.
         paths: Vec<String>,
         scan_type: String,
         schema: Vec<FieldSchema>,
@@ -338,6 +339,8 @@ pub enum ExprNode {
         explode_mapping: bool,
         #[serde(default)]
         join_mapping: bool,
+        #[serde(default)]
+        rolling: bool,
     },
     Function {
         name: String,

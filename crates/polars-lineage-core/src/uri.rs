@@ -19,19 +19,12 @@ pub fn parse_dataset_uri(
                 .filter(|(scheme, _)| is_scheme(scheme))
             {
                 // A malformed URI may still contain credentials.
-                let local;
-                let source = if scheme.eq_ignore_ascii_case("file") {
-                    local = escape_file_delimiters(uri);
-                    local.as_ref()
-                } else {
-                    uri
-                };
-                Url::parse(source).map_or_else(
+                Url::parse(uri).map_or_else(
                     |_| (scheme.to_ascii_lowercase(), fallback_name.into()),
                     |url| from_url(&url, uri),
                 )
             } else {
-                match Url::parse(&escape_file_delimiters(uri)) {
+                match Url::parse(uri) {
                     Ok(url) if url.scheme() == "file" => from_url(&url, uri),
                     _ => ("file".into(), uri.into()),
                 }
@@ -49,13 +42,24 @@ pub fn parse_dataset_uri(
     }
 }
 
-fn escape_file_delimiters(uri: &str) -> std::borrow::Cow<'_, str> {
-    // Polars can expose raw filesystem characters inside a file URL.
-    if uri.contains(['#', '?']) {
-        uri.replace('#', "%23").replace('?', "%3F").into()
-    } else {
-        uri.into()
+pub(crate) fn parse_scan_path(path: &str, fallback_name: &str) -> DatasetId {
+    if let Some((scheme, rest)) = path.split_once("://") {
+        if scheme.eq_ignore_ascii_case("file") {
+            // Expanded scan paths carry literal filesystem characters inside the URI.
+            let escaped = rest
+                .replace('%', "%25")
+                .replace('#', "%23")
+                .replace('?', "%3F")
+                .replace(' ', "%20")
+                .replace('\n', "%0A")
+                .replace('\r', "%0D")
+                .replace('\t', "%09");
+            #[cfg(not(windows))]
+            let escaped = escaped.replace('\\', "%5C");
+            return parse_dataset_uri(Some(&format!("{scheme}://{escaped}")), fallback_name, None);
+        }
     }
+    parse_dataset_uri(Some(path), fallback_name, None)
 }
 
 fn is_scheme(scheme: &str) -> bool {

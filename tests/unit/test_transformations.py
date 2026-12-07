@@ -2684,12 +2684,12 @@ def test_distinct_window_height_uses_order_for_inferred_date_format(
 def test_ordered_distinct_window_list_lengths(
     mapping: Any, operation: str, validate_event: Any
 ) -> None:
-    frame = pl.LazyFrame({"x": [1, 1, 2], "g": [0, 0, 0], "o": [1, 3, 2]})
+    frame = pl.LazyFrame({"x": [1, 1, 2], "g": [0, 0, 0], "o": [1, 3, 2], "b": [3, 1, 2]})
     x = pl.col("x")
     value = {
         "unique": x.unique(),
         "sort_unique": x.sort().unique(),
-        "sort_by_unique": x.sort_by("x").unique(),
+        "sort_by_unique": x.sort_by("b").unique(maintain_order=True),
         "rle": x.rle(),
     }[operation]
     window = value.over("g", order_by="o", mapping_strategy=mapping)
@@ -2703,6 +2703,9 @@ def test_ordered_distinct_window_list_lengths(
     )
     fields = {step[0] for step in _steps(_validated_facet(query, validate_event), "n")}
     assert fields == ({"*", "g", "x", "o"} if operation == "rle" else {"*", "g", "x"})
+    if operation == "sort_by_unique":
+        values = frame.select(n=window)
+        assert "b" in {step[0] for step in _steps(_validated_facet(values, validate_event), "n")}
 
 
 @pytest.mark.parametrize("how", ["horizontal", "horizontal_extend"])
@@ -2820,3 +2823,148 @@ def test_list_slice_nulls_depend_on_nullable_bounds(validate_event: Any) -> None
     fields = _validated_facet(query, validate_event)["fields"]
     assert {dep["field"] for dep in fields["sliced"]["inputFields"]} == {"offset"}
     assert {dep["field"] for dep in fields["first"]["inputFields"]} == {"x"}
+
+
+@pytest.mark.parametrize("values", [[], [7]])
+def test_first_preserves_empty_input_in_list_lengths_and_struct_members(
+    values: list[int], validate_event: Any
+) -> None:
+    frame = pl.LazyFrame({"x": values}, schema={"x": pl.Int64})
+    query = frame.select(
+        size=pl.concat_list("x").first().list.len(),
+        s=pl.struct("x", pl.lit(2).alias("c")).first(),
+        x_null=pl.col("x").first().is_null(),
+    ).unnest("s")
+    assert query.collect().row(0) == ((1, 7, 2, False) if values else (None, None, None, True))
+    facet = _validated_facet(query, validate_event)
+    for name in ("size", "c"):
+        assert any(step[:3] == ("*", "INDIRECT", "AGGREGATION") for step in _steps(facet, name))
+    assert any(step[:3] == ("x", "DIRECT", "AGGREGATION") for step in _steps(facet, "x_null"))
+    nulls = query.select(pl.col("c").is_null())
+    assert {step[0] for step in _steps(_validated_facet(nulls, validate_event), "c")} == {"*"}
+
+
+@pytest.mark.parametrize("window", [False, True])
+def test_first_outer_nullability_in_nonempty_groups(window: bool, validate_event: Any) -> None:
+    frame = pl.LazyFrame({"g": [0, 1], "x": [7, 8], "keep": [True, False]})
+    lists = pl.concat_list("x")
+    plain = lists.first().is_null().alias("plain")
+    filtered = lists.filter("keep").first().is_null().alias("filtered")
+    query = (
+        frame.select(
+            plain.over("g"),
+            filtered.over("g"),
+            after_window=lists.first().over("g").is_null(),
+            global_first=lists.first().is_null(),
+        )
+        if window
+        else frame.group_by("g", maintain_order=True).agg(plain, filtered)
+    )
+    assert query.collect().select("plain", "filtered").rows() == [(False, False), (False, True)]
+    facet = _validated_facet(query, validate_event)
+    assert not facet["fields"]["plain"]["inputFields"]
+    assert {step[0] for step in _steps(facet, "filtered")} == (
+        {"*", "keep", "g"} if window else {"*", "keep"}
+    )
+    if window:
+        assert not facet["fields"]["after_window"]["inputFields"]
+        assert {step[0] for step in _steps(facet, "global_first")} == {"*"}
+
+
+@pytest.mark.parametrize("values", [[], [None], [True, None], [False, None]])
+def test_boolean_reduction_nulls_follow_ignore_nulls(
+    values: list[bool | None], validate_event: Any
+) -> None:
+    frame = pl.LazyFrame({"x": values}, schema={"x": pl.Boolean})
+    x = pl.col("x")
+    query = frame.select(
+        any_default=x.any().is_null(),
+        all_default=x.all().is_null(),
+        any_kleene=x.any(ignore_nulls=False).is_null(),
+        all_kleene=x.all(ignore_nulls=False).is_null(),
+    )
+    assert query.collect().row(0) == (
+        False,
+        False,
+        None in values and True not in values,
+        None in values and False not in values,
+    )
+    facet = _validated_facet(query, validate_event)
+    for name in ("any_default", "all_default"):
+        assert not facet["fields"][name]["inputFields"]
+    for name in ("any_kleene", "all_kleene"):
+        assert {step[0] for step in _steps(facet, name)} == {"x"}
+        assert ("x", "DIRECT", "AGGREGATION") in {step[:3] for step in _steps(facet, name)}
+
+
+@pytest.mark.parametrize("how", ["horizontal", "horizontal_extend"])
+def test_horizontal_concat_reductions_use_the_column_rows(how: Any, validate_event: Any) -> None:
+    left = pl.LazyFrame({"x": [1, None]}).lineage.add_source(name="left")
+    right = (
+        pl.LazyFrame({"keep": [True, False, True]}).lineage.add_source(name="right").filter("keep")
+    )
+    frame = pl.concat([left, right], how=how)
+    query = frame.select(pl.col("x").null_count(), pl.len())
+    assert query.collect().row(0) == (1, 2)
+    fields = _validated_facet(query, validate_event)["fields"]
+    left_rows = {("left", "x"), ("left", "*")}
+    right_rows = {("right", "*"), ("right", "keep")}
+    assert {(dep["name"], dep["field"]) for dep in fields["x"]["inputFields"]} == (
+        left_rows if how == "horizontal" else left_rows | right_rows
+    )
+    assert {(dep["name"], dep["field"]) for dep in fields["len"]["inputFields"]} == (
+        {("left", "*")} | right_rows
+    )
+
+
+def test_ipc_hive_enum_override_is_rejected_before_serialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validate_event: Any
+) -> None:
+    partition = tmp_path / "k=z"
+    partition.mkdir()
+    path = partition / "a.ipc"
+    pl.DataFrame({"value": [1]}).write_ipc(path)
+    query = pl.scan_ipc(
+        path,
+        hive_partitioning=True,
+        hive_schema={"k": pl.Enum(["z", *[f"label{i}" for i in range(30_000)]])},
+    )
+    calls = 0
+
+    def serialize_json(_ldf: Any, _writer: Any) -> None:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("the IPC hive schema exceeded the preflight budget")
+
+    monkeypatch.setattr(type(query._ldf), "serialize_json", serialize_json)
+    event = query.lineage.extract()
+    validate_event(event)
+    assert calls == 0
+    assert [(source["namespace"], source["name"]) for source in event["inputs"]] == [
+        ("polars://memory", "scan_0")
+    ]
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_list_slice_length_affects_size_but_not_outer_nullability(
+    empty: bool, validate_event: Any
+) -> None:
+    frame = pl.LazyFrame({"x": [1, 2, 3], "n": [None, 1, 0], "o": [0, None, 0]})
+    if empty:
+        frame = frame.clear()
+    lists = pl.concat_list("x")
+    sized = lists.list.slice(0, pl.col("n"))
+    offset = lists.list.slice(pl.col("o"), None)
+    query = frame.select(
+        sized.is_null().alias("nulls"),
+        sized.list.len().alias("size"),
+        offset.is_null().alias("offset_nulls"),
+        offset.list.len().alias("offset_size"),
+    )
+    expected = [(False, 1, False, 1), (False, 1, True, None), (False, 0, False, 1)]
+    assert query.collect().rows() == ([] if empty else expected)
+    fields = _validated_facet(query, validate_event)["fields"]
+    assert not fields["nulls"]["inputFields"]
+    assert {dep["field"] for dep in fields["size"]["inputFields"]} == {"n"}
+    for name in ("offset_nulls", "offset_size"):
+        assert {dep["field"] for dep in fields[name]["inputFields"]} == {"o"}

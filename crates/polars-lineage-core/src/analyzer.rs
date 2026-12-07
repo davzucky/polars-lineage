@@ -17,7 +17,7 @@ use crate::model::{
     Confidence, DatasetId, DatasetInfo, InputFieldDep, LineageResult, OutputFieldLineage,
     Transformation, TransformationSubtype, TransformationType,
 };
-use crate::uri::parse_dataset_uri;
+use crate::uri::{parse_dataset_uri, parse_scan_path};
 
 use self::expr::{column, Expressions};
 use self::provenance::{normalize, Columns, Provenance};
@@ -38,6 +38,8 @@ struct RowSources {
     presence: Provenance,
     // These sources can duplicate an input row, but cannot remove it.
     multiplicity: Provenance,
+    // Strict horizontal concatenation preserves each operand's rows.
+    column_rows: BTreeMap<String, Rc<Self>>,
 }
 
 impl RowSources {
@@ -46,12 +48,35 @@ impl RowSources {
     }
 
     fn add_presence(&mut self, value: Provenance) {
+        for rows in self.column_rows.values_mut() {
+            Rc::make_mut(rows).add_presence(value.clone());
+        }
         self.presence = Provenance::merge([std::mem::take(&mut self.presence), value]);
     }
 
     fn include_multiplicity_in_presence(&mut self) {
-        let multiplicity = std::mem::take(&mut self.multiplicity);
-        self.add_presence(multiplicity);
+        for rows in self.column_rows.values_mut() {
+            Rc::make_mut(rows).include_multiplicity_in_presence();
+        }
+        self.presence = Provenance::merge([
+            std::mem::take(&mut self.presence),
+            std::mem::take(&mut self.multiplicity),
+        ]);
+    }
+
+    fn for_columns(&self, columns: &BTreeSet<String>) -> Option<Self> {
+        if columns.is_empty() || self.column_rows.is_empty() {
+            return None;
+        }
+        let rows: Vec<_> = columns
+            .iter()
+            .map(|name| self.column_rows.get(name))
+            .collect::<Option<_>>()?;
+        Some(Self {
+            presence: Provenance::merge(rows.iter().map(|rows| rows.presence.clone())),
+            multiplicity: Provenance::merge(rows.iter().map(|rows| rows.multiplicity.clone())),
+            ..Self::default()
+        })
     }
 }
 
@@ -65,6 +90,7 @@ impl NodeLineage {
         self.rows = RowSources {
             presence: Provenance::merge(inputs.iter().map(|s| s.rows.presence.clone())),
             multiplicity: Provenance::merge(inputs.iter().map(|s| s.rows.multiplicity.clone())),
+            ..RowSources::default()
         };
     }
 
@@ -252,7 +278,7 @@ impl Analyzer<'_> {
                 } else {
                     paths
                         .iter()
-                        .map(|path| parse_dataset_uri(Some(path), &format!("scan_{id}"), None))
+                        .map(|path| parse_scan_path(path, &format!("scan_{id}")))
                         .collect()
                 };
                 let generated = row_index
@@ -263,7 +289,7 @@ impl Analyzer<'_> {
                 let origin = include_file_paths
                     .as_ref()
                     .filter(|_| !paths.is_empty())
-                    .map(|name| (name.clone(), Provenance::file_paths(&datasets)));
+                    .map(|name| (name.clone(), Provenance::file_paths(paths, &datasets)));
                 let mut value = self.source(datasets, schema, &generated);
                 value.columns.extend(origin);
                 self.scan_filter(id, &mut value, predicate.as_ref())?;
@@ -338,17 +364,37 @@ impl Analyzer<'_> {
                 let branches: Vec<_> = inputs.iter().map(|&input| self.get(input)).collect();
                 let mut value = NodeLineage::default();
                 value.inherit(&branches);
+                if !matches!(node, Union { .. }) {
+                    value.rows.include_multiplicity_in_presence();
+                }
                 match node {
                     Union { .. } => value.columns = union_columns(schema, &branches),
                     HConcat { strict, .. } => {
                         let padding = (!strict && inputs.len() > 1).then(|| {
                             Rc::new(value.rows.all().indirect(None, "horizontal concat padding"))
                         });
-                        for field in schema {
-                            let mut matches = branches
+                        let branch_rows = strict.then(|| {
+                            branches
                                 .iter()
-                                .filter_map(|branch| branch.columns.get(&field.name));
-                            let source = matches.next().ok_or_else(|| missing(id, &field.name))?;
+                                .map(|branch| {
+                                    Rc::new(RowSources {
+                                        presence: branch.rows.presence.clone(),
+                                        multiplicity: branch.rows.multiplicity.clone(),
+                                        ..RowSources::default()
+                                    })
+                                })
+                                .collect::<Vec<_>>()
+                        });
+                        for field in schema {
+                            let mut matches =
+                                branches.iter().enumerate().filter_map(|(index, branch)| {
+                                    branch
+                                        .columns
+                                        .get(&field.name)
+                                        .map(|source| (index, branch, source))
+                                });
+                            let (index, branch, source) =
+                                matches.next().ok_or_else(|| missing(id, &field.name))?;
                             if matches.next().is_some() {
                                 return Err(LineageError::AmbiguousColumn {
                                     node: id,
@@ -360,6 +406,15 @@ impl Analyzer<'_> {
                                 Some(control) => source.with_padding(control),
                                 None => source,
                             };
+                            if let Some(branch_rows) = &branch_rows {
+                                let rows = branch
+                                    .rows
+                                    .column_rows
+                                    .get(&field.name)
+                                    .cloned()
+                                    .unwrap_or_else(|| Rc::clone(&branch_rows[index]));
+                                value.rows.column_rows.insert(field.name.clone(), rows);
+                            }
                             value.columns.insert(field.name.clone(), source);
                         }
                     }
@@ -367,9 +422,6 @@ impl Analyzer<'_> {
                         value.columns = opaque_columns(schema, &branches, description);
                     }
                     _ => unreachable!(),
-                }
-                if !matches!(node, Union { .. }) {
-                    value.rows.include_multiplicity_in_presence();
                 }
                 value
             }
@@ -418,6 +470,19 @@ impl Analyzer<'_> {
                         .extend(height.effects.all().dependencies());
                     value.rows = height.rows(&upstream.rows);
                 }
+                if !upstream.rows.column_rows.is_empty() && !matches!(node, Reduce { .. }) {
+                    for expr in exprs {
+                        let height = expressions.projection_height([expr.expr])?;
+                        if let Some(rows) = height.scoped_rows(&upstream.rows) {
+                            value
+                                .rows
+                                .column_rows
+                                .insert(expr.output_name.clone(), Rc::new(rows));
+                        } else {
+                            value.rows.column_rows.remove(&expr.output_name);
+                        }
+                    }
+                }
                 value.columns.extend(columns);
                 value
             }
@@ -455,6 +520,7 @@ impl Analyzer<'_> {
                 let mut expressions = self.expressions(id, &upstream);
                 let keys = expressions.named(keys)?;
                 let drop_multiplicity = expressions.evaluated_elementwise();
+                expressions.set_nonempty_group(*kind != GroupKind::Rolling);
                 let aggs = expressions.named(aggs)?;
                 let key_deps = Provenance::merge(
                     keys.iter()
@@ -465,6 +531,7 @@ impl Analyzer<'_> {
                     dataset_lineage: upstream.dataset_lineage.clone(),
                     rows: upstream.rows.clone(),
                 };
+                value.rows.column_rows.clear();
                 if *kind == GroupKind::Rolling {
                     value.add_dataset_lineage(key_deps, GroupEffect, "group by");
                 } else {
@@ -494,6 +561,9 @@ impl Analyzer<'_> {
                 match keep.as_deref() {
                     None | Some("any" | "first" | "last") => {
                         value.rows.multiplicity = Provenance::default();
+                        for rows in value.rows.column_rows.values_mut() {
+                            Rc::make_mut(rows).multiplicity = Provenance::default();
+                        }
                     }
                     Some(_) => value.rows.include_multiplicity_in_presence(),
                 }
@@ -525,6 +595,7 @@ impl Analyzer<'_> {
                     preserves_rows,
                 } = function
                 {
+                    value.rows.column_rows.clear();
                     let exploded = columns
                         .iter()
                         .map(|name| {
@@ -544,7 +615,23 @@ impl Analyzer<'_> {
                     function,
                     MapFunctionKind::RowIndex { .. } | MapFunctionKind::Other { .. }
                 ) {
+                    value.rows.column_rows.clear();
                     value.rows.include_multiplicity_in_presence();
+                } else if let MapFunctionKind::Rename {
+                    existing,
+                    new_names,
+                } = function
+                {
+                    for name in existing {
+                        value.rows.column_rows.remove(name);
+                    }
+                    for (old, new) in existing.iter().zip(new_names) {
+                        if let Some(rows) = upstream.rows.column_rows.get(old) {
+                            value.rows.column_rows.insert(new.clone(), Rc::clone(rows));
+                        }
+                    }
+                } else if matches!(function, MapFunctionKind::Unpivot { .. }) {
+                    value.rows.column_rows.clear();
                 }
                 value
             }
@@ -580,6 +667,10 @@ impl Analyzer<'_> {
             )?;
         }
         normalize(&mut value.dataset_lineage);
+        value
+            .rows
+            .column_rows
+            .retain(|name, _| value.columns.contains_key(name));
         Ok(value)
     }
 
@@ -720,15 +811,15 @@ impl Analyzer<'_> {
 
 /// Depth-first traversal with explicit enter/leave frames. Query and expression
 /// depth can exceed the host thread's stack size.
-fn postorder(
-    root: usize,
-    memoized: impl Fn(usize) -> bool,
-    children: impl Fn(usize) -> Result<Vec<usize>, LineageError>,
-    cycle: impl Fn(usize) -> LineageError,
-) -> Result<Vec<usize>, LineageError> {
-    enum Visit {
-        Enter(usize),
-        Leave(usize),
+fn postorder<Id: Copy + Ord>(
+    root: Id,
+    memoized: impl Fn(Id) -> bool,
+    children: impl Fn(Id) -> Result<Vec<Id>, LineageError>,
+    cycle: impl Fn(Id) -> LineageError,
+) -> Result<Vec<Id>, LineageError> {
+    enum Visit<Id> {
+        Enter(Id),
+        Leave(Id),
     }
     let mut stack = vec![Visit::Enter(root)];
     let mut active = BTreeSet::new();
@@ -818,13 +909,12 @@ fn union_columns(schema: &[FieldSchema], branches: &[Rc<NodeLineage>]) -> Column
                 .and_then(|source| source.file_origin.clone());
             let same_origin =
                 constant.is_some() && sources.iter().all(|source| source.file_origin == constant);
-            let mut value = Provenance::merge_choices(sources.into_iter().map(|mut source| {
-                if !same_origin {
-                    if let Some(id) = source.file_origin.take() {
-                        source = source.with_control(&Provenance::file_path_source([id.as_ref()]));
-                    }
+            let mut value = Provenance::merge_choices(sources.into_iter().map(|source| {
+                if same_origin {
+                    source
+                } else {
+                    source.materialize_file_origin()
                 }
-                source
             }));
             if same_origin {
                 value.file_origin = constant;

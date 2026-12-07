@@ -365,6 +365,7 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                 order_by,
                 explode_mapping: mapping == "explode",
                 join_mapping: mapping == "join",
+                rolling: false,
             }
         }
         "Rolling" => ExprNode::Window {
@@ -373,6 +374,7 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
             order_by: vec![attr(expr, "index_column")?],
             explode_mapping: false,
             join_mapping: false,
+            rolling: true,
         },
         "Function" => {
             let data = expr.getattr("function_data")?;
@@ -422,6 +424,14 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                         args,
                     }
                 }
+                ("BooleanFunction.Any" | "BooleanFunction.All", _) => ExprNode::Agg {
+                    name: if data.is_instance_of::<PyTuple>() && !item::<bool>(&data, 1)? {
+                        format!("{name}(ignore_nulls=false)")
+                    } else {
+                        name
+                    },
+                    args,
+                },
                 (
                     "nan_min"
                     | "nan_max"
@@ -442,8 +452,6 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                     | "BitwiseFunction.Or"
                     | "BitwiseFunction.Xor"
                     | "index_of"
-                    | "BooleanFunction.Any"
-                    | "BooleanFunction.All"
                     | "BooleanFunction.IsSorted"
                     | "BooleanFunction.IsEmpty"
                     | "BooleanFunction.HasNulls",

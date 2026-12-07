@@ -15,6 +15,8 @@ pub(super) struct ProjectionHeight {
     may_drop_rows: bool,
     order_sensitive: bool,
     has_series_literal: bool,
+    columns: BTreeSet<String>,
+    uses_frame_rows: bool,
     pub effects: RowSources,
     // These controls are already reported on the projected value.
     pub value_controls: Provenance,
@@ -35,7 +37,11 @@ impl ProjectionHeight {
 
     pub fn rows(&self, input: &RowSources) -> RowSources {
         let mut rows = if self.inherits_input {
-            input.clone()
+            RowSources {
+                presence: input.presence.clone(),
+                multiplicity: input.multiplicity.clone(),
+                ..RowSources::default()
+            }
         } else if self.inherits_presence {
             RowSources {
                 presence: input.presence.clone(),
@@ -53,7 +59,23 @@ impl ProjectionHeight {
         }
         rows
     }
+
+    pub fn scoped_rows(&self, input: &RowSources) -> Option<RowSources> {
+        if self.uses_frame_rows || !self.inherits_input {
+            return None;
+        }
+        input
+            .for_columns(&self.columns)
+            .map(|rows| self.rows(&rows))
+    }
+
+    fn operand_rows(&self, input: &RowSources) -> RowSources {
+        self.scoped_rows(input).unwrap_or_else(|| self.rows(input))
+    }
 }
+
+// A shared expression can also occur both inside and outside a nonempty group.
+type ScopedExpr = (ExprId, bool);
 
 /// Expressions are scoped to a node's inputs. A shared expression ID can
 /// resolve to different columns when evaluated against another input.
@@ -62,9 +84,10 @@ pub(super) struct Expressions<'a> {
     pub columns: &'a Columns,
     pub node: NodeId,
     row_sources: &'a RowSources,
-    window_heights: BTreeMap<ExprId, ProjectionHeight>,
-    distinct_rows: BTreeMap<ExprId, Provenance>,
-    memo: BTreeMap<ExprId, Rc<Provenance>>,
+    nonempty_group: bool,
+    window_heights: BTreeMap<ScopedExpr, ProjectionHeight>,
+    distinct_rows: BTreeMap<ScopedExpr, Provenance>,
+    memo: BTreeMap<ScopedExpr, Rc<Provenance>>,
 }
 
 impl<'a> Expressions<'a> {
@@ -79,10 +102,15 @@ impl<'a> Expressions<'a> {
             columns,
             node,
             row_sources,
+            nonempty_group: false,
             window_heights: BTreeMap::new(),
             distinct_rows: BTreeMap::new(),
             memo: BTreeMap::new(),
         }
+    }
+
+    pub fn set_nonempty_group(&mut self, nonempty: bool) {
+        self.nonempty_group = nonempty;
     }
 
     pub fn named(
@@ -96,20 +124,42 @@ impl<'a> Expressions<'a> {
     }
 
     pub fn value(&mut self, id: ExprId) -> Result<Provenance, LineageError> {
+        let scope = self.nonempty_group;
         let order = postorder(
-            id,
+            (id, scope),
             |id| self.memo.contains_key(&id),
-            |id| self.children(id),
-            LineageError::ExpressionCycle,
+            |(id, grouped)| {
+                let mut children = self
+                    .children(id)?
+                    .into_iter()
+                    .map(|child| (child, grouped))
+                    .collect::<Vec<_>>();
+                if let ExprNode::Window { rolling, .. } = self.arena[&id] {
+                    children[0].1 = !rolling;
+                }
+                Ok(children)
+            },
+            |(id, _)| LineageError::ExpressionCycle(id),
         )?;
-        for expr in order {
-            if let ExprNode::Window { function, .. } = self.arena[&expr] {
-                let height = self.projection_height([function])?;
-                self.window_heights.insert(expr, height);
+        let result = (|| {
+            for (expr, grouped) in order {
+                self.nonempty_group = grouped;
+                if let ExprNode::Window {
+                    function, rolling, ..
+                } = self.arena[&expr]
+                {
+                    self.nonempty_group = !rolling;
+                    let height = self.projection_height([function])?;
+                    self.nonempty_group = grouped;
+                    self.window_heights.insert((expr, grouped), height);
+                }
+                let value = self.evaluate(expr)?;
+                self.memo.insert((expr, grouped), value);
             }
-            let value = self.evaluate(expr)?;
-            self.memo.insert(expr, value);
-        }
+            Ok(())
+        })();
+        self.nonempty_group = scope;
+        result?;
         Ok(self.get(id))
     }
 
@@ -133,20 +183,26 @@ impl<'a> Expressions<'a> {
                 // Reductions have a fixed height even when their value depends on input rows.
                 Literal { is_series, .. } => height.has_series_literal |= is_series,
                 Len | Agg { .. } | MinMaxBy { .. } => {}
-                Column(_) => height.inherits_input = true,
+                Column(name) => {
+                    height.inherits_input = true;
+                    if !self.row_sources.column_rows.is_empty() {
+                        height.columns.insert(name.clone());
+                    }
+                }
                 Window {
                     partition_by,
                     order_by,
                     explode_mapping,
                     ..
                 } => {
+                    height.uses_frame_rows = true;
                     height.order_sensitive = true;
                     if *explode_mapping {
                         presence.push(self.many(partition_by).indirect(
                             crate::model::TransformationSubtype::Window,
                             "window partition",
                         ));
-                        let inner = &self.window_heights[&id];
+                        let inner = &self.window_heights[&(id, self.nonempty_group)];
                         if inner.ignores_input_multiplicity() {
                             // Scalar and distinct results need the groups and their
                             // values, even when duplicates do not change their length.
@@ -235,7 +291,7 @@ impl<'a> Expressions<'a> {
                 Function { name, args, .. } if has_distinct_height(name) => {
                     height.order_sensitive |=
                         !self.distinct_operand_multiset_is_order_invariant(args)?;
-                    presence.push(self.distinct_rows[&id].clone());
+                    presence.push(self.distinct_rows[&(id, self.nonempty_group)].clone());
                 }
                 Function {
                     name,
@@ -268,6 +324,7 @@ impl<'a> Expressions<'a> {
                     height.order_sensitive |= name == "rle_id";
                 }
                 Opaque { .. } => {
+                    height.uses_frame_rows = true;
                     height.inherits_input = true;
                     height.may_drop_rows = true;
                     height.order_sensitive = true;
@@ -290,6 +347,7 @@ impl<'a> Expressions<'a> {
         height.effects = RowSources {
             presence: Provenance::merge(presence),
             multiplicity: Provenance::merge(multiplicity),
+            ..RowSources::default()
         };
         height.value_controls = Provenance::merge(value_controls);
         Ok(height)
@@ -297,7 +355,7 @@ impl<'a> Expressions<'a> {
 
     // Call after evaluating the predicate or keys in a fresh expression scope.
     pub fn evaluated_elementwise(&self) -> bool {
-        self.memo.keys().all(|&id| self.is_elementwise(id))
+        self.memo.keys().all(|&(id, _)| self.is_elementwise(id))
     }
 
     fn is_elementwise(&self, id: ExprId) -> bool {
@@ -351,17 +409,29 @@ impl<'a> Expressions<'a> {
     ) -> Result<bool, LineageError> {
         // A sort at the root only permutes the receiver's values. A sort
         // inside another expression may misalign its values with other inputs.
-        let [mut id] = *args else {
-            return self.permutation_equivariant(args.iter().copied());
+        self.permutation_equivariant(self.distinct_operands(args))
+    }
+
+    fn distinct_operands<'b>(&self, args: &'b [ExprId]) -> impl Iterator<Item = ExprId> + 'b {
+        let sorted_receiver = if let [mut id] = *args {
+            while let ExprNode::Sort { expr } | ExprNode::SortBy { expr, .. } = self.arena[&id] {
+                id = expr;
+            }
+            Some(id)
+        } else {
+            None
         };
-        while let ExprNode::Sort { expr } | ExprNode::SortBy { expr, .. } = self.arena[&id] {
-            id = expr;
-        }
-        self.permutation_equivariant([id])
+        args.iter().copied().enumerate().map(move |(index, id)| {
+            if index == 0 {
+                sorted_receiver.unwrap_or(id)
+            } else {
+                id
+            }
+        })
     }
 
     fn get(&self, id: ExprId) -> Provenance {
-        self.memo[&id].as_ref().clone()
+        self.memo[&(id, self.nonempty_group)].as_ref().clone()
     }
 
     fn many(&self, ids: &[ExprId]) -> Provenance {
@@ -376,20 +446,24 @@ impl<'a> Expressions<'a> {
         counts_duplicates: bool,
     ) -> Result<Provenance, LineageError> {
         let height = self.projection_height(operands)?;
-        let rows = height.rows(self.row_sources);
-        let outer_nulls = reduction_can_return_null_on_empty(name).then(|| {
-            let null_rows = if matches!(name, "std" | "var" | "skew" | "kurtosis" | "corr" | "cov")
-            {
-                // These statistics can also require more than one input row.
-                rows.all()
-            } else {
-                rows.presence.clone()
-            };
-            Provenance::merge([
-                values.outer_null_sources(),
-                null_rows.indirect(Aggregation, "reduction input row count"),
-            ])
-        });
+        let rows = height.operand_rows(self.row_sources);
+        let nullable = reduction_can_return_null_on_empty(name);
+        let null_rows = if !nullable {
+            Provenance::default()
+        } else if matches!(name, "std" | "var" | "skew" | "kurtosis" | "corr" | "cov") {
+            // These statistics can also require more than one input row.
+            rows.all()
+        } else if !self.nonempty_group
+            || height.may_drop_rows
+            || !height.effects.presence.is_empty()
+        {
+            rows.presence.clone()
+        } else {
+            Provenance::default()
+        };
+        let null_rows = Rc::new(null_rows.indirect(Aggregation, "reduction input row count"));
+        let outer_nulls = nullable
+            .then(|| Provenance::merge([values.outer_null_sources(), null_rows.as_ref().clone()]));
         let controls = if counts_duplicates {
             rows.all()
         } else {
@@ -397,7 +471,9 @@ impl<'a> Expressions<'a> {
         };
         let mut value = Self::with_row_count(values, name, controls);
         if let Some(nulls) = outer_nulls {
-            value.outer_non_null = false;
+            if !null_rows.is_empty() {
+                value = value.with_empty_reduction(&null_rows);
+            }
             value.outer_nulls = Some(Rc::new(nulls));
         } else if matches!(
             name,
@@ -408,6 +484,8 @@ impl<'a> Expressions<'a> {
                 | "sum"
                 | "product"
                 | "null_count"
+                | "BooleanFunction.Any"
+                | "BooleanFunction.All"
                 | "BooleanFunction.HasNulls"
                 | "BooleanFunction.IsEmpty"
                 | "BooleanFunction.IsSorted"
@@ -438,7 +516,13 @@ impl<'a> Expressions<'a> {
     ) -> Provenance {
         let mut value = self.get(expr);
         if subtype == Aggregation || description == "gather" {
-            value.outer_nulls = Some(Rc::new(value.outer_null_sources()));
+            value.outer_nulls = Some(Rc::new(value.outer_null_sources().direct(
+                subtype.clone(),
+                description,
+                false,
+            )));
+        }
+        if description == "gather" {
             value.outer_non_null = false;
         }
         value
@@ -465,7 +549,7 @@ impl<'a> Expressions<'a> {
     ) -> Result<Provenance, LineageError> {
         let rows = self
             .projection_height(operands)?
-            .rows(self.row_sources)
+            .operand_rows(self.row_sources)
             .all()
             .without_covered_row_counts(&values)
             .indirect(Filter, description);
@@ -532,7 +616,9 @@ impl<'a> Expressions<'a> {
                 value
             }
             ExprNode::Len => self.row_sources.all().with_non_null_outer(),
-            ExprNode::Alias { expr, .. } => return Ok(Rc::clone(&self.memo[expr])),
+            ExprNode::Alias { expr, .. } => {
+                return Ok(Rc::clone(&self.memo[&(*expr, self.nonempty_group)]));
+            }
             ExprNode::Inferred { expr } => {
                 let mut inferred = self.get(*expr);
                 inferred.inferred = true;
@@ -603,11 +689,21 @@ impl<'a> Expressions<'a> {
                 ("BooleanFunction.IsNull" | "BooleanFunction.IsNotNull", [expr]) => self
                     .get(*expr)
                     .outer_null_sources()
-                    .direct(Transformation, name, false),
+                    .direct(Transformation, name, false)
+                    .with_non_null_outer(),
                 (name, _) if has_distinct_height(name) => {
+                    let multiset_height = self.projection_height(self.distinct_operands(args))?;
+                    // Sorting a scalar can broadcast it to the sort keys' height.
+                    let distinct_height =
+                        if multiset_height.is_fixed() && !multiset_height.has_series_literal {
+                            self.projection_height(args.iter().copied())?
+                        } else {
+                            multiset_height
+                        };
+                    let distinct_rows = distinct_height.operand_rows(self.row_sources);
                     let rows = self
                         .projection_height(args.iter().copied())?
-                        .rows(self.row_sources);
+                        .operand_rows(self.row_sources);
                     let values =
                         self.many(args)
                             .observe_nulls()
@@ -619,8 +715,18 @@ impl<'a> Expressions<'a> {
                             .indirect(Filter, "distinct input rows"),
                     );
                     self.distinct_rows.insert(
-                        id,
-                        distinct.clone().indirect(FilterEffect, "distinct values"),
+                        (id, self.nonempty_group),
+                        Provenance::merge(
+                            self.distinct_operands(args)
+                                .map(|arg| self.get(arg).into_list_value()),
+                        )
+                        .observe_nulls()
+                        .with_control(
+                            &distinct_rows
+                                .presence
+                                .indirect(Filter, "distinct input rows"),
+                        )
+                        .indirect(FilterEffect, "distinct values"),
                     );
                     if matches!(name, "unique" | "unique_stable") {
                         distinct
@@ -644,13 +750,26 @@ impl<'a> Expressions<'a> {
                             ])
                         });
                     let nulls = list_transform_preserves_outer_nulls(name).then(|| {
-                        let non_null = args.iter().all(|&arg| self.get(arg).outer_non_null);
+                        // Null lengths mean “through the end”. A null offset nullifies the list.
+                        let null_args = if name == "ListFunction.Slice" && args.len() == 3 {
+                            &args[..2]
+                        } else {
+                            args
+                        };
+                        let non_null = null_args.iter().all(|&arg| self.get(arg).outer_non_null);
                         let sources = Provenance::merge(
-                            args.iter().map(|&arg| self.get(arg).outer_null_sources()),
+                            null_args
+                                .iter()
+                                .map(|&arg| self.get(arg).outer_null_sources()),
                         );
                         (non_null, sources)
                     });
-                    let mut values = if length.is_some() {
+                    let mut values = if args.len() == 1
+                        && *height == FunctionHeight::Elementwise
+                        && first.file_origin.is_some()
+                    {
+                        first
+                    } else if length.is_some() {
                         Provenance::merge([first, self.many(&args[1..])])
                     } else {
                         self.many(args)
@@ -705,7 +824,9 @@ impl<'a> Expressions<'a> {
                         operand
                             .outer_null_sources()
                             .direct(Aggregation, name, is_masking(name));
-                    let rows = self.projection_height([args[0]])?.rows(self.row_sources);
+                    let rows = self
+                        .projection_height([args[0]])?
+                        .operand_rows(self.row_sources);
                     let controls = if name == "null_count" {
                         rows.all()
                     } else {
@@ -733,7 +854,7 @@ impl<'a> Expressions<'a> {
                 } else if name == "implode" {
                     let height = self.projection_height(args.iter().copied())?;
                     let size = height
-                        .rows(self.row_sources)
+                        .operand_rows(self.row_sources)
                         .all()
                         .indirect(None, "implode list length");
                     let values =
@@ -755,7 +876,11 @@ impl<'a> Expressions<'a> {
                             "first" | "last" | "first_non_null" | "last_non_null" | "item",
                             [expr],
                         ) => self.select_values(*expr, Aggregation, name, Provenance::default()),
-                        _ => self.many(args).direct(Aggregation, name, is_masking(name)),
+                        _ => self.many(args).direct(
+                            Aggregation,
+                            name.strip_suffix("(ignore_nulls=false)").unwrap_or(name),
+                            is_masking(name),
+                        ),
                     }
                     .observe_nulls();
                     let counts_duplicates = !matches!(
@@ -772,6 +897,8 @@ impl<'a> Expressions<'a> {
                             | "last_non_null"
                             | "BooleanFunction.Any"
                             | "BooleanFunction.All"
+                            | "BooleanFunction.Any(ignore_nulls=false)"
+                            | "BooleanFunction.All(ignore_nulls=false)"
                             | "BitwiseFunction.And"
                             | "BitwiseFunction.Or"
                     );
@@ -809,13 +936,24 @@ impl<'a> Expressions<'a> {
                 partition_by,
                 order_by,
                 join_mapping,
+                rolling,
                 ..
             } => {
-                let mut value = self.get(*function);
-                value.outer_non_null = false;
+                let mut value = self.memo[&(*function, !rolling)].as_ref().clone();
+                if *rolling {
+                    value.outer_non_null = false;
+                }
                 let partition = self.many(partition_by).indirect(Window, "window partition");
                 let ordering = self.many(order_by).indirect(Window, "window ordering");
-                let height = &self.window_heights[&id];
+                let height = &self.window_heights[&(id, self.nonempty_group)];
+                if !rolling
+                    && value.is_empty()
+                    && value.outer_non_null
+                    && height.is_fixed()
+                    && !height.has_series_literal
+                {
+                    return Ok(Rc::new(value));
+                }
                 let length = if *join_mapping && (!height.is_fixed() || height.has_series_literal) {
                     let length = height
                         .rows(self.row_sources)

@@ -1173,7 +1173,34 @@ fn horizontal_padding_exposes_height_dependencies_to_null_checks() {
     for name in ["null", "count", "literal"] {
         assert!(deps(&out, name).is_empty());
     }
-    assert_eq!(refs(deps(&out, "member")), member);
+    assert_eq!(refs(deps(&out, "member")), member[1..]);
+}
+
+#[test]
+fn explicit_file_source_uri_strips_query_and_fragment() {
+    let mut graph = plan(
+        [
+            memory(0, &["x"]),
+            PlanNode::Cache {
+                input: 0,
+                cache_id: 2,
+                schema: schema(&["x"]),
+            },
+        ],
+        [],
+    );
+    graph.source_tags.insert(
+        2,
+        SourceTag {
+            name: "s".into(),
+            uri: Some("file:///data/input.parquet?token=demo#v1".into()),
+            namespace: None,
+            destination: None,
+        },
+    );
+    let out = analyze(&graph).unwrap();
+    assert_eq!(out.inputs[0].id.namespace, "file");
+    assert_eq!(refs(deps(&out, "x")), [("/data/input.parquet", "x")]);
 }
 
 #[test]
@@ -1193,6 +1220,11 @@ fn file_scan_delimiters_and_cached_unions_preserve_file_origins() {
     assert_eq!(
         refs(deps(&out, "value")),
         [("/a/a#1.ipc", "value"), ("/a/a?2.ipc", "value")]
+    );
+    let out = analyze(&plan([scan(&[paths[0], "file:///a/a%231.ipc"])], [])).unwrap();
+    assert_eq!(
+        refs(deps(&out, "origin")),
+        [("/a/a#1.ipc", "*"), ("/a/a%231.ipc", "*")]
     );
     let cache = |input| PlanNode::Cache {
         input,
@@ -1226,5 +1258,100 @@ fn file_scan_delimiters_and_cached_unions_preserve_file_origins() {
             refs(deps(&out, "origin")),
             if same_file { &[][..] } else { &expected }
         );
+    }
+}
+
+#[test]
+fn strict_concat_reduces_each_column_over_its_own_rows() {
+    for strict in [true, false] {
+        let out = analyze(&plan(
+            [
+                memory(0, &["x"]),
+                memory(1, &["keep"]),
+                PlanNode::Filter {
+                    input: 1,
+                    predicate: named("keep", 1),
+                    schema: schema(&["keep"]),
+                },
+                PlanNode::HConcat {
+                    inputs: vec![0, 2],
+                    strict,
+                    schema: schema(&["x", "keep"]),
+                },
+                PlanNode::Select {
+                    input: 3,
+                    exprs: vec![named("x", 2), named("len", 3)],
+                    schema: schema(&["x", "len"]),
+                },
+            ],
+            [
+                col("x"),
+                col("keep"),
+                ExprNode::Agg {
+                    name: "null_count".into(),
+                    args: vec![0],
+                },
+                ExprNode::Len,
+            ],
+        ))
+        .unwrap();
+        let mut expected = vec![("dataframe_0", "*"), ("dataframe_0", "x")];
+        if !strict {
+            expected.extend([("dataframe_1", "*"), ("dataframe_1", "keep")]);
+        }
+        assert_eq!(refs(deps(&out, "x")), expected);
+        assert_eq!(
+            refs(deps(&out, "len")),
+            [
+                ("dataframe_0", "*"),
+                ("dataframe_1", "*"),
+                ("dataframe_1", "keep")
+            ]
+        );
+    }
+}
+
+#[test]
+fn union_of_transformed_origins_compares_raw_paths() {
+    for (right, expected) in [
+        ("/a/b.ipc", vec![("/a/a.ipc", "*"), ("/a/b.ipc", "*")]),
+        ("file:///a/a.ipc", vec![("/a/a.ipc", "*")]),
+        ("/a/a.ipc", vec![]),
+    ] {
+        let scan = |path: &str| PlanNode::Scan {
+            paths: vec![path.into()],
+            scan_type: "ipc".into(),
+            schema: schema(&["value", "origin"]),
+            predicate: None,
+            row_index: None,
+            include_file_paths: Some("origin".into()),
+        };
+        let select = |input| PlanNode::Select {
+            input,
+            exprs: vec![named("origin", 1)],
+            schema: schema(&["origin"]),
+        };
+        let out = analyze(&plan(
+            [
+                scan("/a/a.ipc"),
+                scan(right),
+                select(0),
+                select(1),
+                PlanNode::Union {
+                    inputs: vec![2, 3],
+                    schema: schema(&["origin"]),
+                },
+            ],
+            [
+                col("origin"),
+                ExprNode::Function {
+                    name: "StringFunction.Uppercase".into(),
+                    args: vec![0],
+                    height: FunctionHeight::Elementwise,
+                },
+            ],
+        ))
+        .unwrap();
+        assert_eq!(refs(deps(&out, "origin")), expected);
     }
 }

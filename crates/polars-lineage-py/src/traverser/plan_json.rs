@@ -19,6 +19,7 @@ pub(super) struct PlanWriter {
     parser: Parser,
     failed: bool,
     bytes_seen: usize,
+    size_only: bool,
 }
 
 #[pymethods]
@@ -33,8 +34,11 @@ impl PlanWriter {
         if self.bytes_seen > budget {
             self.failed = true;
             return Err(PyValueError::new_err(
-                "Polars plan exceeds the JSON byte budget",
+                "Polars plan exceeds the serialization byte budget",
             ));
+        }
+        if self.size_only {
+            return Ok(data.len());
         }
         if !self.failed {
             self.failed = self.parser.write(data).is_none();
@@ -49,6 +53,13 @@ impl PlanWriter {
 }
 
 impl PlanWriter {
+    pub(super) fn for_size() -> Self {
+        Self {
+            size_only: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn for_ipc() -> Self {
         Self {
             parser: Parser {
@@ -395,7 +406,6 @@ impl Parser {
                         row_index: scan.row_index,
                         include_file_paths: scan.include_file_paths,
                         glob: scan.glob.unwrap_or(true),
-                        expanded: false,
                     });
                 }
             }

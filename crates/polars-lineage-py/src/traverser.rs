@@ -333,10 +333,7 @@ impl<'py> Walker<'_, 'py> {
                 let file_options = node.getattr("file_options")?;
                 let row_index: Option<(String, u32)> = opt_attr(&file_options, "row_index")?;
                 PlanNode::Scan {
-                    paths: attr::<Vec<String>>(node, "paths")?
-                        .into_iter()
-                        .map(scan::literal_scan_path)
-                        .collect(),
+                    paths: attr(node, "paths")?,
                     scan_type: item(&node.getattr("scan_type")?, 0)?,
                     predicate: self.optional_expr(node, "predicate", &schema)?,
                     row_index: row_index.map(|(name, _)| name),

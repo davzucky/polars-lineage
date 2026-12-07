@@ -43,6 +43,11 @@ fn object_storage_preserves_keys_and_azure_container() {
 fn on_disk_and_distributed_files_keep_paths() {
     uri("/a/b.parquet", "file", "/a/b.parquet");
     uri("file:///a/b%20space.parquet", "file", "/a/b space.parquet");
+    uri(
+        "file:///data/input.parquet?token=demo#v1",
+        "file",
+        "/data/input.parquet",
+    );
     uri("a/b.parquet", "file", "a/b.parquet");
     uri("file://server/a/b.parquet", "file://server", "/a/b.parquet");
     uri(

@@ -1,5 +1,6 @@
 import gc
 import json
+import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, tzinfo
@@ -450,3 +451,44 @@ def test_ipc_union_tracks_file_origins_through_cache(
     assert _dependencies(query, "origin") == {(str(path), "*") for path in paths}
     assert json.loads(query.lineage.to_json())["fields"]["origin"]["confidence"] == "exact"
     assert _dependencies(pl.concat([left.cache(), left]), "origin") == set()
+
+
+def test_explicit_file_source_uri_strips_query_and_fragment() -> None:
+    query = pl.LazyFrame({"x": [1]}).lineage.add_source(
+        name="s", uri="file:///data/input.parquet?token=demo#v1"
+    )
+    assert _dependencies(query, "x") == {("/data/input.parquet", "x")}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="backslash is a path separator on Windows")
+@pytest.mark.parametrize("file_format", ["ipc", "parquet"])
+def test_file_uri_glob_preserves_posix_backslashes(
+    tmp_path: Path, file_format: str, validate_event: Any
+) -> None:
+    path = tmp_path / f"a\\b.{file_format}"
+    getattr(pl.DataFrame({"value": [1]}), f"write_{file_format}")(path)
+    scan = getattr(pl, f"scan_{file_format}")
+    query = scan(tmp_path.as_uri() + f"/*.{file_format}")
+    assert query.collect().item() == 1
+    validate_event(query.lineage.extract())
+    assert _dependencies(query, "value") == {(str(path), "value")}
+
+
+@pytest.mark.parametrize("same_file", [False, True])
+def test_union_compares_emitted_origin_strings(
+    tmp_path: Path, same_file: bool, validate_event: Any
+) -> None:
+    a, b = tmp_path / "a.ipc", tmp_path / "b.ipc"
+    for path in (a, b):
+        pl.DataFrame({"value": [1]}).write_ipc(path)
+    left = pl.scan_ipc(a, include_file_paths="origin").cache()
+    right = pl.scan_ipc(a.as_uri() if same_file else b, include_file_paths="origin")
+    upper = pl.col("origin").str.to_uppercase()
+    expected = [str(a), a.as_uri() if same_file else str(b)]
+    for query, origins in (
+        (pl.concat([left.select(upper), right.select(upper)]), [path.upper() for path in expected]),
+        (pl.concat([left, right]), expected),
+    ):
+        assert query.collect()["origin"].to_list() == origins
+        validate_event(query.lineage.extract())
+        assert _dependencies(query, "origin") == {(str(a), "*"), (str(a if same_file else b), "*")}

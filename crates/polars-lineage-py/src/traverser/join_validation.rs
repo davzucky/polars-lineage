@@ -86,7 +86,8 @@ impl Walker<'_, '_> {
         mut visit: impl FnMut(NodeId, &Object<'_>) -> PyResult<()>,
     ) -> PyResult<bool> {
         let mut bytes = 0usize;
-        self.visit_plan_occurrences(self.root, |id, node, inputs| {
+        let mut ipc_enum_bytes = 0usize;
+        let complete = self.visit_plan_occurrences(self.root, |id, node, inputs| {
             match node {
                 Ok(node) => {
                     visit(id, node)?;
@@ -141,8 +142,16 @@ impl Walker<'_, '_> {
                     if error.value(self.nt.py()).str()?.to_str()? != "ipc scan" {
                         return Ok(false);
                     }
-                    // The IPC visitor hides scan options. Its output schema
-                    // contains footer dictionaries that the DSL does not serialize.
+                    // IPC exposes both hive overrides and footer dictionaries as output dtypes.
+                    // The DSL only serializes the former, so measure its size if the budget
+                    // could be exceeded. Stop inspecting dtypes once that is already possible.
+                    if ipc_enum_bytes <= SCAN_BYTE_BUDGET {
+                        let schema = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
+                        charge_enum_dictionaries(
+                            schema.iter().map(|(_, dtype)| dtype),
+                            &mut ipc_enum_bytes,
+                        )?;
+                    }
                 }
                 Err(_) => {}
             }
@@ -185,7 +194,18 @@ impl Walker<'_, '_> {
                 None
             };
             self.charge_exprs(roots, projection_schema.as_ref(), &mut bytes)
-        })
+        })?;
+        if !complete || bytes.saturating_add(ipc_enum_bytes) <= SCAN_BYTE_BUDGET {
+            return Ok(complete);
+        }
+        // Measure the compact, serialized plan with a capped writer. Footer-only
+        // dictionaries add no bytes, and oversized overrides never reach JSON serialization.
+        let writer = Py::new(self.nt.py(), PlanWriter::for_size())?;
+        Ok(self
+            .frame
+            .getattr("_ldf")?
+            .call_method1("serialize_binary", (writer,))
+            .is_ok())
     }
 
     fn charge_exprs(

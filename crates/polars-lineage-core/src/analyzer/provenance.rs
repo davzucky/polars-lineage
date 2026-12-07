@@ -10,6 +10,13 @@ use TransformationType::{Direct, Indirect};
 
 pub(super) type Columns = BTreeMap<String, Provenance>;
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct FileOrigin {
+    raw: String,
+    dataset: DatasetId,
+    transforms: Vec<Transformation>,
+}
+
 // The current masking state is independent of earlier steps on the same path.
 // Paths with the same source, role, and state can share their transformation history.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -24,7 +31,7 @@ pub(super) struct Provenance {
     paths: BTreeMap<Path, BTreeSet<Transformation>>,
     pub inferred: bool,
     // A single-file path is constant until a union combines it with another value.
-    pub file_origin: Option<Rc<DatasetId>>,
+    pub file_origin: Option<Rc<FileOrigin>>,
     pub members: Option<Rc<Columns>>,
     // An opaque choice can contribute to any field, even one introduced later.
     opaque_members: Option<Rc<Self>>,
@@ -71,11 +78,14 @@ impl Provenance {
         }
     }
 
-    pub fn file_paths(datasets: &[DatasetId]) -> Self {
-        let first = &datasets[0];
-        if datasets.iter().all(|id| id == first) {
+    pub fn file_paths(paths: &[String], datasets: &[DatasetId]) -> Self {
+        if paths.iter().all(|path| path == &paths[0]) {
             Self {
-                file_origin: Some(Rc::new(first.clone())),
+                file_origin: Some(Rc::new(FileOrigin {
+                    raw: paths[0].clone(),
+                    dataset: datasets[0].clone(),
+                    transforms: Vec::new(),
+                })),
                 outer_non_null: true,
                 ..Self::default()
             }
@@ -86,7 +96,7 @@ impl Provenance {
         }
     }
 
-    pub fn file_path_source<'a>(datasets: impl IntoIterator<Item = &'a DatasetId>) -> Self {
+    fn file_path_source<'a>(datasets: impl IntoIterator<Item = &'a DatasetId>) -> Self {
         Self::source(
             datasets,
             "*",
@@ -97,6 +107,22 @@ impl Provenance {
                 masking: false,
             },
         )
+    }
+
+    pub fn materialize_file_origin(mut self) -> Self {
+        if let Some(origin) = self.file_origin.take() {
+            let mut source = Self::file_path_source([&origin.dataset]);
+            for step in &origin.transforms {
+                source = source.apply(
+                    step.r#type,
+                    step.subtype.clone(),
+                    &step.description,
+                    step.masking,
+                );
+            }
+            self = self.with_control(&source);
+        }
+        self
     }
 
     pub fn with_source_members(mut self, children: &[FieldSchema]) -> Self {
@@ -400,6 +426,20 @@ impl Provenance {
     }
 
     pub fn with_padding(mut self, control: &Rc<Self>) -> Self {
+        self.pad_members(control);
+        self.with_nullability(control)
+    }
+
+    pub fn with_empty_reduction(mut self, control: &Rc<Self>) -> Self {
+        self.pad_members(control);
+        self.outer_non_null = false;
+        self.list_length = self
+            .list_length
+            .map(|length| Rc::new(length.as_ref().clone().with_control(control)));
+        self
+    }
+
+    fn pad_members(&mut self, control: &Rc<Self>) {
         if let Some(fields) = self.members.take() {
             self.members = Some(Rc::new(
                 fields
@@ -408,7 +448,6 @@ impl Provenance {
                     .collect(),
             ));
         }
-        self.with_nullability(control)
     }
 
     pub fn with_non_null_outer(mut self) -> Self {
@@ -496,8 +535,10 @@ impl Provenance {
         let length = self.list_length.take();
         let outer_nulls = self.outer_nulls.take();
         let outer_non_null = self.outer_non_null;
+        let file_origin = self.file_origin.take();
         let mut value = Self::merge([self, control.clone()]);
         value.outer_non_null = outer_non_null;
+        value.file_origin = file_origin;
         value.members = members.map(|fields| {
             Rc::new(
                 fields
@@ -524,7 +565,18 @@ impl Provenance {
     ) -> Self {
         self.members = None;
         self.opaque_members = None;
-        self.file_origin = None;
+        if let Some(origin) = &mut self.file_origin {
+            if kind == Direct {
+                Rc::make_mut(origin).transforms.push(Transformation {
+                    r#type: kind,
+                    subtype: subtype.clone(),
+                    description: description.into(),
+                    masking,
+                });
+            } else {
+                self.file_origin = None;
+            }
+        }
         self.list_length = None;
         self.outer_nulls = None;
         self.outer_non_null = false;

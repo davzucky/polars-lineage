@@ -222,6 +222,7 @@ fn window_retains_aggregation_and_attaches_controls_to_its_field() {
             order_by: vec![2],
             explode_mapping: false,
             join_mapping: false,
+            rolling: false,
         },
     ]);
     let deps = deps(&out, "out");
@@ -242,6 +243,7 @@ fn a_window_on_a_plain_column_is_a_transformation() {
             order_by: vec![],
             explode_mapping: false,
             join_mapping: false,
+            rolling: false,
         },
     ]);
     let dep = &deps(&out, "out")[0];
@@ -448,6 +450,7 @@ fn window_height_distinguishes_distinct_counts_from_runs() {
                         order_by: vec![if order_on_exploded { 3 } else { 2 }],
                         explode_mapping: true,
                         join_mapping: false,
+                        rolling: false,
                     },
                     ExprNode::Len,
                 ],
@@ -554,7 +557,7 @@ fn ordered_distinct_window_height_depends_on_the_operand_multiset() {
         (
             ExprNode::SortBy {
                 expr: 0,
-                by: vec![0],
+                by: vec![8],
             },
             false,
         ),
@@ -570,7 +573,7 @@ fn ordered_distinct_window_height_depends_on_the_operand_multiset() {
         for join in [false, true] {
             let out = analyze(&plan(
                 [
-                    memory(0, &["x", "g", "o"]),
+                    memory(0, &["x", "g", "o", "b"]),
                     PlanNode::Select {
                         input: 0,
                         exprs: vec![named("window", 5)],
@@ -598,6 +601,7 @@ fn ordered_distinct_window_height_depends_on_the_operand_multiset() {
                         order_by: vec![2],
                         explode_mapping: !join,
                         join_mapping: join,
+                        rolling: false,
                     },
                     col("window"),
                     if join {
@@ -609,6 +613,7 @@ fn ordered_distinct_window_height_depends_on_the_operand_multiset() {
                     } else {
                         ExprNode::Len
                     },
+                    col("b"),
                 ],
             ))
             .unwrap();
@@ -684,4 +689,195 @@ fn list_null_checks_use_list_nullability_and_scalar_input_presence() {
     assert!(deps(&out, "count").is_empty());
     assert!(deps(&out, "sorted").is_empty());
     assert_eq!(refs(deps(&out, "nullable")), [("dataframe_0", "items")]);
+}
+
+#[test]
+fn scalar_reductions_keep_operand_and_empty_input_nullability() {
+    let function = |name: &str, args| ExprNode::Function {
+        name: name.into(),
+        args,
+        height: FunctionHeight::Elementwise,
+    };
+    let agg = |name: &str, arg| ExprNode::Agg {
+        name: name.into(),
+        args: vec![arg],
+    };
+    let out = analyze(&plan(
+        [
+            memory(0, &["x"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![
+                    named("size", 5),
+                    named("member", 8),
+                    named("member_null", 9),
+                    named("x_null", 11),
+                    named("any", 13),
+                    named("all", 15),
+                    named("any_kleene", 17),
+                    named("all_kleene", 19),
+                ],
+                schema: schema(&[
+                    "size",
+                    "member",
+                    "member_null",
+                    "x_null",
+                    "any",
+                    "all",
+                    "any_kleene",
+                    "all_kleene",
+                ]),
+            },
+        ],
+        [
+            col("x"),
+            literal(),
+            ExprNode::Struct {
+                fields: vec![named("x", 0), named("c", 1)],
+            },
+            ExprNode::ConcatList {
+                args: vec![0],
+                length_args: vec![],
+            },
+            agg("first", 3),
+            function("ListFunction.Length", vec![4]),
+            agg("first", 2),
+            col("x"),
+            ExprNode::StructField {
+                expr: 6,
+                name: "c".into(),
+            },
+            function("BooleanFunction.IsNull", vec![8]),
+            agg("first", 7),
+            function("BooleanFunction.IsNull", vec![10]),
+            agg("BooleanFunction.Any", 7),
+            function("BooleanFunction.IsNull", vec![12]),
+            agg("BooleanFunction.All", 7),
+            function("BooleanFunction.IsNull", vec![14]),
+            agg("BooleanFunction.Any(ignore_nulls=false)", 7),
+            function("BooleanFunction.IsNull", vec![16]),
+            agg("BooleanFunction.All(ignore_nulls=false)", 7),
+            function("BooleanFunction.IsNull", vec![18]),
+        ],
+    ))
+    .unwrap();
+
+    for name in ["size", "member", "member_null"] {
+        assert_eq!(refs(deps(&out, name)), [("dataframe_0", "*")]);
+        assert!(has(&deps(&out, name)[0], Indirect, Aggregation));
+    }
+    for name in ["any", "all"] {
+        assert!(deps(&out, name).is_empty());
+    }
+    for name in ["x_null", "any_kleene", "all_kleene"] {
+        let operand = deps(&out, name)
+            .iter()
+            .find(|dep| dep.field == "x")
+            .unwrap();
+        assert!(has(operand, Direct, Aggregation));
+        if name != "x_null" {
+            assert_eq!(refs(deps(&out, name)), [("dataframe_0", "x")]);
+        }
+    }
+}
+
+#[test]
+fn group_and_window_reductions_distinguish_nonempty_groups_from_filtered_operands() {
+    let first = |expr| ExprNode::Agg {
+        name: "first".into(),
+        args: vec![expr],
+    };
+    let is_null = |expr| ExprNode::Function {
+        name: "BooleanFunction.IsNull".into(),
+        args: vec![expr],
+        height: FunctionHeight::Elementwise,
+    };
+    let window = |function| ExprNode::Window {
+        function,
+        partition_by: vec![1],
+        order_by: vec![],
+        explode_mapping: false,
+        join_mapping: false,
+        rolling: false,
+    };
+    for grouped in [true, false] {
+        let schema = schema(&["plain", "filtered"]);
+        let node = if grouped {
+            PlanNode::GroupBy {
+                input: 0,
+                kind: GroupKind::Keys,
+                keys: vec![named("g", 1)],
+                aggs: vec![named("plain", 5), named("filtered", 8)],
+                schema: [super::schema(&["g"]), schema].concat(),
+            }
+        } else {
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("plain", 9), named("filtered", 10)],
+                schema,
+            }
+        };
+        let out = analyze(&plan(
+            [memory(0, &["x", "g", "keep"]), node],
+            [
+                col("x"),
+                col("g"),
+                col("keep"),
+                ExprNode::ConcatList {
+                    args: vec![0],
+                    length_args: vec![],
+                },
+                first(3),
+                is_null(4),
+                ExprNode::Filter { input: 3, by: 2 },
+                first(6),
+                is_null(7),
+                window(5),
+                window(8),
+            ],
+        ))
+        .unwrap();
+        assert!(deps(&out, "plain").is_empty());
+        assert!(deps(&out, "filtered").iter().any(|dep| dep.field == "keep"));
+    }
+}
+
+#[test]
+fn list_slice_length_does_not_nullify_the_outer_list() {
+    for (bound, args) in [("length", vec![3, 2, 1]), ("offset", vec![3, 1, 2])] {
+        for (op, expected) in [
+            (
+                "BooleanFunction.IsNull",
+                if bound == "length" { &[][..] } else { &["b"] },
+            ),
+            ("ListFunction.Length", &["b"][..]),
+        ] {
+            let out = expressions([
+                col("a"),
+                col("b"),
+                literal(),
+                ExprNode::ConcatList {
+                    args: vec![0],
+                    length_args: vec![],
+                },
+                ExprNode::Function {
+                    name: "ListFunction.Slice".into(),
+                    args: args.clone(),
+                    height: FunctionHeight::Elementwise,
+                },
+                ExprNode::Function {
+                    name: op.into(),
+                    args: vec![4],
+                    height: FunctionHeight::Elementwise,
+                },
+            ]);
+            assert_eq!(
+                deps(&out, "out")
+                    .iter()
+                    .map(|dep| dep.field.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
 }

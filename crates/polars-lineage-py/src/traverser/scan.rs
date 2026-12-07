@@ -18,7 +18,6 @@ pub(super) struct IpcScan {
     pub row_index: Option<String>,
     pub include_file_paths: Option<String>,
     pub glob: bool,
-    pub expanded: bool,
 }
 
 impl IpcScan {
@@ -43,18 +42,18 @@ fn is_cloud_uri(path: &str) -> bool {
         .is_some_and(|(scheme, _)| !scheme.eq_ignore_ascii_case("file"))
 }
 
-pub(super) fn literal_scan_path(path: String) -> String {
-    // Expanded file URLs already contain the literal filename. Preserve a
-    // literal percent through the core's file URL decoding.
+fn decoded_ipc_path(path: &str) -> String {
+    // Polars turns file URIs with percent escapes into plain local paths.
     if path
         .split_once("://")
-        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
-        && path.contains('%')
+        .is_some_and(|(scheme, rest)| scheme.eq_ignore_ascii_case("file") && rest.contains('%'))
     {
-        path.replace('%', "%25")
-    } else {
-        path
+        let dataset = parse_dataset_uri(Some(path), path, None);
+        if dataset.namespace == "file" {
+            return dataset.name;
+        }
     }
+    path.to_owned()
 }
 
 fn expand_local_paths(py: Python<'_>, scan: &IpcScan) -> PyResult<Vec<String>> {
@@ -173,18 +172,23 @@ impl<'py> Walker<'_, 'py> {
         let Ok(Some(mut serialized)) = self.serialized_ipc_scans() else {
             return Ok(BTreeMap::new());
         };
-        if ids.len() == serialized.len()
-            && !serialized
-                .iter()
-                .any(|scan| scan.has_glob_pattern() || scan.has_local_directory())
-        {
-            return Ok(ids.into_iter().zip(serialized).collect());
-        }
+        let mut align = ids.len() != serialized.len();
         for scan in &mut serialized {
-            if (scan.glob && scan.has_glob_pattern()) || scan.has_local_directory() {
+            let pattern = scan.has_glob_pattern();
+            let directory = scan.has_local_directory();
+            align |= pattern || directory;
+            if (scan.glob && pattern) || directory {
                 scan.paths = expand_local_paths(py, scan)?;
-                scan.expanded = true;
+            } else {
+                scan.paths = scan
+                    .paths
+                    .iter()
+                    .map(|path| decoded_ipc_path(path))
+                    .collect();
             }
+        }
+        if !align {
+            return Ok(ids.into_iter().zip(serialized).collect());
         }
 
         let plan: String = unoptimized_ldf(self.frame)?
@@ -332,18 +336,10 @@ fn align_ipc_scans(
         if first.row_index.as_deref() != description.row_index {
             return None;
         }
-        let mut literal_paths = Vec::new();
         let mut paths = Vec::new();
         let mut next = &first;
         loop {
             paths.extend(next.paths.iter().cloned());
-            literal_paths.extend(next.paths.iter().cloned().map(|path| {
-                if next.expanded {
-                    literal_scan_path(path)
-                } else {
-                    path
-                }
-            }));
             if let Some(count) = description.count {
                 if paths.first()?.as_str() != description.display || paths.len() > count {
                     return None;
@@ -368,11 +364,10 @@ fn align_ipc_scans(
             }
         }
         aligned.push(IpcScan {
-            paths: literal_paths,
+            paths,
             row_index: first.row_index,
             include_file_paths: first.include_file_paths,
             glob: first.glob,
-            expanded: false,
         });
     }
     // Only use serialized metadata if the entire sequence agrees with the IR,
@@ -397,7 +392,6 @@ mod tests {
                 row_index: None,
                 include_file_paths: None,
                 glob: true,
-                expanded: false,
             };
             assert!(scan.has_local_directory());
         }
