@@ -104,6 +104,11 @@ struct ListElement {
 
 type ExactDtypes = Vec<BTreeSet<ExactDtype>>;
 
+struct ListAggregation {
+    exact: ExactDtypes,
+    broadcast_height: Option<Provenance>,
+}
+
 struct WindowBody {
     height: ProjectionHeight,
     value: Provenance,
@@ -194,7 +199,7 @@ pub(super) struct Expressions<'a> {
     nonempty_group: bool,
     window_heights: BTreeMap<ScopedExpr, ProjectionHeight>,
     window_rows: BTreeMap<ScopedExpr, Rc<RowSources>>,
-    list_agg_dtypes: BTreeMap<ScopedExpr, ExactDtypes>,
+    list_aggregations: BTreeMap<ScopedExpr, ListAggregation>,
     struct_rows: BTreeMap<ScopedExpr, StructRows>,
     distinct_rows: BTreeMap<ScopedExpr, (Provenance, bool)>,
     memo: BTreeMap<ScopedExpr, Rc<Provenance>>,
@@ -244,7 +249,7 @@ impl<'a> Expressions<'a> {
             nonempty_group: false,
             window_heights: BTreeMap::new(),
             window_rows: BTreeMap::new(),
-            list_agg_dtypes: BTreeMap::new(),
+            list_aggregations: BTreeMap::new(),
             struct_rows: BTreeMap::new(),
             distinct_rows: BTreeMap::new(),
             memo: BTreeMap::new(),
@@ -566,17 +571,13 @@ impl<'a> Expressions<'a> {
             } else if let Some((parent, remaining, expr, function)) = parents.pop() {
                 let inner = std::mem::replace(self, parent);
                 if let ExprNode::ListAgg { input, .. } = *self.expression(expr)? {
-                    let (value, collects) = inner.list_agg_result(function, self.get(input))?;
+                    let (value, aggregation) = inner.list_agg_result(function, self.get(input))?;
                     let key = (expr, self.nonempty_group);
-                    let mut exact = inner.exact_dtypes(function, 0);
-                    if collects && !exact.is_empty() {
-                        exact.insert(0, BTreeSet::from([ExactDtype::Ordered]));
-                    }
-                    self.list_agg_dtypes.insert(key, exact);
+                    self.list_aggregations.insert(key, aggregation);
                     self.memo.insert(key, Rc::new(value));
                 } else {
                     let body = inner.window_body(function, true)?;
-                    self.list_agg_dtypes.extend(inner.list_agg_dtypes);
+                    self.list_aggregations.extend(inner.list_aggregations);
                     self.record_value(expr, Some(body))?;
                 }
                 active_scopes.remove(&expr);
@@ -632,48 +633,132 @@ impl<'a> Expressions<'a> {
         &self,
         function: ExprId,
         receiver: Provenance,
-    ) -> Result<(Provenance, bool), LineageError> {
+    ) -> Result<(Provenance, ListAggregation), LineageError> {
         let height = self.projection_height([function])?;
-        let mut value = self.get(function);
+        let broadcasts = height.is_fixed()
+            && !height.has_series_literal
+            && self.literal_list_broadcast(function)?;
+        let uncertain = matches!(self.unaliased(function)?, ExprNode::Opaque { .. });
         let collects = !height.is_fixed() || height.has_series_literal;
+        let mut value = self.get(function);
+        let broadcast_height = (broadcasts || uncertain).then(|| {
+            let mut rows =
+                Provenance::merge([receiver.list_length(), receiver.outer_null_sources()])
+                    .observe_nulls()
+                    .without_row_order();
+            // An unrecovered body can still change the number of emitted rows.
+            if uncertain {
+                rows = rows.with_control(&value);
+            }
+            rows.indirect(None, "list aggregation broadcast row count")
+        });
+        let mut exact = self.exact_dtypes(function, 0);
         if collects {
-            let rows = height.operand_rows(&self.row_sources);
+            let rows = self.ordered_body_rows(function, &height)?;
             let order = Provenance::merge(
                 std::iter::once(rows.ordering.clone())
                     .chain(value.row_order.take().as_deref().cloned()),
             );
             value.list_order.insert(0, Rc::new(order));
             value = value.with_list_length(Some(rows.all()));
+            if !exact.is_empty() {
+                exact.insert(0, BTreeSet::from([ExactDtype::Ordered]));
+            }
         }
         let mut nulls = receiver.outer_null_sources().without_row_order();
-        if matches!(self.unaliased(function)?, ExprNode::Len) {
-            nulls = nulls.direct(Aggregation, "len", true);
-        } else {
-            let length = self
-                .row_sources
-                .all()
-                .indirect(None, "list aggregation input length");
-            value = value.with_control(&length);
+        let mut reduction = function;
+        while let ExprNode::Cast { expr, .. } = self.unaliased(reduction)? {
+            reduction = *expr;
         }
-        value.outer_non_null &= receiver.outer_non_null;
+        if matches!(self.unaliased(reduction)?, ExprNode::Len)
+            || self.is_element_len(self.unaliased(reduction)?)?
+        {
+            nulls = nulls.direct(Aggregation, "len", true);
+        }
+        if collects && !value.inferred {
+            value.outer_non_null = receiver.outer_non_null;
+            value.outer_nulls = Some(Rc::new(nulls.clone()));
+        } else {
+            // Polars can emit a null placeholder when broadcasting over a null list.
+            value.outer_non_null &= receiver.outer_non_null;
+        }
         value = value.with_control(&nulls);
         value.row_order = receiver.row_order;
-        Ok((value, collects))
+        Ok((
+            value,
+            ListAggregation {
+                exact,
+                broadcast_height,
+            },
+        ))
+    }
+
+    fn is_element_len(&self, expr: &ExprNode) -> Result<bool, LineageError> {
+        if let ExprNode::Agg { name, args } = expr {
+            if let [arg] = args.as_slice() {
+                return Ok(name == "len" && matches!(self.unaliased(*arg)?, ExprNode::Element));
+            }
+        }
+        Ok(false)
+    }
+
+    // Polars broadcasts literal expressions that stay elementwise. A reduction
+    // of a literal still runs once per list, including on empty lists.
+    fn literal_list_broadcast(&self, function: ExprId) -> Result<bool, LineageError> {
+        let mut pending = vec![function];
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let expr = self.expression(id)?;
+            if matches!(
+                expr,
+                ExprNode::Literal {
+                    is_series: false,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            let children = self.children(id)?;
+            if children.is_empty() || !Self::is_elementwise(expr) {
+                return Ok(false);
+            }
+            pending.extend(children);
+        }
+        Ok(true)
+    }
+
+    fn ordered_body_rows(
+        &self,
+        function: ExprId,
+        height: &ProjectionHeight,
+    ) -> Result<RowSources, LineageError> {
+        let mut rows = height.operand_rows(&self.row_sources);
+        let root = self.unaliased_id(function)?;
+        if !height.order_sensitive && self.is_canonical_self_sort(self.expression(root)?) {
+            if let Some(scope) = &self.sort_rows[&(root, self.nonempty_group)].rows {
+                rows.ordering = scope.ordering.clone();
+                return Ok(rows);
+            }
+        }
+        if !height.preserves_input_height() && !self.frame_order_independent(&[function])? {
+            // Variable-height results can still emit elements in input order.
+            rows.add_ordering(self.row_sources.ordering.clone());
+        }
+        Ok(rows)
+    }
+
+    fn is_canonical_self_sort(&self, expr: &ExprNode) -> bool {
+        matches!(expr, ExprNode::Sort { expr } if self.has_exact_dtype(*expr, 0, ExactDtype::ScalarOrder))
     }
 
     fn window_body(&self, function: ExprId, ordered: bool) -> Result<WindowBody, LineageError> {
         let height = self.projection_height([function])?;
-        let ordered_rows = if ordered {
-            let mut rows = height.operand_rows(&self.row_sources);
-            if !height.preserves_input_height() && !self.frame_order_independent(&[function])? {
-                // Distinct values and other variable-height results can
-                // still emit elements in the input's order.
-                rows.add_ordering(self.row_sources.ordering.clone());
-            }
-            Some(rows)
-        } else {
-            None
-        };
+        let ordered_rows = ordered
+            .then(|| self.ordered_body_rows(function, &height))
+            .transpose()?;
         Ok(WindowBody {
             uses_order: height.order_sensitive || self.uses_row_order(function)?,
             has_known_permutation: self.window_body_has_known_permutation(function)?,
@@ -707,25 +792,13 @@ impl<'a> Expressions<'a> {
                     height.inherits_input = true;
                     height.uses_frame_rows = true;
                 }
-                ListAgg { input, function } => {
+                ListAgg { input, .. } => {
                     pending.push(*input);
-                    if matches!(
-                        self.unaliased(*function)?,
-                        Literal {
-                            is_series: false,
-                            ..
-                        }
-                    ) {
-                        // Polars broadcasts a scalar literal over the elements
-                        // of all lists and returns the resulting flat series.
+                    if let Some(rows) =
+                        &self.list_aggregations[&(id, self.nonempty_group)].broadcast_height
+                    {
                         height.may_drop_rows = true;
-                        presence.push(
-                            self.get(*input)
-                                .list_length()
-                                .observe_nulls()
-                                .without_row_order()
-                                .indirect(None, "literal list aggregation row count"),
-                        );
+                        presence.push(rows.clone());
                     }
                 }
                 Column(name) => {
@@ -1095,9 +1168,9 @@ impl<'a> Expressions<'a> {
                     }) => {}
                 Some(ListAgg { .. })
                     if self
-                        .list_agg_dtypes
+                        .list_aggregations
                         .get(&(id, grouped))
-                        .and_then(|exact| exact.get(depth))
+                        .and_then(|aggregation| aggregation.exact.get(depth))
                         .is_some_and(|kinds| kinds.contains(&kind)) => {}
                 Some(Column(name)) => {
                     if !self.schema.iter().any(|field| {
@@ -1209,7 +1282,11 @@ impl<'a> Expressions<'a> {
                         _ if list_preserves_element_order_dependency(name) => {
                             (args[0], depth, kind)
                         }
-                        _ if matches!(name.as_str(), "drop_nulls" | "drop_nans") => {
+                        _ if matches!(
+                            name.as_str(),
+                            "drop_nulls" | "drop_nans" | "reverse" | "unique" | "unique_stable"
+                        ) =>
+                        {
                             (args[0], depth, kind)
                         }
                         _ if matches!(name.as_str(), "fill_null" | "coalesce") => {
@@ -1763,13 +1840,15 @@ impl<'a> Expressions<'a> {
             .ok_or(LineageError::MissingExpression(id))
     }
 
-    pub(super) fn unaliased(&self, mut id: ExprId) -> Result<&'a ExprNode, LineageError> {
-        loop {
-            match self.expression(id)? {
-                ExprNode::Alias { expr, .. } => id = *expr,
-                node => return Ok(node),
-            }
+    fn unaliased_id(&self, mut id: ExprId) -> Result<ExprId, LineageError> {
+        while let ExprNode::Alias { expr, .. } = self.expression(id)? {
+            id = *expr;
         }
+        Ok(id)
+    }
+
+    pub(super) fn unaliased(&self, id: ExprId) -> Result<&'a ExprNode, LineageError> {
+        self.expression(self.unaliased_id(id)?)
     }
 
     fn children(&self, id: ExprId) -> Result<Vec<ExprId>, LineageError> {
@@ -1847,14 +1926,16 @@ impl<'a> Expressions<'a> {
                 value.outer_non_null = *non_null;
                 value
             }
-            ExprNode::Len => {
-                let count = self.row_sources.all().with_non_null_outer();
-                if self.element.is_some() {
-                    count.direct(Aggregation, "len", true)
-                } else {
-                    count
-                }
+            ExprNode::Len | ExprNode::Agg { .. }
+                if self.element.is_some()
+                    && (matches!(expr, ExprNode::Len) || self.is_element_len(expr)?) =>
+            {
+                self.row_sources
+                    .all()
+                    .direct(Aggregation, "len", true)
+                    .with_non_null_outer()
             }
+            ExprNode::Len => self.row_sources.all().with_non_null_outer(),
             ExprNode::Alias { expr, .. } => {
                 return Ok(Rc::clone(&self.memo[&(*expr, self.nonempty_group)]));
             }
@@ -2500,6 +2581,25 @@ impl<'a> Expressions<'a> {
                 let mut rows = None;
                 if !height.is_fixed() || height.has_series_literal {
                     let mut scope = height.operand_rows(&self.row_sources);
+                    let canonical = self.is_canonical_self_sort(self.expression(id)?)
+                        && self
+                            .row_sources
+                            .epochs
+                            .keys()
+                            .any(|epoch| matches!(epoch, OrderEpoch::ScopedInput(..)));
+                    // A receiver formed by combining operands can use their order
+                    // to change its values before the sort ever sees them.
+                    let replaces_permutation = canonical
+                        && match self.unaliased(*expr)? {
+                            ExprNode::Function { name, args, .. }
+                                if matches!(name.as_str(), "reverse" | "unique_stable") =>
+                            {
+                                args.first()
+                                    .is_some_and(|&arg| self.get(arg).row_order.is_none())
+                            }
+                            ExprNode::SortBy { expr, .. } => self.get(*expr).row_order.is_none(),
+                            _ => false,
+                        };
                     if !scope.cartesian_sides.is_empty() {
                         scope.clear_cartesian_sides();
                         scope
@@ -2508,7 +2608,13 @@ impl<'a> Expressions<'a> {
                     }
                     let order = if by.is_empty() {
                         // Sorting by value can change alignment even without an explicit key.
-                        self.get(*expr).into_list_value().indirect(Sort, name)
+                        let key = self.get(*expr).into_list_value();
+                        let key = if replaces_permutation {
+                            key.without_row_order()
+                        } else {
+                            key
+                        };
+                        key.indirect(Sort, name)
                     } else {
                         self.many(by).indirect(Sort, name)
                     };
@@ -2534,16 +2640,13 @@ impl<'a> Expressions<'a> {
                         ),
                     );
                     scope.epochs.insert(epoch, positional_order);
-                    if by.is_empty()
-                        && self.has_exact_dtype(*expr, 0, ExactDtype::ScalarOrder)
-                        && scope
-                            .epochs
-                            .keys()
-                            .any(|epoch| matches!(epoch, OrderEpoch::ScopedInput(..)))
-                    {
+                    if canonical {
                         // Equal scalar values have the same representation.
                         // Keep the input epochs for pairing with unsorted rows.
                         scope.ordering = order.clone();
+                        if replaces_permutation {
+                            values.row_order = None;
+                        }
                     } else {
                         scope.add_ordering(order.clone());
                     }
@@ -2669,7 +2772,15 @@ impl<'a> Expressions<'a> {
                         .into_iter()
                         .chain(result.row_order.take().as_deref().cloned()),
                 );
-                result = result.with_control(&order);
+                if matches!(expr, ExprNode::Function { name, args, .. }
+                    if matches!(name.as_str(), "reverse" | "unique_stable")
+                        && args.first().is_some_and(|&arg| self.has_exact_dtype(arg, 0, ExactDtype::ScalarOrder)))
+                {
+                    // Input order changes the sequence of canonical values.
+                    result.row_order = Some(Rc::new(order));
+                } else {
+                    result = result.with_control(&order);
+                }
             }
         }
         if let ExprNode::Agg { .. } = expr {

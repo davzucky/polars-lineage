@@ -3356,6 +3356,200 @@ fn joined_window_list_positions_follow_changing_height_and_exact_sorts() {
 }
 
 #[test]
+fn joined_window_sort_canonicalizes_distinct_values_only_for_exact_scalars() {
+    for (dtype, observes_order) in [
+        ("Int64", false),
+        ("Float64", true),
+        ("List(Int64)", true),
+        ("Unknown", true),
+    ] {
+        let mut source = memory(0, &["x", "g", "w"]);
+        let PlanNode::DataFrameScan { schema: fields, .. } = &mut source else {
+            unreachable!()
+        };
+        fields[0].dtype = dtype.into();
+        let result = analyze(&plan(
+            [
+                source,
+                PlanNode::Select {
+                    input: 0,
+                    exprs: vec![named("out", 6)],
+                    schema: schema(&["out"]),
+                },
+            ],
+            [
+                col("x"),
+                col("g"),
+                col("w"),
+                ExprNode::Function {
+                    name: "unique_stable".into(),
+                    args: vec![0],
+                    height: FunctionHeight::Changing,
+                    options: None,
+                },
+                ExprNode::Sort { expr: 3 },
+                ExprNode::Window {
+                    function: 4,
+                    partition_by: vec![1],
+                    order_by: vec![2],
+                    order_options: Some(WindowOrderOptions::default()),
+                    explode_mapping: false,
+                    join_mapping: true,
+                    rolling: false,
+                },
+                ExprNode::Function {
+                    name: "ListFunction.First".into(),
+                    args: vec![5],
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                },
+            ],
+        ))
+        .unwrap();
+        let fields = refs(deps(&result, "out"));
+        assert_eq!(
+            fields.contains(&("dataframe_0", "w")),
+            observes_order,
+            "{dtype}"
+        );
+    }
+}
+
+#[test]
+fn collected_list_aggregation_tracks_length_and_first_independently() {
+    for (name, height, length_uses_values) in [
+        ("reverse", FunctionHeight::Preserving, false),
+        ("unique_stable", FunctionHeight::Changing, true),
+        ("drop_nulls", FunctionHeight::Changing, true),
+    ] {
+        let result = analyze(&plan(
+            [
+                memory(0, &["x", "g", "w"]),
+                PlanNode::Select {
+                    input: 0,
+                    exprs: vec![named("size", 7), named("first", 8)],
+                    schema: schema(&["size", "first"]),
+                },
+            ],
+            [
+                col("x"),
+                col("g"),
+                col("w"),
+                ExprNode::Window {
+                    function: 0,
+                    partition_by: vec![1],
+                    order_by: vec![2],
+                    order_options: Some(WindowOrderOptions::default()),
+                    explode_mapping: false,
+                    join_mapping: true,
+                    rolling: false,
+                },
+                ExprNode::Element,
+                ExprNode::Function {
+                    name: name.into(),
+                    args: vec![4],
+                    height,
+                    options: None,
+                },
+                ExprNode::ListAgg {
+                    input: 3,
+                    function: 5,
+                },
+                ExprNode::Function {
+                    name: "ListFunction.Length".into(),
+                    args: vec![6],
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                },
+                ExprNode::Function {
+                    name: "ListFunction.First".into(),
+                    args: vec![6],
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                },
+            ],
+        ))
+        .unwrap();
+        let mut length = vec![("dataframe_0", "*"), ("dataframe_0", "g")];
+        if length_uses_values {
+            length.push(("dataframe_0", "x"));
+        }
+        assert_eq!(refs(deps(&result, "size")), length, "{name}");
+        assert_eq!(result.fields["size"].confidence, Confidence::Exact);
+        assert_eq!(
+            refs(deps(&result, "first")),
+            [
+                ("dataframe_0", "*"),
+                ("dataframe_0", "g"),
+                ("dataframe_0", "w"),
+                ("dataframe_0", "x")
+            ],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn literal_list_aggregation_changes_projection_height_only_when_broadcast() {
+    for (body, expected) in [
+        (
+            ExprNode::Function {
+                name: "abs".into(),
+                args: vec![3],
+                height: FunctionHeight::Elementwise,
+                options: None,
+            },
+            vec![("dataframe_0", "*"), ("dataframe_0", "b")],
+        ),
+        (
+            ExprNode::Agg {
+                name: "first".into(),
+                args: vec![3],
+            },
+            vec![("dataframe_0", "*")],
+        ),
+    ] {
+        let result = analyze(&plan(
+            [
+                memory(0, &["a", "b"]),
+                PlanNode::Select {
+                    input: 0,
+                    exprs: vec![named("v", 5)],
+                    schema: schema(&["v"]),
+                },
+                PlanNode::Select {
+                    input: 1,
+                    exprs: vec![named("out", 6)],
+                    schema: schema(&["out"]),
+                },
+            ],
+            [
+                col("a"),
+                col("b"),
+                ExprNode::Window {
+                    function: 0,
+                    partition_by: vec![1],
+                    order_by: vec![],
+                    order_options: None,
+                    join_mapping: true,
+                    explode_mapping: false,
+                    rolling: false,
+                },
+                literal(),
+                body,
+                ExprNode::ListAgg {
+                    input: 2,
+                    function: 4,
+                },
+                ExprNode::Len,
+            ],
+        ))
+        .unwrap();
+        assert_eq!(refs(deps(&result, "out")), expected);
+    }
+}
+
+#[test]
 fn literal_list_aggregation_observes_list_cardinality() {
     let result = expressions([
         col("a"),
@@ -3433,28 +3627,34 @@ fn unparsed_list_slice_bound_can_observe_elements_and_their_order() {
 
 #[test]
 fn list_lengths_mask_original_values() {
-    for expr in [
-        ExprNode::ListAgg {
-            input: 0,
-            function: 1,
+    for body in [
+        ExprNode::Len,
+        ExprNode::Agg {
+            name: "len".into(),
+            args: vec![1],
         },
-        ExprNode::Function {
-            name: "ListFunction.Length".into(),
-            args: vec![0],
-            height: FunctionHeight::Elementwise,
-            options: None,
+        ExprNode::Cast {
+            expr: 2,
+            dtype: "Int64".into(),
+            options: Some(0),
         },
     ] {
-        let result = expressions([col("a"), ExprNode::Len, expr]);
+        let result = expressions([
+            col("a"),
+            ExprNode::Element,
+            ExprNode::Len,
+            body,
+            ExprNode::ListAgg {
+                input: 0,
+                function: 3,
+            },
+        ]);
         let deps = deps(&result, "out");
         assert_eq!(refs(deps), [("dataframe_0", "a")]);
-        let [step] = deps[0].transformations.as_slice() else {
-            panic!("expected one length aggregation");
-        };
-        assert_eq!(
-            (step.r#type, &step.subtype, step.masking),
-            (Direct, &Some(Aggregation), true)
-        );
+        assert!(deps[0].transformations.iter().any(|step| {
+            (step.r#type, &step.subtype, step.masking) == (Direct, &Some(Aggregation), true)
+        }));
+        assert!(deps[0].transformations.iter().all(|step| step.masking));
     }
 }
 
@@ -3464,6 +3664,7 @@ fn inline_exact_list_aggregation_and_string_parsing_ignore_window_order() {
         ("List(Int64)", "min", false),
         ("List(Float64)", "min", true),
         ("List(Int64)", "mean", true),
+        ("List(String)", "min", false),
         ("String", "StringFunction.ToInteger", false),
     ] {
         let mut source = memory(0, &["x", "g", "w"]);
@@ -3481,7 +3682,7 @@ fn inline_exact_list_aggregation_and_string_parsing_ignore_window_order() {
         } else {
             ExprNode::ListAgg {
                 input: 0,
-                function: 5,
+                function: 6,
             }
         };
         let result = analyze(&plan(
@@ -3489,7 +3690,7 @@ fn inline_exact_list_aggregation_and_string_parsing_ignore_window_order() {
                 source,
                 PlanNode::Select {
                     input: 0,
-                    exprs: vec![named("out", 8)],
+                    exprs: vec![named("out", 9)],
                     schema: super::schema(&["out"]),
                 },
             ],
@@ -3499,17 +3700,23 @@ fn inline_exact_list_aggregation_and_string_parsing_ignore_window_order() {
                 col("w"),
                 literal(),
                 ExprNode::Element,
+                ExprNode::Function {
+                    name: "StringFunction.ToInteger".into(),
+                    args: vec![4, 3],
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                },
                 ExprNode::Agg {
                     name: body.into(),
-                    args: vec![4],
+                    args: vec![if dtype == "List(String)" { 5 } else { 4 }],
                 },
                 operand,
                 ExprNode::Agg {
                     name: "sum".into(),
-                    args: vec![6],
+                    args: vec![7],
                 },
                 ExprNode::Window {
-                    function: 7,
+                    function: 8,
                     partition_by: vec![1],
                     order_by: vec![2],
                     order_options: Some(WindowOrderOptions::default()),
@@ -3531,14 +3738,48 @@ fn inline_exact_list_aggregation_and_string_parsing_ignore_window_order() {
 }
 
 #[test]
+fn list_statistics_aggregate_values_and_observe_element_order() {
+    for name in ["skew", "kurtosis", "entropy"] {
+        let result = expressions([
+            col("a"),
+            col("b"),
+            col("c"),
+            ExprNode::Window {
+                function: 0,
+                partition_by: vec![1],
+                order_by: vec![2],
+                order_options: Some(WindowOrderOptions::default()),
+                explode_mapping: false,
+                join_mapping: true,
+                rolling: false,
+            },
+            ExprNode::Element,
+            ExprNode::Agg {
+                name: name.into(),
+                args: vec![4],
+            },
+            ExprNode::ListAgg {
+                input: 3,
+                function: 5,
+            },
+        ]);
+        let fields = deps(&result, "out");
+        let input = fields.iter().find(|dep| dep.field == "a").unwrap();
+        assert!(has(input, Direct, Aggregation), "{name}");
+        assert!(refs(fields).contains(&("dataframe_0", "c")), "{name}");
+    }
+}
+
+#[test]
 fn positional_window_after_sort_observes_order_for_ties_and_row_mapping() {
-    for (dtype, by_key, scalar, observes_order) in [
-        ("Int64", false, true, false),
-        ("Float64", false, true, true),
-        ("Unknown", false, true, true),
-        ("List(Int64)", false, true, true),
-        ("Int64", true, true, true),
-        ("Int64", false, false, true),
+    for (dtype, by_key, stable, scalar, observes_order) in [
+        ("Int64", false, false, true, false),
+        ("Float64", false, false, true, true),
+        ("Unknown", false, false, true, true),
+        ("List(Int64)", false, false, true, true),
+        ("Int64", true, true, true, true),
+        ("Int64", true, false, true, true),
+        ("Int64", false, false, false, true),
     ] {
         let mut source = memory(0, &["x", "g", "w", "y"]);
         let PlanNode::DataFrameScan { schema, .. } = &mut source else {
@@ -3549,7 +3790,7 @@ fn positional_window_after_sort_observes_order_for_ties_and_row_mapping() {
             ExprNode::SortBy {
                 expr: 0,
                 by: vec![3],
-                stable: Some(StableSortOptions {
+                stable: stable.then_some(StableSortOptions {
                     descending: vec![false],
                     nulls_last: vec![false],
                 }),

@@ -1347,11 +1347,22 @@ fn recover_builtin(
             }
         }
         let open = open?;
+        if open == 0 {
+            return recover_builtin(
+                display.get(1..)?.strip_suffix(')')?,
+                scope,
+                nodes,
+                depth + 1,
+                requires_list,
+            );
+        }
         let (receiver, method) = display[..open].rsplit_once('.')?;
         let arguments = display[open + 1..].strip_suffix(')')?;
         let (receiver, namespace) = receiver
             .rsplit_once('.')
-            .filter(|(_, suffix)| matches!(*suffix, "bin" | "cat" | "list" | "arr" | "array"))
+            .filter(|(_, suffix)| {
+                matches!(*suffix, "bin" | "cat" | "str" | "list" | "arr" | "array")
+            })
             .map_or((receiver, ""), |(receiver, namespace)| {
                 (receiver, namespace)
             });
@@ -1380,20 +1391,55 @@ fn recover_builtin(
             (
                 "",
                 "implode" | "first" | "last" | "min" | "max" | "sum" | "mean" | "median"
-                | "product" | "count" | "len" | "null_count" | "n_unique" | "arg_min" | "arg_max",
+                | "product" | "count" | "len" | "null_count" | "n_unique" | "approx_n_unique"
+                | "arg_min" | "arg_max" | "nan_min" | "nan_max" | "std" | "var" | "skew"
+                | "kurtosis" | "entropy" | "has_nulls",
                 "",
             ) => ExprNode::Agg {
-                name: method.into(),
-                args: vec![expr],
-            },
-            ("", "any_ignore_nulls" | "all_ignore_nulls" | "any" | "all", "") => ExprNode::Agg {
-                name: if method.starts_with("any") {
-                    "BooleanFunction.Any"
+                name: if method == "has_nulls" {
+                    "BooleanFunction.HasNulls"
                 } else {
-                    "BooleanFunction.All"
+                    method
                 }
                 .into(),
                 args: vec![expr],
+            },
+            ("", "quantile", arguments) => {
+                let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                let [quantile] = parts.as_slice() else {
+                    return None;
+                };
+                if !rest.is_empty() {
+                    return None;
+                }
+                ExprNode::Agg {
+                    name: method.into(),
+                    args: vec![expr, positional_arg(quantile)],
+                }
+            }
+            ("", "any_ignore_nulls" | "all_ignore_nulls" | "any" | "all", "") => ExprNode::Agg {
+                name: match method {
+                    "any_ignore_nulls" => "BooleanFunction.Any",
+                    "all_ignore_nulls" => "BooleanFunction.All",
+                    "any" => "BooleanFunction.Any(ignore_nulls=false)",
+                    _ => "BooleanFunction.All(ignore_nulls=false)",
+                }
+                .into(),
+                args: vec![expr],
+            },
+            (
+                "",
+                "abs" | "reverse" | "unique" | "unique_stable" | "drop_nulls" | "drop_nans",
+                "",
+            ) => ExprNode::Function {
+                name: method.into(),
+                args: vec![expr],
+                height: match method {
+                    "abs" => FunctionHeight::Elementwise,
+                    "reverse" => FunctionHeight::Preserving,
+                    _ => FunctionHeight::Changing,
+                },
+                options: None,
             },
             ("", "sort", "asc" | "desc") => ExprNode::Sort { expr },
             ("", "filter", predicate) => ExprNode::Filter {
@@ -1534,7 +1580,15 @@ fn recover_builtin(
                     height: FunctionHeight::Elementwise,
                 }
             }
-            ("bin" | "cat", _, arguments) => {
+            ("bin" | "cat" | "str", _, arguments) => {
+                let name = match (namespace, method) {
+                    ("str", "to_integer") => "StringFunction.ToInteger".into(),
+                    ("str", "contains") => "StringFunction.Contains".into(),
+                    ("str", "to_uppercase") => "StringFunction.Uppercase".into(),
+                    ("str", "to_lowercase") => "StringFunction.Lowercase".into(),
+                    ("str", _) => return None,
+                    _ => format!("{namespace}.{method}"),
+                };
                 let mut args = vec![expr];
                 if !arguments.is_empty() {
                     let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
@@ -1547,7 +1601,7 @@ fn recover_builtin(
                 }
                 ExprNode::Function {
                     options: None,
-                    name: format!("{namespace}.{method}"),
+                    name,
                     args,
                     height: FunctionHeight::Elementwise,
                 }
@@ -1561,15 +1615,14 @@ fn recover_builtin(
 }
 
 fn displayed_binary(display: &str) -> Option<(&str, &str, &str)> {
-    let inner = display.strip_prefix('(')?.strip_suffix(')')?;
     let mut nesting = 0usize;
     let mut binary = None;
-    for (index, ch) in punctuation(inner) {
+    for (index, ch) in punctuation(display) {
         match ch {
             '(' | '[' | '{' => nesting += 1,
             ')' | ']' | '}' => nesting = nesting.checked_sub(1)?,
             ' ' if nesting == 0 && binary.is_none() => {
-                let Some((op, right)) = inner[index + 1..].split_once(' ') else {
+                let Some((op, right)) = display[index + 1..].split_once(' ') else {
                     continue;
                 };
                 let op = match op {
@@ -1587,7 +1640,7 @@ fn displayed_binary(display: &str) -> Option<(&str, &str, &str)> {
                     "<=" => "LtEq",
                     _ => continue,
                 };
-                binary = Some((&inner[..index], op, right));
+                binary = Some((&display[..index], op, right));
             }
             _ => {}
         }
