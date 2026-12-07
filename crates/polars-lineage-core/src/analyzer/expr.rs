@@ -13,6 +13,7 @@ pub(super) struct ProjectionHeight {
     inherits_input: bool,
     inherits_presence: bool,
     may_drop_rows: bool,
+    order_sensitive: bool,
     has_series_literal: bool,
     pub effects: RowSources,
     // These controls are already reported on the projected value.
@@ -139,6 +140,7 @@ impl<'a> Expressions<'a> {
                     explode_mapping,
                     ..
                 } => {
+                    height.order_sensitive = true;
                     if *explode_mapping {
                         presence.push(self.many(partition_by).indirect(
                             crate::model::TransformationSubtype::Window,
@@ -154,7 +156,7 @@ impl<'a> Expressions<'a> {
                         }
                         presence.push(inner.effects.all());
                         value_controls.push(inner.value_controls.clone());
-                        if !inner.is_fixed() {
+                        if inner.order_sensitive {
                             presence.push(self.many(order_by).indirect(
                                 crate::model::TransformationSubtype::Window,
                                 "window ordering",
@@ -170,6 +172,7 @@ impl<'a> Expressions<'a> {
                     preserves_rows,
                 } => {
                     pending.push(*expr);
+                    height.order_sensitive |= !self.permutation_equivariant([*expr])?;
                     let operand = self
                         .get(*expr)
                         .list_length()
@@ -185,6 +188,7 @@ impl<'a> Expressions<'a> {
                 Gather { idx, .. } => {
                     pending.push(*idx);
                     height.may_drop_rows = true;
+                    height.order_sensitive |= !self.permutation_equivariant([*idx])?;
                 }
                 SortBy { expr, by } => {
                     pending.push(*expr);
@@ -194,11 +198,13 @@ impl<'a> Expressions<'a> {
                     pending.push(*expr);
                     pending.extend(by);
                     height.may_drop_rows = true;
+                    height.order_sensitive |= !self.permutation_equivariant([*k])?;
                     presence.push(self.get(*k).indirect(FilterEffect, "top k limit"));
                 }
                 Filter { input, by } => {
                     pending.extend([*input, *by]);
                     height.may_drop_rows = true;
+                    height.order_sensitive |= !self.permutation_equivariant([*input, *by])?;
                     value_controls.push(self.get(*by).indirect(FilterEffect, "filter predicate"));
                 }
                 Slice {
@@ -208,6 +214,7 @@ impl<'a> Expressions<'a> {
                 } => {
                     pending.push(*input);
                     height.may_drop_rows = true;
+                    height.order_sensitive |= !self.permutation_equivariant([*offset, *length])?;
                     value_controls.push(
                         self.many(&[*offset, *length])
                             .indirect(FilterEffect, "slice bounds"),
@@ -215,6 +222,7 @@ impl<'a> Expressions<'a> {
                 }
                 Function { name, args, .. } if name == "extend_constant" && args.len() == 3 => {
                     pending.push(args[0]);
+                    height.order_sensitive |= !self.permutation_equivariant([args[2]])?;
                     presence.push(
                         self.get(args[2])
                             .indirect(FilterEffect, "extend_constant count"),
@@ -224,7 +232,9 @@ impl<'a> Expressions<'a> {
                     pending.push(args[0]);
                     height.may_drop_rows = true;
                 }
-                Function { name, .. } if has_distinct_height(name) => {
+                Function { name, args, .. } if has_distinct_height(name) => {
+                    height.order_sensitive |=
+                        !self.permutation_equivariant(args.iter().copied())?;
                     presence.push(self.distinct_rows[&id].clone());
                 }
                 Function {
@@ -242,6 +252,9 @@ impl<'a> Expressions<'a> {
                         FunctionHeight::Elementwise | FunctionHeight::Preserving
                     ) {
                         height.may_drop_rows = true;
+                        height.order_sensitive |=
+                            !matches!(name.as_str(), "drop_nulls" | "drop_nans" | "mode")
+                                || !self.permutation_equivariant(args.iter().copied())?;
                         let controls = match (name.as_str(), args.as_slice()) {
                             ("repeat" | "RangeFunction.LinearSpace", [.., count]) => {
                                 self.get(*count)
@@ -252,10 +265,12 @@ impl<'a> Expressions<'a> {
                             controls.indirect(FilterEffect, &format!("{name} row cardinality")),
                         );
                     }
+                    height.order_sensitive |= name == "rle_id";
                 }
                 Opaque { .. } => {
                     height.inherits_input = true;
                     height.may_drop_rows = true;
+                    height.order_sensitive = true;
                     value_controls.push(
                         self.get(id)
                             .indirect(FilterEffect, "opaque expression row cardinality"),
@@ -282,7 +297,11 @@ impl<'a> Expressions<'a> {
 
     // Call after evaluating the predicate or keys in a fresh expression scope.
     pub fn evaluated_elementwise(&self) -> bool {
-        self.memo.keys().all(|id| match &self.arena[id] {
+        self.memo.keys().all(|&id| self.is_elementwise(id))
+    }
+
+    fn is_elementwise(&self, id: ExprId) -> bool {
+        match &self.arena[&id] {
             ExprNode::Column(_)
             | ExprNode::Literal { .. }
             | ExprNode::Alias { .. }
@@ -295,7 +314,35 @@ impl<'a> Expressions<'a> {
             | ExprNode::ConcatList { .. } => true,
             ExprNode::Function { height, .. } => *height == FunctionHeight::Elementwise,
             _ => false,
-        })
+        }
+    }
+
+    // Pointwise operands reorder with the input rows. Position-dependent values,
+    // including fixed series literals, can change a filter or distinct count.
+    fn permutation_equivariant(
+        &self,
+        roots: impl IntoIterator<Item = ExprId>,
+    ) -> Result<bool, LineageError> {
+        let mut pending: Vec<_> = roots.into_iter().collect();
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            if !self.is_elementwise(id)
+                || matches!(
+                    self.arena[&id],
+                    ExprNode::Literal {
+                        is_series: true,
+                        ..
+                    }
+                )
+            {
+                return Ok(false);
+            }
+            pending.extend(self.children(id)?);
+        }
+        Ok(true)
     }
 
     fn get(&self, id: ExprId) -> Provenance {
@@ -483,6 +530,11 @@ impl<'a> Expressions<'a> {
                 .direct(Transformation, "ListFunction.Concat", false)
                 .with_list_length(Some(length));
                 value.outer_non_null = length_args.iter().all(|arg| self.get(*arg).outer_non_null);
+                value.outer_nulls = Some(Rc::new(Provenance::merge(
+                    length_args
+                        .iter()
+                        .map(|&arg| self.get(arg).outer_null_sources()),
+                )));
                 value
             }
             ExprNode::Function { name, args, height } => match (name.as_str(), args.as_slice()) {
@@ -500,17 +552,10 @@ impl<'a> Expressions<'a> {
                         .with_value_nullability()
                         .transform_struct(name)
                 }
-                ("BooleanFunction.IsNull" | "BooleanFunction.IsNotNull", [expr]) => {
-                    let value = self.get(*expr);
-                    if value.outer_non_null {
-                        Provenance::default()
-                    } else {
-                        value
-                            .list_length()
-                            .observe_nulls()
-                            .direct(Transformation, name, false)
-                    }
-                }
+                ("BooleanFunction.IsNull" | "BooleanFunction.IsNotNull", [expr]) => self
+                    .get(*expr)
+                    .outer_null_sources()
+                    .direct(Transformation, name, false),
                 (name, _) if has_distinct_height(name) => {
                     let rows = self
                         .projection_height(args.iter().copied())?
@@ -589,6 +634,33 @@ impl<'a> Expressions<'a> {
             ExprNode::StructField { expr, name } => self
                 .get(*expr)
                 .struct_field(name, &format!("StructFunction.FieldByName({name})")),
+            ExprNode::Agg { name, args }
+                if matches!(name.as_str(), "null_count" | "BooleanFunction.HasNulls")
+                    && args.len() == 1 =>
+            {
+                let operand = self.get(args[0]);
+                if operand.outer_non_null {
+                    Provenance::default()
+                } else {
+                    let values =
+                        operand
+                            .outer_null_sources()
+                            .direct(Aggregation, name, is_masking(name));
+                    let rows = self.projection_height([args[0]])?.rows(self.row_sources);
+                    let controls = if name == "null_count" {
+                        rows.all()
+                    } else {
+                        rows.presence
+                    };
+                    let controls = if operand.outer_nulls.is_some() {
+                        // These sources already supply the outer null mask for each row.
+                        controls.without_covered_row_counts(&values)
+                    } else {
+                        controls
+                    };
+                    Self::with_row_count(values, name, controls)
+                }
+            }
             ExprNode::Agg { name, args } => {
                 if matches!(name.as_str(), "len" | "BooleanFunction.IsEmpty") {
                     self.with_operand_height(
@@ -597,12 +669,6 @@ impl<'a> Expressions<'a> {
                         args.iter().copied(),
                         name == "len",
                     )?
-                } else if matches!(name.as_str(), "null_count" | "BooleanFunction.HasNulls")
-                    && args
-                        .first()
-                        .is_some_and(|&arg| self.get(arg).outer_non_null)
-                {
-                    Provenance::default()
                 } else if name == "implode" {
                     let height = self.projection_height(args.iter().copied())?;
                     let size = height
@@ -624,10 +690,6 @@ impl<'a> Expressions<'a> {
                         args
                     };
                     let values = match (name.as_str(), args.as_slice()) {
-                        ("null_count" | "BooleanFunction.HasNulls", [expr]) => self
-                            .get(*expr)
-                            .list_length()
-                            .direct(Aggregation, name, is_masking(name)),
                         (
                             "first" | "last" | "first_non_null" | "last_non_null" | "item",
                             [expr],
@@ -649,7 +711,6 @@ impl<'a> Expressions<'a> {
                             | "last_non_null"
                             | "BooleanFunction.Any"
                             | "BooleanFunction.All"
-                            | "BooleanFunction.HasNulls"
                             | "BitwiseFunction.And"
                             | "BitwiseFunction.Or"
                     );

@@ -1145,7 +1145,8 @@ def test_function_arguments_that_broadcast_supply_height(
     query = frame.select(expr).select(pl.len())
     assert query.collect().item() == 3
     assert {step[0] for step in _steps(_validated_facet(query, validate_event), "len")} == {
-        "*", "items"
+        "*",
+        "items",
     }
 
 
@@ -1186,20 +1187,27 @@ def test_order_sensitive_keys_keep_explode_multiplicity(
         )
         u = pl.col("u")
         frame = frame.with_columns(u=pl.lit(2))
-        key = getattr(u, method)(2 if method == "rolling_sum" else 1) if method in {
-            "rolling_sum", "shift"
-        } else getattr(u, method)()
+        key = (
+            getattr(u, method)(2 if method == "rolling_sum" else 1)
+            if method in {"rolling_sum", "shift"}
+            else getattr(u, method)()
+        )
         if window:
             grouped = frame.select(u.first().over(key, mapping_strategy="explode"))
         else:
             grouped = frame.with_columns(k=key).group_by("k").agg()
         query = grouped.select(pl.len())
-        expected = 2 if method in {"rolling_sum", "shift"} else size + 1 if method.startswith(
-            "cum_"
-        ) else 1
+        expected = (
+            2
+            if method in {"rolling_sum", "shift"}
+            else size + 1
+            if method.startswith("cum_")
+            else 1
+        )
         assert query.collect().item() == expected
         assert {step[0] for step in _steps(_validated_facet(query, validate_event), "len")} == {
-            "*", "items"
+            "*",
+            "items",
         }
 
 
@@ -1501,9 +1509,7 @@ def test_join_count_depends_on_matches_between_fixed_height_inputs(
         deps = facet["fields"]["len"]["inputFields"]
         assert {(dep["name"], dep["field"]) for dep in deps} == {("left", "k"), ("right", "k")}
         assert {
-            (step["type"], step["subtype"])
-            for dep in deps
-            for step in dep["transformations"]
+            (step["type"], step["subtype"]) for dep in deps for step in dep["transformations"]
         } == {("INDIRECT", "JOIN")}
 
 
@@ -1760,9 +1766,7 @@ def test_coalesced_ipc_union_recovers_each_serialized_path(
     }
 
 
-def test_ipc_scan_stays_opaque_next_to_unsized_buffers(
-    tmp_path: Path, validate_event: Any
-) -> None:
+def test_ipc_scan_stays_opaque_next_to_unsized_buffers(tmp_path: Path, validate_event: Any) -> None:
     path = tmp_path / "orders\n2026.ipc"
     pl.DataFrame({"k": [1], "amount": [2]}).write_ipc(path)
     buffers = [pl.DataFrame({"k": [1]}).write_ipc(None).getvalue()] * 2
@@ -1895,7 +1899,17 @@ def test_large_shared_ipc_stays_opaque_without_serialization(
 
 @pytest.mark.parametrize(
     "placement",
-    ["column", "nested", "cast", "predicate_cast", "literal", "scan", "scan_cast", "categorical"],
+    [
+        "column",
+        "nested",
+        "cast",
+        "predicate_cast",
+        "literal",
+        "scan",
+        "scan_cast",
+        "select_cast",
+        "categorical",
+    ],
 )
 def test_join_preflight_charges_dictionary_labels(
     placement: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validate_event: Any
@@ -1918,15 +1932,16 @@ def test_join_preflight_charges_dictionary_labels(
     elif placement == "literal":
         label = pl.Series("label", ["label0"], dtype=enum)
         right = frame.lazy().select("k", label=pl.lit(label).is_not_null())
-    elif placement in {"scan", "scan_cast"}:
+    elif placement in {"scan", "scan_cast", "select_cast"}:
         path = tmp_path / "enum.parquet"
         frame = frame.cast({"label": enum})
         frame.write_parquet(path)
-        right = (
-            pl.scan_parquet(path, schema=dict(frame.schema))
-            if placement == "scan"
-            else pl.scan_parquet(path).with_columns(pl.col("label").cast(enum))
-        )
+        if placement == "scan":
+            right = pl.scan_parquet(path, schema=dict(frame.schema))
+        elif placement == "scan_cast":
+            right = pl.scan_parquet(path).with_columns(pl.col("label").cast(enum))
+        else:
+            right = pl.scan_parquet(path).select("k", pl.col("label").cast(enum))
     else:
         labels = pl.Series("label", ["x" * 300_000], dtype=pl.Categorical)
         assert labels.estimated_size() < 16
@@ -2311,7 +2326,9 @@ def test_ipc_glob_recovers_expanded_paths_and_generated_column(
     assert query.collect()["origin"].to_list() == list(map(str, paths))
     facet = _validated_facet(query, validate_event)
     assert {dep["name"] for dep in facet["fields"]["k"]["inputFields"]} == set(map(str, paths))
-    assert facet["fields"]["origin"]["inputFields"] == []
+    assert {(dep["name"], dep["field"]) for dep in facet["fields"]["origin"]["inputFields"]} == (
+        {(str(path), "*") for path in paths} if glob else set()
+    )
 
 
 @pytest.mark.parametrize("payload", ["string", "bytes", "series", "enum_casts", "enum_literals"])
@@ -2385,9 +2402,11 @@ def test_distinct_window_height_uses_partition_and_row_presence(
 
 def test_concat_list_separates_outer_shape_from_joined_array_values(validate_event: Any) -> None:
     left = pl.LazyFrame({"k": [1]}).lineage.add_source(name="left")
-    right = pl.LazyFrame(
-        {"k": [2], "a": [[1, 2]]}, schema_overrides={"a": pl.Array(pl.Int64, 2)}
-    ).lineage.add_source(name="right").select(pl.col("k", "a").first())
+    right = (
+        pl.LazyFrame({"k": [2], "a": [[1, 2]]}, schema_overrides={"a": pl.Array(pl.Int64, 2)})
+        .lineage.add_source(name="right")
+        .select(pl.col("k", "a").first())
+    )
     values = left.join(right, on="k", how="left", validate="m:1").select(
         pl.concat_list("a", "a").alias("a")
     )
@@ -2435,3 +2454,202 @@ def test_first_of_non_null_struct_can_return_null(validate_event: Any) -> None:
     query = values.select(pl.col("s").first().is_null())
     assert query.collect().item() is True
     assert "x" in {step[0] for step in _steps(_validated_facet(query, validate_event), "s")}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_unpivot_keeps_opaque_struct_sources_for_later_fields(
+    reverse: bool, validate_event: Any
+) -> None:
+    on = ["a", "b", "c"]
+    if reverse:
+        on.reverse()
+    query = (
+        pl.LazyFrame({"k": [1], "x": [100], "y": [7]})
+        .select(
+            a=pl.struct("k"),
+            b=pl.struct(k=pl.lit(2), extra="x").cast(pl.Struct({"k": pl.Int64, "extra": pl.Int64})),
+            c=pl.struct(k=pl.lit(3), extra="y"),
+        )
+        .unpivot(on=on)
+        .select(pl.col("value").struct.field("extra"))
+    )
+    assert query.collect()["extra"].to_list() == ([7, 100, None] if reverse else [None, 100, 7])
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "extra")} == {
+        "x",
+        "y",
+    }
+    assert json.loads(query.lineage.to_json())["fields"]["extra"]["confidence"] == "inferred"
+
+
+@pytest.mark.parametrize("keep", [[True, False], [True, True]])
+def test_hconcat_null_padding_tracks_input_heights(keep: list[bool], validate_event: Any) -> None:
+    left = pl.LazyFrame({"left": [1, 2]}).lineage.add_source(name="left")
+    right = (
+        pl.LazyFrame({"x": [10, 20], "keep": keep})
+        .lineage.add_source(name="right")
+        .filter("keep")
+        .select(s=pl.struct("x"), literal=pl.lit(7))
+    )
+    values = pl.concat([left, right], how="horizontal_extend")
+    s = pl.col("s")
+    checks = values.select(
+        struct_count=s.null_count(),
+        member_count=s.struct.field("x").null_count(),
+        literal_count=pl.col("literal").null_count(),
+        has_nulls=s.has_nulls(),
+    )
+    missing = int(not keep[1])
+    assert checks.collect().row(0) == (missing, missing, missing, bool(missing))
+    mask = values.select(
+        null=s.is_null(),
+        valid=s.is_not_null(),
+        filled=s.fill_null(pl.struct(x=pl.lit(9, dtype=pl.Int64))),
+    )
+    assert mask.collect().row(-1) == (bool(missing), not missing, {"x": 9 if missing else 20})
+    for query, names in [
+        (checks, ("struct_count", "member_count", "literal_count", "has_nulls")),
+        (mask, ("null", "valid", "filled")),
+    ]:
+        facet = _validated_facet(query, validate_event)
+        for name in names:
+            fields = {(dep["name"], dep["field"]) for dep in facet["fields"][name]["inputFields"]}
+            assert {("left", "*"), ("right", "*"), ("right", "keep")} <= fields
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_join_preflight_charges_each_enum_column(
+    nested: bool, monkeypatch: pytest.MonkeyPatch, validate_event: Any
+) -> None:
+    enum = pl.Enum([f"label{i}" for i in range(6_000)])
+    labels = (
+        pl.Series(
+            [{"values": [["label0"]]}], dtype=pl.Struct({"values": pl.List(pl.Array(enum, 1))})
+        )
+        if nested
+        else pl.Series(["label0"], dtype=enum)
+    )
+    frame = pl.DataFrame({"k": [1], **{name: labels for name in "abcd"}})
+    query = (
+        pl.LazyFrame({"k": [1]})
+        .join(frame.lazy(), on="k", how="left", validate="m:1")
+        .select(pl.len())
+    )
+    calls = 0
+
+    def serialize_json(_ldf: Any, _writer: Any) -> None:
+        nonlocal calls
+        calls += 1
+        pytest.fail("repeated Enum dictionaries reached serialization")
+
+    monkeypatch.setattr(type(query._ldf), "serialize_json", serialize_json)
+    _validated_facet(query, validate_event)
+    assert calls == 0
+
+
+@pytest.mark.parametrize("explode_input", [False, True])
+@pytest.mark.parametrize("operation", ["unique", "rle"])
+def test_ordered_window_height_tracks_order_only_for_order_sensitive_counts(
+    explode_input: bool, operation: str, validate_event: Any
+) -> None:
+    frame = pl.LazyFrame(
+        {"x": [1, 2, 1], "g": [0, 0, 0], "o": [1, 2, 3], "items": [[0, 1], [0], [0]]}
+    )
+    order = pl.col("o")
+    if explode_input:
+        frame = frame.explode("items", empty_as_null=True, keep_nulls=True)
+        order = order.cum_sum()
+    if operation == "unique":
+        value = pl.col("x").unique(maintain_order=True)
+    else:
+        value = pl.col("x").rle()
+    window = frame.select(value.over("g", order_by=order, mapping_strategy="explode"))
+    query = window.select(pl.len())
+    assert query.collect().item() == (2 if operation == "unique" else 3)
+    fields = {step[0] for step in _steps(_validated_facet(query, validate_event), "len")}
+    expected = {"*", "g", "x"}
+    if operation == "rle":
+        expected.add("o")
+        if explode_input:
+            expected.add("items")
+    assert fields == expected
+    assert "o" in {step[0] for step in _steps(_validated_facet(window, validate_event), "x")}
+
+
+@pytest.mark.parametrize("keep", [[True, False, False], [True, True, True]])
+def test_concat_list_null_checks_ignore_imploded_length(
+    keep: list[bool], validate_event: Any
+) -> None:
+    frame = pl.LazyFrame(
+        {"items": [None, [], []], "y": [1, 2, 3], "keep": keep},
+        schema_overrides={"items": pl.List(pl.Int64)},
+    )
+    values = frame.select(v=pl.concat_list("items", pl.col("y").filter("keep").implode()))
+    v = pl.col("v")
+    query = values.select(
+        null=v.is_null(),
+        valid=v.is_not_null(),
+        count=v.null_count(),
+        any_null=v.has_nulls(),
+        length=v.list.len(),
+    )
+    assert query.collect().row(0) == (True, False, 1, True, None)
+    assert query.collect().row(1) == (False, True, 1, True, sum(keep))
+    facet = _validated_facet(query, validate_event)
+    for name in ("null", "valid", "count", "any_null"):
+        assert {step[0] for step in _steps(facet, name)} == {"items"}
+    assert {step[0] for step in _steps(facet, "length")} == {"*", "items", "keep"}
+    exploded = values.explode("v")
+    assert exploded.collect().height == 1 + 2 * sum(keep)
+    assert {step[0] for step in _steps(_validated_facet(exploded, validate_event), "v")} == {
+        "*",
+        "items",
+        "keep",
+        "y",
+    }
+
+
+def test_join_stream_caps_cast_when_select_has_no_id_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validate_event: Any
+) -> None:
+    enum = pl.Enum([f"label{i}" for i in range(70_000)])
+    path = tmp_path / "enum.parquet"
+    pl.DataFrame({"k": [1], "label": pl.Series(["label0"], dtype=enum)}).write_parquet(path)
+    right = pl.scan_parquet(path).select(pl.col("label").cast(enum), "k")
+    query = (
+        pl.LazyFrame({"k": [1]}).join(right, on="k", how="left", validate="m:1").select(pl.len())
+    )
+    serialize = type(query._ldf).serialize_json
+    accepted = 0
+
+    def serialize_json(ldf: Any, writer: Any) -> None:
+        class MeasuredWriter:
+            def write(self, data: bytes) -> int:
+                nonlocal accepted
+                size: int = writer.write(data)
+                accepted += size
+                return size
+
+        serialize(ldf, MeasuredWriter())
+
+    monkeypatch.setattr(type(query._ldf), "serialize_json", serialize_json)
+    assert json.loads(query.lineage.to_json())["fields"]["len"]["confidence"] == "inferred"
+    assert 0 < accepted <= 256 * 1024
+    _validated_facet(query, validate_event)
+
+
+@pytest.mark.parametrize(("order", "expected"), [([1, 2, 3], 2), ([2, 1, 3], 3)])
+def test_ordered_window_tracks_cumulative_filter_height(
+    order: list[int], expected: int, validate_event: Any
+) -> None:
+    frame = pl.LazyFrame({"x": [1, 5, 1], "g": [0, 0, 0], "o": order})
+    x = pl.col("x")
+    query = frame.select(
+        x.filter(x.cum_sum() > 3).over("g", order_by="o", mapping_strategy="explode")
+    ).select(pl.len())
+    assert query.collect().item() == expected
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "len")} == {
+        "*",
+        "g",
+        "o",
+        "x",
+    }

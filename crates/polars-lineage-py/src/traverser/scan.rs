@@ -1,8 +1,10 @@
 use std::collections::{hash_map::Entry, BTreeMap, HashMap};
+use std::path::Path;
 
 use pyo3::exceptions::PyNotImplementedError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use url::Url;
 
 use super::{
     plan_json::PlanWriter, unoptimized_ldf, FieldSchema, NodeId, PendingNode, PlanNode, Walker,
@@ -22,13 +24,29 @@ impl IpcScan {
     fn has_glob_pattern(&self) -> bool {
         self.paths.iter().any(|path| path.contains(['*', '?', '[']))
     }
+
+    fn has_local_directory(&self) -> bool {
+        self.paths.iter().any(|path| match path.split_once("://") {
+            None => Path::new(path).is_dir(),
+            Some((scheme, _)) if scheme.eq_ignore_ascii_case("file") => Url::parse(path)
+                .ok()
+                .and_then(|uri| uri.to_file_path().ok())
+                .is_some_and(|path| path.is_dir()),
+            Some(_) => false,
+        })
+    }
 }
 
-fn expand_local_paths(py: Python<'_>, paths: &[String]) -> PyResult<Vec<String>> {
+fn is_cloud_uri(path: &str) -> bool {
+    path.split_once("://")
+        .is_some_and(|(scheme, _)| !scheme.eq_ignore_ascii_case("file"))
+}
+
+fn expand_local_paths(py: Python<'_>, scan: &IpcScan) -> PyResult<Vec<String>> {
     // The IPC visitor hides its paths and the formatter can truncate them or
     // include literal commas. A schema-only CSV scan uses the same Polars
     // path expansion and exposes the ordered paths without parsing IPC data.
-    if paths.iter().any(|path| path.contains("://")) {
+    if scan.paths.iter().any(|path| is_cloud_uri(path)) {
         return Err(PyNotImplementedError::new_err("cloud IPC glob"));
     }
     let polars = py.import("polars")?;
@@ -36,9 +54,10 @@ fn expand_local_paths(py: Python<'_>, paths: &[String]) -> PyResult<Vec<String>>
     schema.set_item("placeholder", polars.getattr("Int64")?)?;
     let kwargs = PyDict::new(py);
     kwargs.set_item("schema", schema)?;
+    kwargs.set_item("glob", scan.glob)?;
     let frame = polars
         .getattr("scan_csv")?
-        .call((paths.to_vec(),), Some(&kwargs))?;
+        .call((&scan.paths,), Some(&kwargs))?;
     let nt = unoptimized_ldf(&frame)?.call_method0("visit")?;
     nt.call_method0("view_current_node")?
         .getattr("paths")?
@@ -139,12 +158,16 @@ impl<'py> Walker<'_, 'py> {
         let Ok(Some(mut serialized)) = self.serialized_ipc_scans() else {
             return Ok(BTreeMap::new());
         };
-        if ids.len() == serialized.len() && !serialized.iter().any(IpcScan::has_glob_pattern) {
+        if ids.len() == serialized.len()
+            && !serialized
+                .iter()
+                .any(|scan| scan.has_glob_pattern() || scan.has_local_directory())
+        {
             return Ok(ids.into_iter().zip(serialized).collect());
         }
         for scan in &mut serialized {
-            if scan.glob && scan.has_glob_pattern() {
-                scan.paths = expand_local_paths(py, &scan.paths)?;
+            if (scan.glob && scan.has_glob_pattern()) || scan.has_local_directory() {
+                scan.paths = expand_local_paths(py, scan)?;
             }
         }
 
@@ -329,4 +352,29 @@ fn align_ipc_scans(
     // Only use serialized metadata if the entire sequence agrees with the IR,
     // allowing the coalescing that the display reports for adjacent IPC scans.
     serialized.next().is_none().then_some(aligned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_uri_directories_are_local_and_object_store_globs_are_cloud() {
+        let directory = std::env::current_dir().unwrap();
+        let uri = Url::from_directory_path(directory).unwrap().to_string();
+        let localhost = uri.replacen("file://", "file://localhost", 1);
+        for path in [uri, localhost] {
+            assert!(!is_cloud_uri(&path));
+            let scan = IpcScan {
+                paths: vec![path],
+                row_index: None,
+                include_file_paths: None,
+                glob: true,
+            };
+            assert!(scan.has_local_directory());
+        }
+        for scheme in ["s3", "gs", "az", "abfs", "abfss", "http", "https", "hf"] {
+            assert!(is_cloud_uri(&format!("{scheme}://bucket/*.ipc")));
+        }
+    }
 }

@@ -401,3 +401,148 @@ fn missing_and_cyclic_expressions_are_errors() {
         })
     );
 }
+
+#[test]
+fn window_height_distinguishes_distinct_counts_from_runs() {
+    for order_on_exploded in [false, true] {
+        for name in ["unique", "rle"] {
+            let out = analyze(&plan(
+                [
+                    memory(0, &["g", "items", "o", "x"]),
+                    PlanNode::MapFunction {
+                        input: 0,
+                        function: MapFunctionKind::Explode {
+                            columns: vec!["items".into()],
+                            preserves_rows: true,
+                        },
+                        schema: schema(&["g", "items", "o", "x"]),
+                    },
+                    PlanNode::Select {
+                        input: usize::from(order_on_exploded),
+                        exprs: vec![named("window", 5)],
+                        schema: schema(&["window"]),
+                    },
+                    PlanNode::Select {
+                        input: 2,
+                        exprs: vec![named("len", 6)],
+                        schema: schema(&["len"]),
+                    },
+                ],
+                [
+                    col("x"),
+                    col("g"),
+                    col("o"),
+                    ExprNode::Function {
+                        name: "cum_sum".into(),
+                        args: vec![2],
+                        height: FunctionHeight::Preserving,
+                    },
+                    ExprNode::Function {
+                        name: name.into(),
+                        args: vec![0],
+                        height: FunctionHeight::Changing,
+                    },
+                    ExprNode::Window {
+                        function: 4,
+                        partition_by: vec![1],
+                        order_by: vec![if order_on_exploded { 3 } else { 2 }],
+                        explode_mapping: true,
+                        join_mapping: false,
+                    },
+                    ExprNode::Len,
+                ],
+            ))
+            .unwrap();
+            let mut fields = vec!["*", "g"];
+            if name == "rle" {
+                if order_on_exploded {
+                    fields.push("items");
+                }
+                fields.push("o");
+            }
+            fields.push("x");
+            assert_eq!(
+                deps(&out, "len")
+                    .iter()
+                    .map(|dep| dep.field.as_str())
+                    .collect::<Vec<_>>(),
+                fields
+            );
+        }
+    }
+}
+
+#[test]
+fn concat_list_null_checks_ignore_length_and_explode_retains_it() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["items", "keep", "y"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("v", 5)],
+                schema: schema(&["v"]),
+            },
+            PlanNode::Select {
+                input: 1,
+                exprs: vec![
+                    named("null", 7),
+                    named("count", 8),
+                    named("length", 9),
+                    named("exploded_count", 11),
+                ],
+                schema: schema(&["null", "count", "length", "exploded_count"]),
+            },
+        ],
+        [
+            col("items"),
+            col("keep"),
+            col("y"),
+            ExprNode::Filter { input: 2, by: 1 },
+            ExprNode::Agg {
+                name: "implode".into(),
+                args: vec![3],
+            },
+            ExprNode::ConcatList {
+                args: vec![0, 4],
+                length_args: vec![0, 4],
+            },
+            col("v"),
+            ExprNode::Function {
+                name: "BooleanFunction.IsNull".into(),
+                args: vec![6],
+                height: FunctionHeight::Elementwise,
+            },
+            ExprNode::Agg {
+                name: "null_count".into(),
+                args: vec![6],
+            },
+            ExprNode::Function {
+                name: "ListFunction.Length".into(),
+                args: vec![6],
+                height: FunctionHeight::Elementwise,
+            },
+            ExprNode::Explode {
+                expr: 6,
+                preserves_rows: true,
+            },
+            ExprNode::Agg {
+                name: "len".into(),
+                args: vec![10],
+            },
+        ],
+    ))
+    .unwrap();
+    for name in ["null", "count"] {
+        assert_eq!(refs(deps(&out, name)), [("dataframe_0", "items")]);
+    }
+    for name in ["length", "exploded_count"] {
+        assert_eq!(
+            refs(deps(&out, name)),
+            [
+                ("dataframe_0", "*"),
+                ("dataframe_0", "items"),
+                ("dataframe_0", "keep")
+            ]
+        );
+    }
+}

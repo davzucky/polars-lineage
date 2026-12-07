@@ -401,7 +401,7 @@ def test_ipc_paths_and_generated_columns_survive_tagged_branch(event_for, tmp_pa
             "id": {dep("tagged", "id")},
             "id_right": {dep(str(path), "id", namespace="file") for path in paths[:3]},
             "row": set(),
-            "path": set(),
+            "path": {dep(str(path), "*", "TRANSFORMATION", namespace="file") for path in paths[:3]},
         },
         dataset={
             effect("tagged", "id", "JOIN"),
@@ -419,9 +419,11 @@ def test_ipc_file_stays_opaque_next_to_unsized_buffer(event_for, tmp_path):
     event = event_for(pl.scan_ipc(path).join(pl.scan_ipc(buffer), on="id"))
     assert len(event["inputs"]) == 2
     assert {item["namespace"] for item in event["inputs"]} == {MEMORY}
-    file = next(item for item in event["inputs"] if "amount" in {
-        field["name"] for field in item["facets"]["schema"]["fields"]
-    })
+    file = next(
+        item
+        for item in event["inputs"]
+        if "amount" in {field["name"] for field in item["facets"]["schema"]["fields"]}
+    )
     buffered = next(item for item in event["inputs"] if item != file)
     assert_lineage(
         event,

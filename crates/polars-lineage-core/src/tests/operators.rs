@@ -1020,3 +1020,146 @@ fn deep_plan_and_expression_chains_do_not_use_the_thread_stack() {
     assert_eq!(refs(deps(&result, "a")), [("dataframe_0", "a")]);
     assert!(has(&deps(&result, "a")[0], Direct, Identity));
 }
+
+#[test]
+fn unpivot_keeps_opaque_struct_fallback_for_later_and_unknown_fields() {
+    for order in [["a", "b", "c"], ["c", "b", "a"]] {
+        let out = analyze(&plan(
+            [
+                memory(0, &["k", "x", "y"]),
+                PlanNode::Select {
+                    input: 0,
+                    exprs: vec![named("a", 3), named("b", 5), named("c", 6)],
+                    schema: schema(&["a", "b", "c"]),
+                },
+                PlanNode::MapFunction {
+                    input: 1,
+                    function: MapFunctionKind::Unpivot {
+                        index: vec![],
+                        on: order.map(str::to_owned).to_vec(),
+                        variable_name: "variable".into(),
+                        value_name: "value".into(),
+                    },
+                    schema: schema(&["variable", "value"]),
+                },
+                PlanNode::Select {
+                    input: 2,
+                    exprs: vec![named("extra", 8), named("missing", 9)],
+                    schema: schema(&["extra", "missing"]),
+                },
+            ],
+            [
+                col("k"),
+                col("x"),
+                col("y"),
+                ExprNode::Struct {
+                    fields: vec![named("k", 0)],
+                },
+                ExprNode::Struct {
+                    fields: vec![named("extra", 1)],
+                },
+                ExprNode::Cast {
+                    expr: 4,
+                    dtype: "Struct({'extra': Int64})".into(),
+                },
+                ExprNode::Struct {
+                    fields: vec![named("extra", 2)],
+                },
+                col("value"),
+                ExprNode::StructField {
+                    expr: 7,
+                    name: "extra".into(),
+                },
+                ExprNode::StructField {
+                    expr: 7,
+                    name: "missing".into(),
+                },
+            ],
+        ))
+        .unwrap();
+        assert_eq!(
+            refs(deps(&out, "extra")),
+            [("dataframe_0", "x"), ("dataframe_0", "y")]
+        );
+        assert_eq!(refs(deps(&out, "missing")), [("dataframe_0", "x")]);
+        assert_eq!(out.fields["extra"].confidence, Confidence::Inferred);
+        assert_eq!(out.fields["missing"].confidence, Confidence::Inferred);
+    }
+}
+
+#[test]
+fn horizontal_padding_exposes_height_dependencies_to_null_checks() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["left"]),
+            memory(1, &["keep", "x"]),
+            PlanNode::Filter {
+                input: 1,
+                predicate: named("keep", 0),
+                schema: schema(&["keep", "x"]),
+            },
+            PlanNode::Select {
+                input: 2,
+                exprs: vec![named("s", 2), named("c", 3)],
+                schema: schema(&["s", "c"]),
+            },
+            PlanNode::HConcat {
+                inputs: vec![0, 3],
+                schema: schema(&["left", "s", "c"]),
+            },
+            PlanNode::Select {
+                input: 4,
+                exprs: vec![
+                    named("null", 7),
+                    named("count", 8),
+                    named("member", 9),
+                    named("literal", 10),
+                ],
+                schema: schema(&["null", "count", "member", "literal"]),
+            },
+        ],
+        [
+            col("keep"),
+            col("x"),
+            ExprNode::Struct {
+                fields: vec![named("x", 1)],
+            },
+            literal(),
+            col("s"),
+            col("c"),
+            ExprNode::StructField {
+                expr: 4,
+                name: "x".into(),
+            },
+            ExprNode::Function {
+                name: "BooleanFunction.IsNull".into(),
+                args: vec![4],
+                height: FunctionHeight::Elementwise,
+            },
+            ExprNode::Agg {
+                name: "null_count".into(),
+                args: vec![4],
+            },
+            ExprNode::Agg {
+                name: "null_count".into(),
+                args: vec![6],
+            },
+            ExprNode::Agg {
+                name: "null_count".into(),
+                args: vec![5],
+            },
+        ],
+    ))
+    .unwrap();
+    let padding = [
+        ("dataframe_0", "*"),
+        ("dataframe_1", "*"),
+        ("dataframe_1", "keep"),
+    ];
+    for name in ["null", "count", "literal"] {
+        assert_eq!(refs(deps(&out, name)), padding);
+    }
+    let mut member = padding.to_vec();
+    member.push(("dataframe_1", "x"));
+    assert_eq!(refs(deps(&out, "member")), member);
+}

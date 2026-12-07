@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PySet, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
 use super::{
     attr,
@@ -11,7 +11,7 @@ use super::{
     string, ExprId, JoinValidation, NodeId, Object, Walker,
 };
 
-const SCAN_BYTE_BUDGET: usize = 256 * 1024;
+pub(super) const SCAN_BYTE_BUDGET: usize = 256 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct JoinOptions {
@@ -86,7 +86,6 @@ impl Walker<'_, '_> {
         mut visit: impl FnMut(NodeId, &Object<'_>) -> PyResult<()>,
     ) -> PyResult<bool> {
         let mut bytes = 0usize;
-        let enums = PySet::empty(self.nt.py())?;
         self.visit_plan_occurrences(self.root, |id, node, inputs| {
             match node {
                 Ok(node) => {
@@ -103,7 +102,6 @@ impl Walker<'_, '_> {
                             if bytes > SCAN_BYTE_BUDGET
                                 || !charge_enum_dictionaries(
                                     df.call_method0("dtypes")?.extract::<Vec<_>>()?,
-                                    Some(&enums),
                                     &mut bytes,
                                 )?
                                 || (height != 0
@@ -128,7 +126,6 @@ impl Walker<'_, '_> {
                                 if let Ok(schema) = schema.cast::<PyDict>() {
                                     if !charge_enum_dictionaries(
                                         schema.iter().map(|(_, dtype)| dtype),
-                                        Some(&enums),
                                         &mut bytes,
                                     )? {
                                         return Ok(false);
@@ -146,11 +143,8 @@ impl Walker<'_, '_> {
                     }
                     // IPC's scan options are opaque, including hive overrides.
                     let schema = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
-                    if !charge_enum_dictionaries(
-                        schema.iter().map(|(_, dtype)| dtype),
-                        Some(&enums),
-                        &mut bytes,
-                    )? {
+                    if !charge_enum_dictionaries(schema.iter().map(|(_, dtype)| dtype), &mut bytes)?
+                    {
                         return Ok(false);
                     }
                 }
@@ -174,28 +168,50 @@ impl Walker<'_, '_> {
                 }
             }
             let roots = expression_roots(&self.nt.call_method0("get_exprs")?)?;
-            let overwrite_schema = if let (Ok(node), [input]) = (node, inputs) {
-                if kind(node)? == "HStack" {
+            let projection_schema = if let (Ok(node), [input]) = (node, inputs) {
+                let kind = kind(node)?;
+                let overwrite = kind == "HStack";
+                // In Polars 2.1/2.2, a cast simplified to a bare Select column
+                // leaves a gap between roots. Plain columns allocate one ID each.
+                let gap = roots
+                    .windows(2)
+                    .any(|ids| ids[1] > ids[0].saturating_add(1));
+                if overwrite || (kind == "Select" && gap) {
                     self.nt.call_method1("set_node", (input,))?;
-                    Some(self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?)
+                    Some((
+                        self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?,
+                        overwrite,
+                    ))
                 } else {
                     None
                 }
             } else {
                 None
             };
-            self.charge_exprs(roots, overwrite_schema.as_ref(), &mut bytes)
+            self.charge_exprs(roots, projection_schema.as_ref(), &mut bytes)
         })
     }
 
     fn charge_exprs(
         &self,
         roots: Vec<ExprId>,
-        overwrite_schema: Option<&Bound<'_, PyDict>>,
+        projection_schema: Option<&(Bound<'_, PyDict>, bool)>,
         bytes: &mut usize,
     ) -> PyResult<bool> {
-        let mut pending: Vec<_> = roots.into_iter().map(|id| (id, true)).collect();
-        while let Some((id, is_root)) = pending.pop() {
+        let mut previous = None::<ExprId>;
+        let mut pending: Vec<_> = roots
+            .into_iter()
+            .map(|id| {
+                let gap = previous
+                    .replace(id)
+                    .is_some_and(|prev| id > prev.saturating_add(1));
+                (
+                    id,
+                    projection_schema.is_some_and(|(_, overwrite)| *overwrite || gap),
+                )
+            })
+            .collect();
+        while let Some((id, guarded_column)) = pending.pop() {
             // Count shared expressions per occurrence, even without a payload.
             *bytes = bytes.saturating_add(1);
             if *bytes > SCAN_BYTE_BUDGET {
@@ -206,24 +222,22 @@ impl Walker<'_, '_> {
                 return Ok(false);
             };
             match kind(&expr)?.as_str() {
-                "Column" if is_root => {
-                    // A redundant with_columns(col.cast(same_enum)) is a bare
-                    // overwrite in the IR. Ordinary Select columns carry no dtype in DSL.
-                    if let Some(schema) = overwrite_schema {
+                "Column" if guarded_column => {
+                    if let Some((schema, _)) = projection_schema {
                         if let Some(dtype) = schema.get_item(expr.getattr("name")?)? {
-                            if !charge_enum_dictionaries([dtype], None, bytes)? {
+                            if !charge_enum_dictionaries([dtype], bytes)? {
                                 return Ok(false);
                             }
                         }
                     }
                 }
                 "Cast" => {
-                    if !charge_enum_dictionaries([expr.getattr("dtype")?], None, bytes)? {
+                    if !charge_enum_dictionaries([expr.getattr("dtype")?], bytes)? {
                         return Ok(false);
                     }
                 }
                 "Literal" => {
-                    if !charge_enum_dictionaries([expr.getattr("dtype")?], None, bytes)?
+                    if !charge_enum_dictionaries([expr.getattr("dtype")?], bytes)?
                         || !charge_literal(expr.getattr("value")?, bytes)?
                     {
                         return Ok(false);
@@ -238,7 +252,7 @@ impl Walker<'_, '_> {
                                 data.push(child?);
                             }
                         } else if item.hasattr("base_type")?
-                            && !charge_enum_dictionaries([item], None, bytes)?
+                            && !charge_enum_dictionaries([item], bytes)?
                         {
                             return Ok(false);
                         }
@@ -261,7 +275,6 @@ fn expression_roots(exprs: &Object<'_>) -> PyResult<Vec<ExprId>> {
 
 fn charge_enum_dictionaries<'py>(
     dtypes: impl IntoIterator<Item = Object<'py>>,
-    enums: Option<&Bound<'_, PySet>>,
     bytes: &mut usize,
 ) -> PyResult<bool> {
     let mut dtypes: Vec<_> = dtypes.into_iter().collect();
@@ -271,17 +284,7 @@ fn charge_enum_dictionaries<'py>(
                 let categories = dtype.getattr("categories")?;
                 let size: usize = categories.call_method0("estimated_size")?.extract()?;
                 let size = size.max(categories.len()?.saturating_mul(16));
-                // Hashing an Enum in Python iterates its labels. Reject a
-                // single oversized dictionary before hashing it.
-                if size > SCAN_BYTE_BUDGET {
-                    return Ok(false);
-                }
-                if let Some(seen) = enums {
-                    if seen.contains(&dtype)? {
-                        continue;
-                    }
-                    seen.add(&dtype)?;
-                }
+                // Polars writes the labels at each dtype occurrence.
                 *bytes = bytes.saturating_add(size);
                 if *bytes > SCAN_BYTE_BUDGET {
                     return Ok(false);

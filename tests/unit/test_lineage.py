@@ -6,7 +6,7 @@ from datetime import UTC, datetime, tzinfo
 from io import BytesIO
 from pathlib import Path
 from threading import Event
-from typing import NoReturn
+from typing import Any, NoReturn
 from uuid import UUID
 
 import polars as pl
@@ -71,6 +71,37 @@ def test_scans_and_lazy_sinks_resolve_datasets(tmp_path: Path) -> None:
     cloud = query.sink_parquet("s3://reports/daily/summary.parquet", lazy=True)
     assert cloud.lineage.extract()["outputs"][0]["namespace"] == "s3://reports"
     assert cloud.lineage.extract()["outputs"][0]["name"] == "daily/summary.parquet"
+
+
+@pytest.mark.parametrize("source", ["directory", "uri_glob", "uri_directory"])
+def test_ipc_expands_local_directories_and_file_uris(
+    source: str, tmp_path: Path, validate_event: Any
+) -> None:
+    directory = tmp_path / "ipc"
+    directory.mkdir()
+    paths = [directory / f"{name}.ipc" for name in ("a", "b")]
+    for path in paths:
+        pl.DataFrame({"k": [1]}).write_ipc(path)
+    scan_path = {
+        "directory": str(directory),
+        "uri_glob": directory.as_uri() + "/*.ipc",
+        "uri_directory": directory.as_uri() + "/",
+    }[source]
+    query = pl.scan_ipc(scan_path, include_file_paths="origin")
+    assert query.collect()["origin"].to_list() == [
+        str(path) if source == "directory" else path.as_uri() for path in paths
+    ]
+    event = query.lineage.extract()
+    validate_event(event)
+    facet = event["outputs"][0]["facets"]["columnLineage"]
+    assert {(dep["namespace"], dep["name"]) for dep in facet["fields"]["k"]["inputFields"]} == {
+        ("file", str(path)) for path in paths
+    }
+    assert {
+        (dep["namespace"], dep["name"], dep["field"])
+        for dep in facet["fields"]["origin"]["inputFields"]
+    } == {("file", str(path), "*") for path in paths}
+    assert json.loads(query.lineage.to_json())["fields"]["origin"]["confidence"] == "exact"
 
 
 def test_tagged_sources_survive_joins_concat_and_sql() -> None:
@@ -168,7 +199,9 @@ def test_named_exports_and_event_options() -> None:
 def test_output_overrides_on_uri_destination(
     options: dict[str, str], expected: tuple[str, str]
 ) -> None:
-    lf = pl.LazyFrame({"a": [1]}).lineage.set_destination(name="orig", uri="s3://bucket/old.parquet")
+    lf = pl.LazyFrame({"a": [1]}).lineage.set_destination(
+        name="orig", uri="s3://bucket/old.parquet"
+    )
     (output,) = lf.lineage.extract(**options)["outputs"]
     assert (output["namespace"], output["name"]) == expected
     assert json.loads(lf.lineage.to_json(**options))["job"] == {

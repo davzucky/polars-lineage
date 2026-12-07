@@ -6,9 +6,12 @@ use pyo3::prelude::*;
 use std::collections::BTreeSet;
 use std::mem;
 
-use super::{join_validation::JoinOptions, scan::IpcScan};
+use super::{
+    join_validation::{JoinOptions, SCAN_BYTE_BUDGET},
+    scan::IpcScan,
+};
 
-const MAX_SERIALIZED_BYTES: usize = 1024 * 1024;
+const IPC_BYTE_BUDGET: usize = 1024 * 1024;
 
 #[pyclass]
 #[derive(Default)]
@@ -22,7 +25,12 @@ pub(super) struct PlanWriter {
 impl PlanWriter {
     fn write(&mut self, data: &[u8]) -> PyResult<usize> {
         self.bytes_seen = self.bytes_seen.saturating_add(data.len());
-        if self.bytes_seen > MAX_SERIALIZED_BYTES {
+        let budget = if self.parser.read_scans {
+            IPC_BYTE_BUDGET
+        } else {
+            SCAN_BYTE_BUDGET
+        };
+        if self.bytes_seen > budget {
             self.failed = true;
             return Err(PyValueError::new_err(
                 "Polars plan exceeds the JSON byte budget",
@@ -595,8 +603,11 @@ mod tests {
     #[test]
     fn plan_writers_enforce_total_byte_limit() {
         let chunk = [b' '; 8 * 1024];
-        for mut writer in [PlanWriter::default(), PlanWriter::for_ipc()] {
-            for _ in 0..128 {
+        for (mut writer, budget) in [
+            (PlanWriter::default(), SCAN_BYTE_BUDGET),
+            (PlanWriter::for_ipc(), IPC_BYTE_BUDGET),
+        ] {
+            for _ in 0..budget / chunk.len() {
                 assert_eq!(writer.write(&chunk).unwrap(), chunk.len());
             }
             assert!(writer.write(b" ").is_err());
