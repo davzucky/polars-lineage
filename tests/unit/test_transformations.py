@@ -1717,28 +1717,75 @@ def test_existence_join_ignores_right_multiplicity(
     assert (("right", "items") in fields) == (not keep_rows)
 
 
+@pytest.mark.parametrize("sorted_inner", [False, True])
+@pytest.mark.parametrize("tail_count", [2, 5])
+def test_nested_ipc_union_keeps_scan_boundaries(
+    sorted_inner: bool, tail_count: int, tmp_path: Path, validate_event: Any
+) -> None:
+    a, b, *tail = [tmp_path / f"{name}.ipc" for name in "abcdefg"[: 2 + tail_count]]
+    for path in [a, b, *tail]:
+        pl.DataFrame({"amount" if path == b else "k": [1]}).write_ipc(path)
+    inner = pl.concat([pl.scan_ipc(a).cache(), pl.scan_ipc(b).select(k=pl.col("amount"))])
+    query = pl.concat([inner.sort("k") if sorted_inner else inner, *map(pl.scan_ipc, tail)])
+    facet = _validated_facet(query, validate_event)
+    assert {(dep["name"], dep["field"]) for dep in facet["fields"]["k"]["inputFields"]} == {
+        (str(b), "amount"),
+        *((str(path), "k") for path in [a, *tail]),
+    }
+
+
+def test_ipc_paths_survive_multiple_buffers_and_row_index_offset(
+    tmp_path: Path, validate_event: Any
+) -> None:
+    path = tmp_path / "orders\n2026.ipc"
+    pl.DataFrame({"k": [1], "amount": [2]}).write_ipc(path)
+    buffers = [pl.DataFrame({"k": [1]}).write_ipc(None).getvalue()] * 2
+    query = pl.scan_ipc(buffers).join(
+        pl.scan_ipc(path, n_rows=1, row_index_name="row", row_index_offset=4),
+        on="k",
+    )
+    facet = _validated_facet(query, validate_event)
+    assert {(dep["name"], dep["field"]) for dep in facet["fields"]["amount"]["inputFields"]} == {
+        (str(path), "amount")
+    }
+    assert _steps(facet, "row") == set()
+
+
 @pytest.mark.parametrize("tagged", [True, False])
-def test_shared_ipc_branch_keeps_sibling_path(
-    tagged: bool, tmp_path: Path, validate_event: Any
+def test_shared_ipc_recovers_paths_without_serialization(
+    tagged: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validate_event: Any
 ) -> None:
     shared_path, sibling_path = tmp_path / "shared.ipc", tmp_path / "sibling.ipc"
     for path in (shared_path, sibling_path):
         pl.DataFrame({"k": [1]}).write_ipc(path)
     frame = pl.scan_ipc(shared_path)
-    for _ in range(17):
+    for _ in range(17 if tagged else 16):
         cached = frame.cache()
         frame = pl.concat([cached, cached])
-    if tagged:
-        frame = frame.lineage.add_source(name="shared")
-    query = pl.concat([frame, pl.scan_ipc(sibling_path)])
+    query = (
+        pl.concat([frame.lineage.add_source(name="shared"), pl.scan_ipc(sibling_path)])
+        if tagged
+        else frame
+    )
+    calls = 0
+
+    def serialize_json(_ldf: Any, _writer: Any) -> None:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("shared IPC plan reached serialization")
+
+    monkeypatch.setattr(type(query._ldf), "serialize_json", serialize_json)
     facet = _validated_facet(query, validate_event)
     fields = {(dep["name"], dep["field"]) for dep in facet["fields"]["k"]["inputFields"]}
-    assert (str(sibling_path), "k") in fields
-    if tagged:
-        assert fields == {("shared", "k"), (str(sibling_path), "k")}
+    assert calls == 0
+    assert fields == (
+        {("shared", "k"), (str(sibling_path), "k")} if tagged else {(str(shared_path), "k")}
+    )
 
 
-@pytest.mark.parametrize("placement", ["column", "nested", "cast", "scan", "categorical"])
+@pytest.mark.parametrize(
+    "placement", ["column", "nested", "cast", "predicate_cast", "literal", "scan", "categorical"]
+)
 def test_join_preflight_charges_dictionary_labels(
     placement: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validate_event: Any
 ) -> None:
@@ -1755,10 +1802,16 @@ def test_join_preflight_charges_dictionary_labels(
         ).lazy()
     elif placement == "cast":
         right = frame.lazy().cast({"label": enum})
+    elif placement == "predicate_cast":
+        right = frame.lazy().select("k", label=pl.col("label").cast(enum).is_not_null())
+    elif placement == "literal":
+        label = pl.Series("label", ["label0"], dtype=enum)
+        right = frame.lazy().select("k", label=pl.lit(label).is_not_null())
     elif placement == "scan":
         path = tmp_path / "enum.parquet"
-        frame.cast({"label": enum}).write_parquet(path)
-        right = pl.scan_parquet(path)
+        frame = frame.cast({"label": enum})
+        frame.write_parquet(path)
+        right = pl.scan_parquet(path, schema=dict(frame.schema))
     else:
         labels = pl.Series("label", ["x" * 300_000], dtype=pl.Categorical)
         assert labels.estimated_size() < 16
@@ -1778,3 +1831,190 @@ def test_join_preflight_charges_dictionary_labels(
     _validated_facet(query, validate_event)
     assert json.loads(query.lineage.to_json())["fields"]["len"]["confidence"] == "inferred"
     assert calls == 0
+
+
+
+def test_identity_projections_do_not_recharge_enum_dictionary(validate_event: Any) -> None:
+    enum = pl.Enum([f"label{i}" for i in range(1_000)])
+    right = pl.LazyFrame({"k": [1], "label": pl.Series(["label0"], dtype=enum)})
+    for _ in range(18):
+        right = right.select("k", "label")
+    query = (
+        pl.LazyFrame({"k": [1]}).join(right, on="k", how="left", validate="m:1").select(pl.len())
+    )
+    assert query.collect().item() == 1
+    _validated_facet(query, validate_event)
+    assert json.loads(query.lineage.to_json())["fields"]["len"]["confidence"] == "exact"
+
+
+def test_enum_in_parquet_footer_does_not_spend_join_budget(
+    tmp_path: Path, validate_event: Any
+) -> None:
+    enum = pl.Enum([f"label{i}" for i in range(70_000)])
+    path = tmp_path / "enum.parquet"
+    pl.DataFrame({"k": [1], "label": pl.Series(["label0"], dtype=enum)}).write_parquet(path)
+    query = (
+        pl.LazyFrame({"k": [1]})
+        .join(pl.scan_parquet(path), on="k", how="left", validate="m:1")
+        .select(pl.len())
+    )
+    _validated_facet(query, validate_event)
+    assert json.loads(query.lineage.to_json())["fields"]["len"]["confidence"] == "exact"
+
+
+@pytest.mark.parametrize("matched", [False, True])
+def test_outer_join_nullability_with_other_values_and_struct_members(
+    matched: bool, validate_event: Any
+) -> None:
+    left = (
+        pl.LazyFrame({"k": [1], "y": [42]})
+        .lineage.add_source(name="left")
+        .select(pl.col("k", "y").first())
+    )
+    right = (
+        pl.LazyFrame({"k": [1 if matched else 2]})
+        .lineage.add_source(name="right")
+        .select(pl.col("k").first(), v=pl.lit(42))
+    )
+    joined = left.join(right, on="k", how="left", validate="m:1")
+    v = pl.col("v")
+    struct = pl.struct(v=v, c=pl.lit(7))
+    query = joined.select(
+        compare=v.eq_missing(pl.col("y")),
+        rank=v.top_k_by("y", 1),
+        length=v.len(),
+        empty=v.is_empty(),
+        member_c=struct.struct.field("c"),
+        member_v=struct.struct.field("v"),
+        whole=struct,
+    )
+    value = 42 if matched else None
+    assert query.collect().row(0) == (matched, value, 1, False, 7, value, {"v": value, "c": 7})
+    facet = _validated_facet(query, validate_event)
+
+    def fields(name: str) -> set[tuple[str, str]]:
+        return {(dep["name"], dep["field"]) for dep in facet["fields"][name]["inputFields"]}
+
+    keys = {("left", "k"), ("right", "k")}
+    assert fields("compare") == fields("rank") == keys | {("left", "y")}
+    assert ("y", "INDIRECT", "SORT", False) in _steps(facet, "rank")
+    assert fields("length") == fields("empty") == fields("member_c") == set()
+    assert fields("member_v") == fields("whole") == keys
+
+
+def test_struct_choice_with_cast_keeps_known_member_length(validate_event: Any) -> None:
+    dtype = pl.Struct({"k": pl.List(pl.Int64), "other": pl.Int32})
+    frame = (
+        pl.LazyFrame(
+            {"items": [[0, 1]], "x": [1], "flag": [True], "replacement": [[1]]},
+            schema_overrides={"replacement": pl.List(pl.Int32)},
+        )
+        .explode("items")
+        .select(
+            a=pl.struct(k=pl.col("x").implode(), other=pl.lit(2)),
+            b=pl.struct(k=pl.col("replacement").first(), other=pl.lit(3)),
+            flag=pl.col("flag").first(),
+        )
+    )
+    query = frame.select(
+        pl.when(pl.col("flag").first())
+        .then("a")
+        .otherwise(pl.col("b").cast(dtype))
+        .struct.field("k")
+        .list.len()
+    )
+    assert query.collect().item() == 2
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "k")} == {
+        "*",
+        "items",
+        "flag",
+        "replacement",
+    }
+
+
+@pytest.mark.parametrize("how", ["semi", "anti"])
+@pytest.mark.parametrize("middle", ["inner", "cross"])
+def test_existence_join_ignores_right_multiplicity_through_join(
+    how: Any, middle: Any, validate_event: Any
+) -> None:
+    left = pl.LazyFrame({"k": [1, 2]}).lineage.add_source(name="left")
+    right = (
+        pl.LazyFrame({"k": [1], "items": [[0, 1]]})
+        .lineage.add_source(name="right")
+        .explode("items", empty_as_null=True, keep_nulls=True)
+    )
+    other = pl.LazyFrame({"k": [1], "v": [3]}).lineage.add_source(name="other")
+    joined = right.join(other, on="k" if middle == "inner" else None, how=middle)
+    query = left.join(joined, on="k", how=how).select(pl.len())
+    assert query.collect().item() == 1
+    facet = _validated_facet(query, validate_event)
+    assert "items" not in {step[0] for step in _steps(facet, "len")}
+
+
+@pytest.mark.parametrize("operation", ["mode", "unique_counts", "value_counts"])
+def test_frequency_functions_read_explode_multiplicity(operation: str, validate_event: Any) -> None:
+    frame = pl.LazyFrame({"x": [1, 2], "items": [[0, 1], [2]]}).explode(
+        "items", empty_as_null=True, keep_nulls=True
+    )
+    query = frame.select(getattr(pl.col("x"), operation)())
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "x")} == {
+        "x",
+        "items",
+    }
+
+
+def test_unpivot_retains_list_length_dependencies(validate_event: Any) -> None:
+    query = (
+        pl.LazyFrame({"items": [[0, 1]], "x": [1]})
+        .explode("items")
+        .select(a=pl.col("x").implode(), b=pl.lit([1], dtype=pl.List(pl.Int64)))
+        .unpivot()
+        .explode("value")
+        .select(pl.len())
+    )
+    assert query.collect().item() == 3
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "len")} == {
+        "*",
+        "items",
+    }
+
+
+@pytest.mark.parametrize("maintain_order", [False, True])
+@pytest.mark.parametrize("keep_rows", [False, True])
+def test_unique_height_uses_row_presence(
+    maintain_order: bool, keep_rows: bool, validate_event: Any
+) -> None:
+    query = (
+        pl.LazyFrame({"x": [1, 1, 2], "items": [[0, 1], [], []]})
+        .explode("items", empty_as_null=keep_rows, keep_nulls=True)
+        .select(pl.col("x").unique(maintain_order=maintain_order))
+        .select(pl.len())
+    )
+    assert query.collect().item() == (2 if keep_rows else 1)
+    expected = {"*", "x"} if keep_rows else {"*", "x", "items"}
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "len")} == expected
+
+
+@pytest.mark.parametrize("list_operand", [False, True])
+def test_concat_list_height_ignores_scalar_values(list_operand: bool, validate_event: Any) -> None:
+    frame = pl.LazyFrame({"x": [None, 1], "y": [2, 3], "items": [[5], [6, 7]]})
+    query = frame.select(pl.concat_list("x", "items" if list_operand else "y").explode()).select(
+        pl.len()
+    )
+    assert query.collect().item() == (5 if list_operand else 4)
+    expected = {"*", "items"} if list_operand else {"*"}
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "len")} == expected
+
+
+
+def test_concat_list_tracks_array_operands(validate_event: Any) -> None:
+    dtype = pl.Array(pl.Int64, 2)
+    frame = pl.LazyFrame({"a": [[1, 2]], "b": [[3, 4]]}, schema={"a": dtype, "b": dtype})
+    values = frame.select(pl.concat_list("a", "b").explode())
+    query = values.select(pl.len())
+    assert query.collect().item() == 2
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "len")} == {
+        "*",
+        "a",
+        "b",
+    }

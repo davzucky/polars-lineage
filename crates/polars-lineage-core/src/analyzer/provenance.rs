@@ -79,11 +79,25 @@ impl Provenance {
         self
     }
 
+    pub fn from_members(fields: Columns) -> Self {
+        let mut value = Self::merge(fields.values().map(Self::value_paths));
+        value.members = Some(Rc::new(fields));
+        value
+    }
+
+    pub fn value_paths(&self) -> Self {
+        Self {
+            paths: self.paths.clone(),
+            inferred: self.inferred,
+            ..Self::default()
+        }
+    }
+
     pub fn output_value(&self) -> Self {
         let mut fields = vec![self];
         let mut parts = vec![self.clone()];
         while let Some(field) = fields.pop() {
-            if field.is_empty() {
+            if field.is_empty() || !std::ptr::eq(field, self) {
                 parts.extend(field.nullability.as_deref().cloned());
             }
             if let Some(length) = &field.list_length {
@@ -154,12 +168,31 @@ impl Provenance {
 
     // A value chosen from several inputs can take its length from any choice.
     pub fn merge_choices(parts: impl IntoIterator<Item = Self>) -> Self {
-        let parts: Vec<_> = parts.into_iter().collect();
-        let length = parts
+        let mut parts: Vec<_> = parts.into_iter().collect();
+        let length = Self::combine_list_length(&parts);
+        if let Some(fields) = parts.iter().find_map(|part| part.members.clone()) {
+            for part in &mut parts {
+                if part.members.is_none() && !part.is_empty() {
+                    // A branch without member detail is a possible source for
+                    // every field. Keep the other branches' member metadata.
+                    let fallback = part.clone();
+                    part.members = Some(Rc::new(
+                        fields
+                            .keys()
+                            .map(|name| (name.clone(), fallback.clone()))
+                            .collect(),
+                    ));
+                }
+            }
+        }
+        Self::merge(parts).with_list_length(length)
+    }
+
+    pub fn combine_list_length(parts: &[Self]) -> Option<Self> {
+        parts
             .iter()
             .any(|part| part.list_length.is_some())
-            .then(|| Self::merge(parts.iter().map(Self::list_length)));
-        Self::merge(parts).with_list_length(length)
+            .then(|| Self::merge(parts.iter().map(Self::list_length)))
     }
 
     pub fn list_length(&self) -> Self {

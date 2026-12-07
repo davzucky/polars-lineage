@@ -3,14 +3,10 @@
 use polars_lineage_core::ir::JoinValidation;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use std::collections::HashMap;
+use std::collections::BTreeSet;
 use std::mem;
-use std::sync::Arc;
 
-use super::{
-    join_validation::JoinOptions,
-    scan::{ipc_branch_kind, DslIpcNode, IpcScan},
-};
+use super::{join_validation::JoinOptions, scan::IpcScan};
 
 const MAX_SERIALIZED_BYTES: usize = 1024 * 1024;
 
@@ -62,15 +58,12 @@ impl PlanWriter {
         self.parser.finish_joins()
     }
 
-    pub(super) fn take_ipc_plan(&mut self) -> Option<(usize, Vec<Arc<DslIpcNode>>)> {
+    pub(super) fn take_ipc_scans(&mut self) -> Option<Vec<IpcScan>> {
         if self.failed {
             return None;
         }
         self.parser.finish()?;
-        let [Some(root)] = self.parser.ipc_children.as_slice() else {
-            return None;
-        };
-        Some((*root, mem::take(&mut self.parser.ipc_nodes)))
+        Some(mem::take(&mut self.parser.ipc_scans))
     }
 }
 
@@ -79,9 +72,8 @@ enum Slot {
     Skip,
     Plan,
     Plans,
-    IpcPlan(usize),
-    IpcWrapper,
-    IpcBranch(&'static str, usize),
+    Cache,
+    CacheId,
     Node(Option<usize>),
     DataFrame,
     FrameBytes,
@@ -104,7 +96,11 @@ impl Slot {
     fn needs_string(self) -> bool {
         matches!(
             self,
-            Self::How(_) | Self::Suffix(_) | Self::Validation(_) | Self::ScanString(_)
+            Self::How(_)
+                | Self::Suffix(_)
+                | Self::Validation(_)
+                | Self::ScanString(_)
+                | Self::CacheId
         )
     }
 }
@@ -222,9 +218,9 @@ struct Parser {
     joins: Vec<Join>,
     read_scans: bool,
     scan: Scan,
-    ipc_nodes: Vec<Arc<DslIpcNode>>,
-    ipc_index: HashMap<Arc<DslIpcNode>, usize>,
-    ipc_children: Vec<Option<usize>>,
+    ipc_scans: Vec<IpcScan>,
+    cache_scopes: Vec<(usize, Option<String>)>,
+    caches: BTreeSet<String>,
     lex: Lex,
     token: Vec<u8>,
 }
@@ -236,9 +232,9 @@ impl Default for Parser {
             joins: Vec::new(),
             read_scans: false,
             scan: Scan::default(),
-            ipc_nodes: Vec::new(),
-            ipc_index: HashMap::new(),
-            ipc_children: Vec::new(),
+            ipc_scans: Vec::new(),
+            cache_scopes: Vec::new(),
+            caches: BTreeSet::new(),
             lex: Lex::Start,
             token: Vec::new(),
         }
@@ -379,37 +375,23 @@ impl Parser {
             Slot::Scan => {
                 let scan = mem::take(&mut self.scan);
                 if let Some(paths) = scan.paths.filter(|paths| scan.is_ipc && !paths.is_empty()) {
-                    self.add_ipc_node(DslIpcNode::Scan(IpcScan {
+                    self.ipc_scans.push(IpcScan {
                         paths,
                         row_index: scan.row_index,
                         include_file_paths: scan.include_file_paths,
-                    }));
+                    });
                 }
             }
-            Slot::IpcBranch(kind, start) => {
-                let children = self.ipc_children.split_off(start);
-                self.add_ipc_node(DslIpcNode::Branch { kind, children });
-            }
-            Slot::IpcPlan(start) if self.ipc_children.len() == start => {
-                self.ipc_children.push(None);
+            Slot::Cache => {
+                // The DSL repeats cached inputs. The IR display renders each cache once.
+                if let Some((start, Some(id))) = self.cache_scopes.pop() {
+                    if !self.caches.insert(id) {
+                        self.ipc_scans.truncate(start);
+                    }
+                }
             }
             _ => {}
         }
-    }
-
-    fn add_ipc_node(&mut self, node: DslIpcNode) {
-        // Polars emits each occurrence of a cached plan. Intern the skeleton
-        // so repeated subtrees only occupy the space of their distinct shapes.
-        let index = if let Some(&index) = self.ipc_index.get(&node) {
-            index
-        } else {
-            let node = Arc::new(node);
-            let index = self.ipc_nodes.len();
-            self.ipc_nodes.push(Arc::clone(&node));
-            self.ipc_index.insert(node, index);
-            index
-        };
-        self.ipc_children.push(Some(index));
     }
 
     fn value(&mut self, slot: Slot, token: Token) -> Option<()> {
@@ -419,9 +401,8 @@ impl Parser {
         match token {
             Punctuation(b'{') => {
                 let slot = match slot {
-                    Plan if self.read_scans => IpcPlan(self.ipc_children.len()),
                     Plan | Node(_) | DataFrame | Options(_) | Args(_) | Scan | Sources | Path
-                    | ScanType | ScanArgs | RowIndex | IpcBranch(..) | IpcWrapper => slot,
+                    | ScanType | ScanArgs | RowIndex | Cache => slot,
                     _ => Skip,
                 };
                 self.stack.push(State::Key(slot, true));
@@ -446,6 +427,7 @@ impl Parser {
                     ScanField::RowIndex => self.scan.row_index = value,
                     ScanField::IncludeFilePaths => self.scan.include_file_paths = value,
                 },
+                CacheId => self.cache_scopes.last_mut()?.1 = value,
                 How(id) => self.joins[id].how = value,
                 Suffix(id) => self.joins[id].suffix = value,
                 Validation(id) => {
@@ -470,15 +452,14 @@ impl Parser {
 
         Some(match (slot, key) {
             (Plan, "PipeWithSchema") => return None, // The callback can replace or reorder inputs.
-            (IpcPlan(_), "PipeWithSchema") => Skip,
-            (IpcPlan(_), "DataFrameScan") => DataFrame,
-            (IpcPlan(_), "Scan") => Scan,
-            (IpcPlan(start), key) => {
-                ipc_branch_kind(key).map_or(IpcWrapper, |kind| IpcBranch(kind, start))
+            (Plan, "DataFrameScan") => DataFrame,
+            (Plan, "Scan") if self.read_scans => Scan,
+            (Plan, "Cache") if self.read_scans => {
+                self.cache_scopes.push((self.ipc_scans.len(), None));
+                Cache
             }
-            (IpcBranch(..), "input" | "input_left" | "input_right") => Plan,
-            (IpcBranch(..), "inputs") => Plans,
-            (IpcWrapper, "dsl" | "input") => Plan,
+            (Cache, "input") => Plan,
+            (Cache, "id") => CacheId,
             (DataFrame, "df") => FrameBytes,
             (Scan, "sources") => Sources,
             (Sources, "Paths") => Paths,
@@ -637,32 +618,21 @@ mod tests {
     }
 
     #[test]
-    fn ipc_writer_leaves_pipe_with_schema_branch_unresolved() {
+    fn ipc_writer_collects_each_cache_once() {
         let mut writer = PlanWriter::for_ipc();
-        let plan = br#"{"Union":{"inputs":[
-            {"PipeWithSchema":{"input":{"Scan":{"sources":{"Paths":[{"inner":"hidden.ipc"}]},
-                "scan_type":{"Ipc":{}}}},"callback":[0,1]}},
-            {"Scan":{"sources":{"Paths":[{"inner":"sibling.ipc"}]},"scan_type":{"Ipc":{}}}}
-        ]}}"#;
-        for chunk in plan.chunks(13) {
+        let cached = r#"{"Cache":{"input":{"Scan":{"sources":{"Paths":[{"inner":"cached.ipc"}]},
+            "scan_type":{"Ipc":{}}}},"id":"cache-id"}}"#;
+        let plan = format!(
+            r#"{{"Union":{{"inputs":[{cached},{cached},
+            {{"Scan":{{"sources":{{"Paths":[{{"inner":"sibling.ipc"}}]}},"scan_type":{{"Ipc":{{}}}}}}}}]}}}}"#
+        );
+        for chunk in plan.as_bytes().chunks(13) {
             writer.write(chunk).unwrap();
         }
-        let (root, nodes) = writer.take_ipc_plan().unwrap();
-        let DslIpcNode::Branch {
-            kind: "Union",
-            children,
-        } = nodes[root].as_ref()
-        else {
-            panic!("expected union");
-        };
-        let [None, Some(sibling)] = children.as_slice() else {
-            panic!("expected one unresolved branch and a sibling scan");
-        };
-        let DslIpcNode::Scan(scan) = nodes[*sibling].as_ref() else {
-            panic!("expected sibling scan");
-        };
-        assert_eq!(scan.paths, ["sibling.ipc"]);
-        assert_eq!(nodes.len(), 2);
+        let scans = writer.take_ipc_scans().unwrap();
+        assert_eq!(scans.len(), 2);
+        assert_eq!(scans[0].paths, ["cached.ipc"]);
+        assert_eq!(scans[1].paths, ["sibling.ipc"]);
     }
 
     #[test]

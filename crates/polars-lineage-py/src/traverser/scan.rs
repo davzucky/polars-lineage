@@ -1,48 +1,20 @@
-use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 
 use pyo3::exceptions::PyNotImplementedError;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 use super::{
-    attr, kind, plan_json::PlanWriter, FieldSchema, NodeId, PendingNode, PlanNode, Walker,
+    plan_json::PlanWriter, unoptimized_ldf, FieldSchema, NodeId, PendingNode, PlanNode, Walker,
 };
 
-const MAX_IPC_OCCURRENCES: usize = 100_000;
+const MAX_EXPANDED_NODES: usize = 4_096;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct IpcScan {
     pub paths: Vec<String>,
     pub row_index: Option<String>,
     pub include_file_paths: Option<String>,
-}
-
-enum IpcBranch {
-    Scan,
-    Node {
-        kind: &'static str,
-        inputs: Vec<Option<NodeId>>,
-    },
-}
-
-#[derive(PartialEq, Eq, Hash)]
-pub(super) enum DslIpcNode {
-    Scan(IpcScan),
-    Branch {
-        kind: &'static str,
-        children: Vec<Option<usize>>,
-    },
-}
-
-pub(super) fn ipc_branch_kind(name: &str) -> Option<&'static str> {
-    match name {
-        "Cache" => Some("Cache"),
-        "HConcat" => Some("HConcat"),
-        "Join" => Some("Join"),
-        "MergeSorted" => Some("MergeSorted"),
-        "Union" => Some("Union"),
-        _ => None,
-    }
 }
 
 impl<'py> Walker<'_, 'py> {
@@ -98,165 +70,244 @@ impl<'py> Walker<'_, 'py> {
         postorder: &[PendingNode<'py>],
     ) -> PyResult<BTreeMap<NodeId, IpcScan>> {
         let py = self.nt.py();
-        let is_ipc = |node: &PendingNode<'py>| {
-            node.node.as_ref().is_err_and(|error| {
-                error.is_instance_of::<PyNotImplementedError>(py)
-                    && error
-                        .value(py)
-                        .str()
-                        .and_then(|value| Ok(value.to_str()? == "ipc scan"))
-                        .unwrap_or(false)
-            })
-        };
-        if !postorder.iter().any(is_ipc) {
+        if !postorder.iter().any(|node| is_ipc(&node.node, py)) {
             return Ok(BTreeMap::new());
         }
 
-        // Tagged caches were pruned by the walker. Retain branch positions,
-        // including unresolved children, and skip over unary wrappers.
-        let mut branches = BTreeMap::new();
-        let mut shapes = BTreeMap::<NodeId, (NodeId, usize)>::new();
-        for pending in postorder {
-            let id = pending.id;
-            if is_ipc(pending) {
-                branches.insert(id, IpcBranch::Scan);
-                shapes.insert(id, (id, 1));
-                continue;
-            }
-            let branch = match &pending.node {
-                Ok(node) => ipc_branch_kind(&kind(node)?),
-                Err(_) => None,
-            };
-            let Some(branch) = branch else {
-                if let [input] = pending.inputs.as_slice() {
-                    if let Some(&shape) = shapes.get(input) {
-                        shapes.insert(id, shape);
-                    }
+        // Include tagged cache inputs here: the formatter visits them, and the
+        // DSL serializer would expand them even though lineage stops at the tag.
+        let mut ids = Vec::new();
+        let mut inputs = HashMap::new();
+        let mut sizes = HashMap::<NodeId, usize>::new();
+        let mut stack = vec![(root, false)];
+        while let Some((id, leaving)) = stack.pop() {
+            if leaving {
+                let mut size = 1usize;
+                for child in &inputs[&id] {
+                    let Some(child_size) = sizes.get(child) else {
+                        return Ok(BTreeMap::new());
+                    };
+                    size = size.saturating_add(*child_size);
                 }
-                continue;
-            };
-            let pair;
-            let inputs = if matches!(branch, "Join" | "MergeSorted") {
-                let node = pending.node.as_ref().expect("branch node");
-                pair = [attr(node, "input_left")?, attr(node, "input_right")?];
-                pair.as_slice()
-            } else {
-                pending.inputs.as_slice()
-            };
-            let mut cost = 1usize;
-            let inputs: Vec<_> = inputs
-                .iter()
-                .map(|input| {
-                    shapes.get(input).map(|&(shape, child_cost)| {
-                        cost = cost.saturating_add(child_cost);
-                        shape
-                    })
-                })
-                .collect();
-            if cost != 1 && (branch != "Cache" || cost <= MAX_IPC_OCCURRENCES) {
-                shapes.insert(id, (id, cost));
-                branches.insert(
+                sizes.insert(id, size);
+            } else if let Entry::Vacant(entry) = inputs.entry(id) {
+                self.nt.call_method1("set_node", (id,))?;
+                let node = self.nt.call_method0("view_current_node");
+                if is_ipc(&node, py) {
+                    ids.push(id);
+                }
+                let children = self.occurrence_inputs(&node)?;
+                stack.push((id, true));
+                stack.extend(children.iter().rev().map(|&child| (child, false)));
+                entry.insert(children);
+            }
+        }
+
+        let plan: String = unoptimized_ldf(self.frame)?
+            .call_method0("describe_optimized_plan")?
+            .extract()?;
+        let mut scans = described_ipc_scans(&plan);
+        if ids.len() != scans.len() {
+            return Ok(BTreeMap::new());
+        }
+        for (&id, scan) in ids.iter().zip(&mut scans) {
+            if let Some(display) = scan.row_index {
+                self.nt.call_method1("set_node", (id,))?;
+                let schema = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
+                if let Some((name, _)) = schema.iter().next() {
+                    let name: String = name.extract()?;
+                    scan.row_index = display.strip_prefix(&name).and_then(|rest| {
+                        (rest.is_empty()
+                            || rest
+                                .strip_prefix(" (offset: ")
+                                .and_then(|offset| offset.strip_suffix(')'))
+                                .is_some_and(|offset| offset.parse::<u64>().is_ok()))
+                        .then_some(&display[..name.len()])
+                    });
+                }
+            }
+        }
+
+        // A generated file-path column is always a String at the end of the
+        // scan schema. The display shows neither its name nor hidden paths.
+        let needs_json = scans
+            .iter()
+            .any(|scan| scan.count.is_some() || scan.display.contains(", "))
+            || postorder.iter().any(|node| {
+                is_ipc(&node.node, py)
+                    && node
+                        .schema
+                        .last()
+                        .is_some_and(|field| field.dtype == "String")
+            });
+        let serialized = if needs_json && sizes[&root] <= MAX_EXPANDED_NODES {
+            self.serialized_ipc_scans().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let aligned = align_ipc_scans(&scans, &serialized);
+        let mut result = BTreeMap::new();
+        for (position, (id, scan)) in ids.into_iter().zip(scans).enumerate() {
+            if let Some(aligned) = &aligned {
+                result.insert(id, aligned[position].clone());
+            } else if scan.count.is_none() {
+                // A path list can contain comma-space inside a filename. Prefer
+                // its exact JSON spelling whenever it matches the IR display.
+                let mut matches = serialized.iter().filter(|candidate| {
+                    candidate.row_index.as_deref() == scan.row_index
+                        && candidate.paths.join(", ") == scan.display
+                });
+                let (paths, include_file_paths) = if let Some(candidate) = matches.next() {
+                    let mut include = candidate.include_file_paths.clone();
+                    let mut same_paths = true;
+                    for other in matches {
+                        same_paths &= candidate.paths == other.paths;
+                        if other.include_file_paths != include {
+                            include = None;
+                        }
+                    }
+                    if !same_paths {
+                        continue;
+                    }
+                    (candidate.paths.clone(), include)
+                } else {
+                    (scan.display.split(", ").map(str::to_owned).collect(), None)
+                };
+                result.insert(
                     id,
-                    IpcBranch::Node {
-                        kind: branch,
-                        inputs,
+                    IpcScan {
+                        paths,
+                        row_index: scan.row_index.map(str::to_owned),
+                        include_file_paths,
                     },
                 );
             }
         }
-        let Some(&(root, _)) = shapes.get(&root) else {
-            return Ok(BTreeMap::new());
-        };
+        Ok(result)
+    }
+
+    fn serialized_ipc_scans(&self) -> PyResult<Vec<IpcScan>> {
+        let py = self.nt.py();
         let writer = Py::new(py, PlanWriter::for_ipc())?;
         self.frame
             .getattr("_ldf")?
             .call_method1("serialize_json", (writer.bind(py),))?;
-        let Some((dsl_root, dsl_nodes)) = writer.borrow_mut(py).take_ipc_plan() else {
-            return Ok(BTreeMap::new());
-        };
-        Ok(match_ipc_scans(root, &branches, dsl_root, &dsl_nodes))
+        let scans = writer.borrow_mut(py).take_ipc_scans().unwrap_or_default();
+        Ok(scans)
     }
 }
 
-fn match_ipc_scans(
-    root: NodeId,
-    ir: &BTreeMap<NodeId, IpcBranch>,
-    dsl_root: usize,
-    dsl: &[Arc<DslIpcNode>],
-) -> BTreeMap<NodeId, IpcScan> {
-    let mut scans = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    let mut pending = vec![(root, dsl_root)];
-    while let Some((id, plan)) = pending.pop() {
-        if !seen.insert((id, plan)) {
+fn is_ipc(node: &PyResult<super::Object<'_>>, py: Python<'_>) -> bool {
+    node.as_ref().is_err_and(|error| {
+        error.is_instance_of::<PyNotImplementedError>(py)
+            && error
+                .value(py)
+                .str()
+                .and_then(|value| Ok(value.to_str()? == "ipc scan"))
+                .unwrap_or(false)
+    })
+}
+
+struct DescribedScan<'a> {
+    display: &'a str,
+    row_index: Option<&'a str>,
+    count: Option<usize>,
+}
+
+fn described_ipc_scans(mut plan: &str) -> Vec<DescribedScan<'_>> {
+    let mut scans = Vec::new();
+    while let Some((prefix, rest)) = plan.split_once("Ipc SCAN [") {
+        plan = rest;
+        let indent = prefix.rsplit('\n').next().unwrap_or_default();
+        if !indent.bytes().all(|byte| byte == b' ') {
             continue;
         }
-        match (&ir[&id], dsl[plan].as_ref()) {
-            (IpcBranch::Scan, DslIpcNode::Scan(scan)) => match scans.entry(id) {
-                Entry::Vacant(entry) => {
-                    entry.insert(Some(scan));
-                }
-                Entry::Occupied(mut entry) if *entry.get() != Some(scan) => {
-                    entry.insert(None);
-                }
-                _ => {}
-            },
-            (
-                IpcBranch::Node { kind, inputs },
-                DslIpcNode::Branch {
-                    kind: dsl_kind,
-                    children,
-                },
-            ) if kind == dsl_kind => {
-                let flattened;
-                let children = if children.len() == inputs.len() {
-                    children
-                } else if *kind == "Union" {
-                    // Polars can flatten adjacent unions when building the IR.
-                    let Some(children) = flatten_union(children, inputs.len(), dsl) else {
-                        continue;
-                    };
-                    flattened = children;
-                    &flattened
-                } else {
-                    continue;
-                };
-                pending.extend(
-                    inputs
-                        .iter()
-                        .zip(children)
-                        .filter_map(|(&id, &plan)| Some((id?, plan?))),
-                );
-            }
-            _ => {}
+        // The formatter writes literal filenames, including embedded newlines.
+        let project = format!("]\n{indent}PROJECT ");
+        let Some((display, tail)) = rest.split_once(&project) else {
+            continue;
+        };
+        let row_index = tail
+            .lines()
+            .skip(1)
+            .map_while(|line| line.strip_prefix(indent))
+            .find(|line| {
+                !["PROJECT FIELDS: ", "SELECTION: ", "SLICE: "]
+                    .iter()
+                    .any(|prefix| line.starts_with(prefix))
+            })
+            .and_then(|line| line.strip_prefix("ROW_INDEX: "));
+        let truncated = display.rsplit_once(", ... ").and_then(|(first, rest)| {
+            let more: usize = rest.strip_suffix(" other sources")?.parse().ok()?;
+            Some((first, more.checked_add(1)?))
+        });
+        let (display, count) =
+            truncated.map_or((display, None), |(first, count)| (first, Some(count)));
+        // The visitor reports a different error for buffers and open files.
+        if !display.is_empty()
+            && !display.split(", ").all(|source| {
+                source == "open-file"
+                    || source
+                        .strip_suffix(" in-mem bytes")
+                        .is_some_and(|size| size.parse::<usize>().is_ok())
+            })
+        {
+            scans.push(DescribedScan {
+                display,
+                row_index,
+                count,
+            });
         }
+        // Resume at the closure of this scan to ignore scan-like text in paths.
+        plan = tail;
     }
     scans
-        .into_iter()
-        .filter_map(|(id, scan)| Some((id, scan?.clone())))
-        .collect()
 }
 
-fn flatten_union(
-    children: &[Option<usize>],
-    count: usize,
-    dsl: &[Arc<DslIpcNode>],
-) -> Option<Vec<Option<usize>>> {
-    let mut flattened = Vec::new();
-    let mut pending: Vec<_> = children.iter().rev().copied().collect();
-    while let Some(child) = pending.pop() {
-        match child.map(|id| dsl[id].as_ref()) {
-            Some(DslIpcNode::Branch {
-                kind: "Union",
-                children,
-            }) => {
-                pending.extend(children.iter().rev().copied());
-            }
-            _ => flattened.push(child),
-        }
-        if flattened.len() + pending.len() > count {
+fn align_ipc_scans(
+    described: &[DescribedScan<'_>],
+    serialized: &[IpcScan],
+) -> Option<Vec<IpcScan>> {
+    let mut serialized = serialized.iter();
+    let mut aligned = Vec::new();
+    for description in described {
+        let first = serialized.next()?.clone();
+        if first.row_index.as_deref() != description.row_index {
             return None;
         }
+        let mut paths = first.paths;
+        loop {
+            if let Some(count) = description.count {
+                if paths.first()?.as_str() != description.display || paths.len() > count {
+                    return None;
+                }
+                if paths.len() == count {
+                    break;
+                }
+            } else {
+                let joined = paths.join(", ");
+                if joined == description.display {
+                    break;
+                }
+                if !description.display.strip_prefix(&joined)?.starts_with(", ") {
+                    return None;
+                }
+            }
+            let next = serialized.next()?;
+            if next.row_index != first.row_index
+                || next.include_file_paths != first.include_file_paths
+            {
+                return None;
+            }
+            paths.extend(next.paths.iter().cloned());
+        }
+        aligned.push(IpcScan {
+            paths,
+            row_index: first.row_index,
+            include_file_paths: first.include_file_paths,
+        });
     }
-    (flattened.len() == count).then_some(flattened)
+    // Only use serialized metadata if the entire sequence agrees with the IR,
+    // allowing the coalescing that the display reports for adjacent IPC scans.
+    serialized.next().is_none().then_some(aligned)
 }

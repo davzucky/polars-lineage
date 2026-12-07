@@ -36,6 +36,10 @@ pub(crate) fn traverser<'py>(frame: &Object<'py>) -> PyResult<Object<'py>> {
         return Ok(frame.clone());
     }
 
+    unoptimized_ldf(frame)?.call_method0("visit")
+}
+
+fn unoptimized_ldf<'py>(frame: &Object<'py>) -> PyResult<Object<'py>> {
     let flags = frame
         .py()
         .import("polars")?
@@ -44,8 +48,7 @@ pub(crate) fn traverser<'py>(frame: &Object<'py>) -> PyResult<Object<'py>> {
         .getattr("_pyoptflags")?;
     frame
         .getattr("_ldf")?
-        .call_method1("with_optimizations", (flags,))?
-        .call_method0("visit")
+        .call_method1("with_optimizations", (flags,))
 }
 
 pub(crate) fn graph<'py>(
@@ -113,7 +116,7 @@ struct PendingNode<'py> {
 impl<'py> Walker<'_, 'py> {
     fn occurrence_inputs(&self, node: &PyResult<Object<'py>>) -> PyResult<Vec<NodeId>> {
         match node {
-            Ok(node) if kind(node)? == "Join" => {
+            Ok(node) if matches!(kind(node)?.as_str(), "Join" | "MergeSorted") => {
                 Ok(vec![attr(node, "input_left")?, attr(node, "input_right")?])
             }
             _ => self.nt.call_method0("get_inputs")?.extract(),

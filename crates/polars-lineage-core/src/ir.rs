@@ -341,6 +341,10 @@ pub enum ExprNode {
         #[serde(default)]
         height: FunctionHeight,
     },
+    ConcatList {
+        args: Vec<ExprId>,
+        length_args: Vec<ExprId>,
+    },
     Struct {
         fields: Vec<NamedExpr>,
     },

@@ -40,6 +40,7 @@ pub(super) fn map_columns(
                 .into_iter()
                 .map(|name| lookup(name))
                 .collect::<Result<Vec<_>, _>>()?;
+            let length = Provenance::combine_list_length(&values);
             let deps = Provenance::merge(values);
             output = index
                 .into_iter()
@@ -52,7 +53,8 @@ pub(super) fn map_columns(
             );
             output.insert(
                 value_name.clone(),
-                deps.direct(Transformation, "unpivot values", false),
+                deps.direct(Transformation, "unpivot values", false)
+                    .with_list_length(length),
             );
         }
         MapFunctionKind::Explode {

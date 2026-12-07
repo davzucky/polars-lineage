@@ -95,10 +95,36 @@ impl<'py> Walker<'_, 'py> {
                 }
             };
             if let ExprNode::Function { name, args, .. } = &node {
-                if name == "as_struct" {
-                    if let Some(fields) = self.struct_members(raw, args, scope)? {
-                        node = ExprNode::Struct { fields };
+                match name.as_str() {
+                    "as_struct" => {
+                        if let Some(fields) = self.struct_members(raw, args, scope)? {
+                            node = ExprNode::Struct { fields };
+                        }
                     }
+                    "ListFunction.Concat" => {
+                        let length_args = self.in_expr_scope(scope, || {
+                            let mut length_args = Vec::new();
+                            for &arg in args {
+                                let Ok(dtype) = self.nt.call_method1("get_dtype", (arg,)) else {
+                                    return Ok(None);
+                                };
+                                if matches!(
+                                    string(&dtype.call_method0("base_type")?)?.as_str(),
+                                    "List" | "Array"
+                                ) {
+                                    length_args.push(arg);
+                                }
+                            }
+                            Ok(Some(length_args))
+                        })?;
+                        if let Some(length_args) = length_args {
+                            node = ExprNode::ConcatList {
+                                args: args.clone(),
+                                length_args,
+                            };
+                        }
+                    }
+                    _ => {}
                 }
             }
             visit_children(&mut node, |id| {
@@ -121,6 +147,23 @@ impl<'py> Walker<'_, 'py> {
         })
     }
 
+    fn in_expr_scope<T>(
+        &self,
+        scope: &[FieldSchema],
+        read: impl FnOnce() -> PyResult<T>,
+    ) -> PyResult<T> {
+        let current: usize = self.nt.call_method0("get_node")?.extract()?;
+        let inputs: Vec<usize> = self.nt.call_method0("get_inputs")?.extract()?;
+        let input = inputs
+            .into_iter()
+            .find(|input| self.nodes.contains_key(input) && self.input_schema(&[*input]) == scope)
+            .unwrap_or(current);
+        self.nt.call_method1("set_node", (input,))?;
+        let result = read();
+        self.nt.call_method1("set_node", (current,))?;
+        result
+    }
+
     fn struct_members(
         &self,
         raw: ExprId,
@@ -129,15 +172,7 @@ impl<'py> Walker<'_, 'py> {
     ) -> PyResult<Option<Vec<NamedExpr>>> {
         // The visitor exposes argument IDs without their aliases. The resolved
         // struct dtype retains those names, using the schema the expression reads.
-        let current: usize = self.nt.call_method0("get_node")?.extract()?;
-        let inputs: Vec<usize> = self.nt.call_method0("get_inputs")?.extract()?;
-        let input = inputs
-            .into_iter()
-            .find(|input| self.nodes.contains_key(input) && self.input_schema(&[*input]) == scope)
-            .unwrap_or(current);
-        self.nt.call_method1("set_node", (input,))?;
-        let dtype = self.nt.call_method1("get_dtype", (raw,));
-        self.nt.call_method1("set_node", (current,))?;
+        let dtype = self.in_expr_scope(scope, || Ok(self.nt.call_method1("get_dtype", (raw,))))?;
         let Ok(dtype) = dtype else {
             return Ok(None);
         };
@@ -271,7 +306,7 @@ impl<'py> Walker<'_, 'py> {
     }
 }
 
-fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
+pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
     Ok(Some(match kind(expr)?.as_str() {
         "Column" => ExprNode::Column(attr(expr, "name")?),
         "Literal" => {
@@ -295,10 +330,16 @@ fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
             expr: attr(expr, "expr")?,
             dtype: string(&expr.getattr("dtype")?)?,
         },
-        "Agg" => ExprNode::Agg {
-            name: attr(expr, "name")?,
-            args: attr(expr, "arguments")?,
-        },
+        "Agg" => {
+            let mut name: String = attr(expr, "name")?;
+            if name == "count" && attr::<bool>(expr, "options")? {
+                name = "len".into();
+            }
+            ExprNode::Agg {
+                name,
+                args: attr(expr, "arguments")?,
+            }
+        }
         "Ternary" => ExprNode::Ternary {
             predicate: attr(expr, "predicate")?,
             truthy: attr(expr, "truthy")?,
@@ -532,7 +573,7 @@ fn function_height(name: &str, data: &Object<'_>) -> PyResult<FunctionHeight> {
     Ok(height)
 }
 
-fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut ExprId)) {
+pub(super) fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut ExprId)) {
     use ExprNode::*;
     match expr {
         Column(_) | Literal { .. } | Len | Opaque { .. } => {}
@@ -543,6 +584,7 @@ fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut ExprId)) {
         | Sort { expr }
         | Explode { expr, .. } => visit(expr),
         Agg { args, .. } | Function { args, .. } => args.iter_mut().for_each(visit),
+        ConcatList { args, length_args } => args.iter_mut().chain(length_args).for_each(visit),
         Struct { fields } => fields.iter_mut().for_each(|field| visit(&mut field.expr)),
         BinaryExpr { left, right, .. }
         | MinMaxBy {

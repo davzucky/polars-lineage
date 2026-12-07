@@ -156,9 +156,6 @@ impl Analyzer<'_> {
             value.rows = rows.clone();
         }
         if preserved_rows.is_none() || predicate.is_some() {
-            if !left_only {
-                value.rows.include_multiplicity_in_presence();
-            }
             value.add_row_dependencies(key_deps.clone(), Join, "join key");
         } else {
             value.add_dataset_lineage(key_deps.clone(), Join, "join key");

@@ -217,6 +217,10 @@ impl<'a> Expressions<'a> {
                     pending.push(args[0]);
                     height.may_drop_rows = true;
                 }
+                Function { name, .. } if is_unique(name) => {
+                    // The evaluated value already includes its operand's row presence.
+                    presence.push(self.get(id).indirect(FilterEffect, "distinct values"));
+                }
                 Function {
                     name,
                     args,
@@ -258,7 +262,8 @@ impl<'a> Expressions<'a> {
                 | Ternary { .. }
                 | Sort { .. }
                 | Struct { .. }
-                | StructField { .. } => pending.extend(self.children(id)?),
+                | StructField { .. }
+                | ConcatList { .. } => pending.extend(self.children(id)?),
             }
         }
         height.effects = RowSources {
@@ -280,7 +285,8 @@ impl<'a> Expressions<'a> {
             | ExprNode::BinaryExpr { .. }
             | ExprNode::Ternary { .. }
             | ExprNode::Struct { .. }
-            | ExprNode::StructField { .. } => true,
+            | ExprNode::StructField { .. }
+            | ExprNode::ConcatList { .. } => true,
             ExprNode::Function { height, .. } => *height == FunctionHeight::Elementwise,
             _ => false,
         })
@@ -309,7 +315,10 @@ impl<'a> Expressions<'a> {
             rows.presence
         };
         // These count-like outputs already expose the source row count explicitly.
-        if !matches!(name, "count" | "null_count" | "BooleanFunction.IsEmpty") {
+        if !matches!(
+            name,
+            "count" | "len" | "null_count" | "BooleanFunction.IsEmpty"
+        ) {
             controls = controls.without_covered_row_counts(&values);
         }
         Ok(
@@ -326,6 +335,7 @@ impl<'a> Expressions<'a> {
         control: Provenance,
     ) -> Provenance {
         self.get(expr)
+            .observe_nulls()
             .transform_values(subtype, description)
             .with_control(&control)
     }
@@ -371,6 +381,7 @@ impl<'a> Expressions<'a> {
             | Sort { expr }
             | Explode { expr, .. } => vec![*expr],
             Agg { args, .. } | Function { args, .. } => args.clone(),
+            ConcatList { args, length_args } => args.iter().chain(length_args).copied().collect(),
             MinMaxBy { expr, by, .. } => vec![*expr, *by],
             Struct { fields } => fields.iter().map(|field| field.expr).collect(),
             BinaryExpr { left, right, .. } => vec![*left, *right],
@@ -414,12 +425,12 @@ impl<'a> Expressions<'a> {
                 inferred.inferred = true;
                 inferred
             }
-            ExprNode::BinaryExpr { left, op, right } => {
-                self.many(&[*left, *right])
-                    .direct(Transformation, op, false)
-            }
+            ExprNode::BinaryExpr { left, op, right } => self
+                .many(&[*left, *right])
+                .observe_nulls()
+                .direct(Transformation, op, false),
             ExprNode::Cast { expr, dtype } => {
-                let value = self.get(*expr);
+                let value = self.get(*expr).observe_nulls();
                 let description = format!("cast to {dtype}");
                 if is_list_dtype(dtype) {
                     value.transform_struct(&description)
@@ -429,6 +440,13 @@ impl<'a> Expressions<'a> {
                         .direct(Transformation, &description, false)
                 }
             }
+            ExprNode::ConcatList { args, length_args } => self
+                .many(args)
+                .observe_nulls()
+                .direct(Transformation, "ListFunction.Concat", false)
+                .with_list_length(Some(Provenance::merge(
+                    length_args.iter().map(|&arg| self.get(arg).list_length()),
+                ))),
             ExprNode::Function { name, args, height } => match (name.as_str(), args.as_slice()) {
                 ("ListFunction.Length" | "ArrayFunction.Length", [expr]) => self
                     .get(*expr)
@@ -441,12 +459,22 @@ impl<'a> Expressions<'a> {
                 }
                 ("ListFunction.Concat", _) => {
                     Provenance::merge_choices(args.iter().map(|&arg| self.get(arg)))
+                        .observe_nulls()
                         .transform_struct(name)
                 }
                 ("BooleanFunction.IsNull" | "BooleanFunction.IsNotNull", _) => self
                     .many(args)
                     .observe_nulls()
                     .direct(Transformation, name, false),
+                (name, _) if is_unique(name) => {
+                    let rows = self
+                        .projection_height(args.iter().copied())?
+                        .rows(self.row_sources);
+                    self.many(args)
+                        .observe_nulls()
+                        .direct(Transformation, name, false)
+                        .with_control(&rows.presence.indirect(Filter, "distinct input rows"))
+                }
                 ("gather_every", [expr]) => {
                     self.select_positions(*expr, name, Provenance::default())?
                 }
@@ -468,8 +496,14 @@ impl<'a> Expressions<'a> {
                         self.many(args)
                     }
                     .direct(Transformation, name, is_masking(name))
-                    .with_list_length(length);
-                    if *height == FunctionHeight::Preserving || name == "diff" {
+                    .with_list_length(length)
+                    .observe_nulls();
+                    if *height == FunctionHeight::Preserving
+                        || matches!(
+                            name.as_str(),
+                            "diff" | "mode" | "unique_counts" | "value_counts"
+                        )
+                    {
                         self.with_operand_height(values, name, height_operands(name, args), true)?
                     } else {
                         values
@@ -486,15 +520,20 @@ impl<'a> Expressions<'a> {
                         )
                     })
                     .collect();
-                let mut value = Provenance::merge(fields.values().cloned());
-                value.members = Some(Rc::new(fields));
-                value
+                Provenance::from_members(fields)
             }
             ExprNode::StructField { expr, name } => self
                 .get(*expr)
                 .struct_field(name, &format!("StructFunction.FieldByName({name})")),
             ExprNode::Agg { name, args } => {
-                if name == "implode" {
+                if matches!(name.as_str(), "len" | "BooleanFunction.IsEmpty") {
+                    // Keep the operand mapping and derive height separately.
+                    // Nullability and list element counts do not affect height.
+                    let values =
+                        Provenance::merge(args.iter().map(|&arg| self.get(arg).value_paths()))
+                            .direct(Aggregation, name, is_masking(name));
+                    self.with_operand_height(values, name, args.iter().copied(), name == "len")?
+                } else if name == "implode" {
                     let height = self.projection_height(args.iter().copied())?;
                     let size = height
                         .rows(self.row_sources)
@@ -534,7 +573,6 @@ impl<'a> Expressions<'a> {
                             | "last_non_null"
                             | "BooleanFunction.Any"
                             | "BooleanFunction.All"
-                            | "BooleanFunction.IsEmpty"
                             | "BooleanFunction.HasNulls"
                             | "BitwiseFunction.And"
                             | "BitwiseFunction.Or"
@@ -561,6 +599,7 @@ impl<'a> Expressions<'a> {
                 truthy,
                 falsy,
             } => Provenance::merge_choices([self.get(*truthy), self.get(*falsy)])
+                .observe_nulls()
                 .transform_struct("conditional value")
                 .with_control(
                     &self
@@ -697,6 +736,10 @@ fn is_masking(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "hash" | "n_unique" | "count" | "len" | "null_count" | "approx_n_unique"
     )
+}
+
+fn is_unique(name: &str) -> bool {
+    matches!(name, "unique" | "unique_stable")
 }
 
 fn is_list_dtype(dtype: &str) -> bool {
