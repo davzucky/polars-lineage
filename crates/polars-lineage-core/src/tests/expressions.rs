@@ -1217,7 +1217,7 @@ fn invariant_reductions_strip_only_permutations_of_their_receiver() {
             assert!(fields.contains(&("dataframe_0", "a")), "{fields:?}");
             assert_eq!(
                 fields.contains(&("dataframe_0", "b")),
-                name == "quantile" || matches!(operand, 5 | 7),
+                matches!(operand, 5 | 7),
                 "{fields:?}"
             );
             assert_eq!(
@@ -2918,10 +2918,41 @@ fn window_reductions_observe_operand_dtype() {
             ("skew", 0, "Float64", true),
             ("kurtosis", 0, "Float64", true),
             ("entropy", 0, "Float64", true),
-            ("median", 0, "Int64", true),
-            ("quantile", 0, "Int64", true),
+            ("median", 0, "Int64", false),
+            ("quantile", 0, "UInt64", false),
+            ("median", 0, "Float64", true),
+            ("quantile", 0, "Float64", true),
+            ("sum", 0, "Duration('us')", false),
+            ("sum", 11, "String", false),
+            ("min", 12, "String", false),
+            ("sum", 13, "Duration('us')", false),
+            ("sum", 14, "Duration('us')", true),
         ]);
     graph.exprs.insert(10, binary("Operator.Gt", 3));
+    for (id, name, options) in [
+        (11, "StringFunction.Contains", None),
+        (12, "StringFunction.Uppercase", None),
+        (
+            13,
+            "TemporalFunction.TotalSeconds",
+            Some("(TemporalFunction.TotalSeconds, False)"),
+        ),
+        (
+            14,
+            "TemporalFunction.TotalSeconds",
+            Some("(TemporalFunction.TotalSeconds, True)"),
+        ),
+    ] {
+        graph.exprs.insert(
+            id,
+            ExprNode::Function {
+                name: name.into(),
+                args: vec![0],
+                height: FunctionHeight::Elementwise,
+                options: options.map(str::to_owned),
+            },
+        );
+    }
     for (name, arg, dtype, observes_order) in cases {
         let PlanNode::DataFrameScan { schema, .. } = graph.nodes.get_mut(&0).unwrap() else {
             unreachable!()
@@ -2954,6 +2985,11 @@ fn joined_window_list_reductions_observe_only_relevant_element_order() {
             ("Float64", "Sum", true),
             ("Unknown", "Sum", true),
             ("Int64", "Sum", false),
+            ("Duration('us')", "Sum", false),
+            ("UInt64", "Median", false),
+            ("Float64", "Median", true),
+            ("Int64", "First", true),
+            ("Int64", "Length", false),
             ("Int64", "Mean", true),
             ("Float64", "Min", true),
             ("String", "Max", false),
@@ -3010,7 +3046,9 @@ fn joined_window_list_reductions_observe_only_relevant_element_order() {
             if observes_order {
                 expected.push(("dataframe_0", "w"));
             }
-            expected.push(("dataframe_0", "x"));
+            if name != "Length" {
+                expected.push(("dataframe_0", "x"));
+            }
             assert_eq!(
                 refs(deps(&result, "out")),
                 expected,
@@ -3036,8 +3074,13 @@ fn float_literal_reductions_do_not_observe_frame_sort() {
             },
             PlanNode::Select {
                 input: 1,
-                exprs: vec![named("constant", 3), named("dependent", 5)],
-                schema: schema(&["constant", "dependent"]),
+                exprs: vec![
+                    named("constant", 3),
+                    named("dependent", 5),
+                    named("wrapped", 7),
+                    named("series", 9),
+                ],
+                schema: schema(&["constant", "dependent", "wrapped", "series"]),
             },
         ],
         [
@@ -3056,12 +3099,205 @@ fn float_literal_reductions_do_not_observe_frame_sort() {
                 right: 2,
             },
             sum(4),
+            ExprNode::Agg {
+                name: "first".into(),
+                args: vec![2],
+            },
+            sum(6),
+            ExprNode::Literal {
+                value: "literal series".into(),
+                dtype: "Float64".into(),
+                is_series: true,
+                non_null: true,
+            },
+            sum(8),
         ],
     );
     let result = analyze(&graph).unwrap();
-    assert!(deps(&result, "constant").is_empty());
+    for name in ["constant", "wrapped", "series"] {
+        assert!(deps(&result, name).is_empty(), "{name}");
+    }
     assert_eq!(
         refs(deps(&result, "dependent")),
         [("dataframe_0", "w"), ("dataframe_0", "x")]
     );
+}
+
+#[test]
+fn ordered_window_scalar_body_tracks_its_actual_operand_order() {
+    let aggregate = |name: &str, args| ExprNode::Agg {
+        name: name.into(),
+        args,
+    };
+    for (join_mapping, explode_mapping) in [(false, false), (true, false), (false, true)] {
+        let window = |function| ExprNode::Window {
+            function,
+            partition_by: vec![1],
+            order_by: vec![2],
+            order_options: Some(WindowOrderOptions::default()),
+            explode_mapping,
+            join_mapping,
+            rolling: false,
+        };
+        let outputs = ["min", "paired"];
+        let graph = plan(
+            [
+                memory(0, &["x", "g"]),
+                memory(1, &["w", "s"]),
+                PlanNode::Sort {
+                    input: 1,
+                    by: vec![named("s", 3)],
+                    schema: schema(&["w", "s"]),
+                },
+                PlanNode::HConcat {
+                    inputs: vec![0, 2],
+                    strict: false,
+                    schema: schema(&["x", "g", "w", "s"]),
+                },
+                PlanNode::Select {
+                    input: 3,
+                    exprs: vec![named("min", 8), named("paired", 9)],
+                    schema: schema(&outputs),
+                },
+            ],
+            [
+                col("x"),
+                col("g"),
+                col("w"),
+                col("s"),
+                ExprNode::Sort { expr: 0 },
+                ExprNode::BinaryExpr {
+                    left: 4,
+                    op: "Operator.Multiply".into(),
+                    right: 0,
+                },
+                aggregate("min", vec![4]),
+                aggregate("sum", vec![5]),
+                window(6),
+                window(7),
+            ],
+        );
+        let result = analyze(&graph).unwrap();
+        let mut expected = vec![
+            ("dataframe_0", "*"),
+            ("dataframe_0", "g"),
+            ("dataframe_0", "x"),
+            ("dataframe_1", "*"),
+        ];
+        assert_eq!(refs(deps(&result, "min")), expected);
+        expected.extend([("dataframe_1", "s"), ("dataframe_1", "w")]);
+        assert_eq!(refs(deps(&result, "paired")), expected);
+    }
+}
+
+#[test]
+fn list_unique_keeps_input_order_until_an_exact_sort() {
+    let list = |operation, arg| ExprNode::Function {
+        name: format!("ListFunction.{operation}"),
+        args: vec![arg],
+        height: FunctionHeight::Elementwise,
+        options: None,
+    };
+    let graph = plan(
+        [
+            memory(0, &["x", "g", "w"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("unique", 5), named("sorted", 7)],
+                schema: schema(&["unique", "sorted"]),
+            },
+        ],
+        [
+            col("x"),
+            col("g"),
+            col("w"),
+            ExprNode::Window {
+                function: 0,
+                partition_by: vec![1],
+                order_by: vec![2],
+                order_options: Some(WindowOrderOptions::default()),
+                explode_mapping: false,
+                join_mapping: true,
+                rolling: false,
+            },
+            list("Unique", 3),
+            list("First", 4),
+            list("Sort", 4),
+            list("First", 6),
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    for (field, order) in [("unique", true), ("sorted", false)] {
+        let mut expected = vec![("dataframe_0", "*"), ("dataframe_0", "g")];
+        if order {
+            expected.push(("dataframe_0", "w"));
+        }
+        expected.push(("dataframe_0", "x"));
+        assert_eq!(refs(deps(&result, field)), expected);
+    }
+}
+
+#[test]
+fn list_aggregation_binds_element_dtype_order_and_length() {
+    for dtype in ["Int64", "Float64"] {
+        let mut source = memory(0, &["x", "g", "w"]);
+        let PlanNode::DataFrameScan { schema: fields, .. } = &mut source else {
+            unreachable!()
+        };
+        fields[0].dtype = dtype.into();
+        let list_agg = |function| ExprNode::ListAgg { input: 3, function };
+        let agg = |name: &str| ExprNode::Agg {
+            name: name.into(),
+            args: vec![4],
+        };
+        let result = analyze(&plan(
+            [
+                source,
+                PlanNode::Select {
+                    input: 0,
+                    exprs: vec![named("size", 8), named("min", 9), named("first", 10)],
+                    schema: schema(&["size", "min", "first"]),
+                },
+            ],
+            [
+                col("x"),
+                col("g"),
+                col("w"),
+                ExprNode::Window {
+                    function: 0,
+                    partition_by: vec![1],
+                    order_by: vec![2],
+                    order_options: Some(WindowOrderOptions::default()),
+                    explode_mapping: false,
+                    join_mapping: true,
+                    rolling: false,
+                },
+                ExprNode::Element,
+                ExprNode::Len,
+                agg("min"),
+                agg("first"),
+                list_agg(5),
+                list_agg(6),
+                list_agg(7),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(
+            refs(deps(&result, "size")),
+            [("dataframe_0", "*"), ("dataframe_0", "g")]
+        );
+        let mut expected = vec![
+            ("dataframe_0", "*"),
+            ("dataframe_0", "g"),
+            ("dataframe_0", "x"),
+        ];
+        if dtype == "Float64" {
+            expected.insert(2, ("dataframe_0", "w"));
+        }
+        assert_eq!(refs(deps(&result, "min")), expected);
+        if dtype == "Int64" {
+            expected.insert(2, ("dataframe_0", "w"));
+        }
+        assert_eq!(refs(deps(&result, "first")), expected);
+    }
 }

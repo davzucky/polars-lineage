@@ -1,6 +1,6 @@
 import json
 import sys
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -3411,13 +3411,11 @@ def test_permutation_invariant_reductions_omit_sort_keys(validate_event: Any) ->
         if name in {
             "float_cast",
             "mean",
-            "median",
             "std",
             "var",
             "skew",
             "kurtosis",
             "entropy",
-            "quantile",
         }:
             assert ("right", "k") in refs
         else:
@@ -3549,7 +3547,7 @@ def test_wrapped_sorted_reductions_preserve_key_height(include: bool, validate_e
     for name, field in _validated_facet(query, validate_event)["fields"].items():
         refs = {(dep["name"], dep["field"]) for dep in field["inputFields"]}
         assert {("left", "x"), ("right", "keep")} <= refs
-        assert (("right", "k") in refs) == (name in {"cast", "quantile"})
+        assert (("right", "k") in refs) == (name == "cast")
 
 
 def test_sorted_reduction_keeps_sort_key_when_pairing_two_columns(validate_event: Any) -> None:
@@ -3689,7 +3687,7 @@ def test_window_list_element_order_is_separate_from_content(
         (items.list.min(), 1, False),
         (items.list.max(), 2, False),
         (items.list.mean(), 4 / 3, True),
-        (items.list.median(), 1, True),
+        (items.list.median(), 1, False),
         (items.list.std(), pytest.approx(1 / 3**0.5), True),
         (items.list.var(), pytest.approx(1 / 3), True),
         (items.list.count_matches(1), 2, False),
@@ -5276,7 +5274,12 @@ def test_order_sensitive_scalar_statistics_observe_permutation(
     projected: bool, validate_event: Any
 ) -> None:
     for name in ("skew", "kurtosis", "entropy", "mean", "median", "quantile", "std", "var"):
-        values = [1e-15, 1e-15, 1.0] if name == "entropy" else [10**16, 10**16 + 2, 10**16 + 6]
+        if name == "entropy":
+            values = [1e-15, 1e-15, 1.0]
+        elif name in {"median", "quantile"}:
+            values = [-0.0, 0.0, 0.0]
+        else:
+            values = [10**16, 10**16 + 2, 10**16 + 6]
         frame = _round20_source("A", g=[0, 0, 0], x=values, w=[0, 2, 1])
         operand = pl.col("x").over("g", order_by="w", mapping_strategy="explode")
         if projected:
@@ -5296,7 +5299,7 @@ def test_float_reduction_only_observes_order_for_frame_dependent_inputs(
         ((pl.lit(1.0) + pl.lit(0.5)).sum(), set()),
         ((pl.col("x") + 1.5).sum(), {"A.w", "A.x"}),
         (pl.lit(1.5).repeat_by(pl.col("n")).explode().sum(), {"A.n", "A.w"}),
-        (pl.lit(pl.Series([1.5, 2.0, 3.0])).sum(), {"A.w"}),
+        (pl.lit(pl.Series([1.5, 2.0, 3.0])).sum(), set()),
     ]:
         assert _round20_refs(frame.select(out=expr), validate_event) == expected
 
@@ -5434,3 +5437,239 @@ def test_nested_extrema_only_keep_order_for_inexact_members(
     assert _round20_refs(query, validate_event) == (
         {"A.*", "A.g", "A.x", "A.w"} if dtype == pl.Float64 else {"A.*", "A.g", "A.x"}
     )
+
+
+@pytest.mark.parametrize("mapping", ["group_to_rows", "join", "explode"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_window_order_key_on_independently_sorted_branch(
+    mapping: Any, reverse: bool, validate_event: Any
+) -> None:
+    x = pl.col("x")
+    left = _round20_source("A", x=[1, 2, 3], g=[0, 0, 0])
+    right = _round20_source("B", w=[0, 1, 2], s=[0, 2, 1] if reverse else [0, 1, 2]).sort("s")
+    frame = pl.concat([left, right], how="horizontal")
+    paired = frame.select(
+        out=(x.sort() * x).sum().over("g", order_by="w", mapping_strategy=mapping)
+    )
+    assert paired.collect()["out"].to_list() == [13 if reverse else 14] * (
+        1 if mapping == "explode" else 3
+    )
+    assert _round20_refs(paired, validate_event) == {"A.g", "A.x", "B.w", "B.s"}
+    first = frame.select(out=x.first().over("g", order_by="w", mapping_strategy=mapping))
+    assert _round20_refs(first, validate_event) == {"A.g", "A.x", "B.w", "B.s"}
+    invariant = frame.select(out=x.sort().min().over("g", order_by="w", mapping_strategy=mapping))
+    assert _round20_refs(invariant, validate_event) == {"A.g", "A.x"}
+
+
+@pytest.mark.parametrize("mapping", ["group_to_rows", "join", "explode"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_independently_sorted_partition_controls_group_membership(
+    mapping: Any, reverse: bool, validate_event: Any
+) -> None:
+    left = _round20_source("A", x=[1, 2, 3], w=[0, 1, 2])
+    right = _round20_source("B", g=[0, 0, 1], s=[0, 2, 1] if reverse else [0, 1, 2]).sort("s")
+    query = pl.concat([left, right], how="horizontal").select(
+        out=pl.col("x").sum().over("g", order_by="w", mapping_strategy=mapping)
+    )
+    if mapping == "explode":
+        expected = [4, 2] if reverse else [3, 3]
+    else:
+        expected = [4, 2, 4] if reverse else [3, 3, 3]
+    assert query.collect()["out"].to_list() == expected
+    assert _round20_refs(query, validate_event) == {"A.x", "B.g", "B.s"}
+
+
+@pytest.mark.parametrize("projected", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_list_transforms_keep_observable_element_order(
+    projected: bool, reverse: bool, validate_event: Any
+) -> None:
+    frame = _round20_source("A", x=[4, 2, 3], g=[0] * 3, w=[1, 0, 2] if reverse else [0, 1, 2])
+    items = pl.col("x").over("g", order_by="w", mapping_strategy="join")
+    if projected:
+        frame, items = frame.select(items=items), pl.col("items")
+    for transformed in (
+        items.list.unique(),
+        items.list.unique(maintain_order=True),
+        items.list.drop_nulls(),
+        items.list.slice(0, 2),
+        items.list.head(2),
+        items.list.tail(2),
+        items.list.reverse(),
+        items.list.shift(1),
+        items.list.gather([0, 1]),
+        items.list.sample(n=3, seed=5),
+        items.list.set_union([9]),
+        items.list.set_intersection([2, 4]),
+        items.list.set_difference([9]),
+        items.list.set_symmetric_difference([9]),
+        items.list.to_array(3).arr.unique(),
+    ):
+        query = frame.select(out=transformed.list.first())
+        assert "A.w" in _round20_refs(query, validate_event), transformed
+    query = frame.select(out=items.list.unique().list.first())
+    assert query.collect()["out"].to_list() == [2 if reverse else 4] * 3
+    for transformed in (items, items.list.unique(), items.list.reverse(), items.list.drop_nulls()):
+        query = frame.select(out=transformed.list.sort().list.first())
+        assert query.collect()["out"].to_list() == [2] * 3
+        assert _round20_refs(query, validate_event) == {"A.*", "A.g", "A.x"}
+
+
+def test_wrapped_literals_and_literal_series_ignore_frame_sort(validate_event: Any) -> None:
+    frame = _round20_source("A", x=[1.0, 2.0, 3.0], w=[2, 0, 1]).sort("w")
+    for expr, expected in [
+        (pl.lit(1.5).first().sum(), 1.5),
+        (pl.lit(pl.Series([1.5, 2.5])).sum(), 4.0),
+        (pl.when(pl.lit(True)).then(pl.lit(-1.5).abs()).otherwise(3).sum(), 1.5),
+    ]:
+        query = frame.select(out=expr)
+        assert query.collect().item() == expected
+        assert _round20_refs(query, validate_event) == set()
+    for expr in (pl.len(), pl.repeat(1.5, pl.len()).sum(), pl.int_range(0, pl.len()).sum()):
+        assert _round20_refs(frame.select(out=expr), validate_event) == {"A.*"}
+    assert _round20_refs(frame.select(out=pl.col("x").sum()), validate_event) == {"A.w", "A.x"}
+
+
+@pytest.mark.parametrize(
+    ("values", "operand", "use_min"),
+    [
+        (["b", "a", "c"], pl.col("x").str.contains("a"), False),
+        (["b", "a", "c"], pl.col("x").str.to_uppercase(), True),
+        (["b", "a", "c"], pl.col("x").str.len_chars(), False),
+        ([b"b", b"a", b"c"], pl.col("x").bin.contains(b"a"), False),
+        ([[1], [2, 3], [4]], pl.col("x").list.len(), False),
+    ],
+)
+def test_inline_exact_function_dtype_matches_projected_dtype(
+    values: Any, operand: pl.Expr, use_min: bool, validate_event: Any
+) -> None:
+    frame = _round20_source("A", x=values, g=[0] * 3, w=[2, 0, 1])
+    for scoped, expr in [(frame, operand), (frame.with_columns(v=operand), pl.col("v"))]:
+        reduction = expr.min() if use_min else expr.sum()
+        assert _round20_refs(
+            scoped.select(out=reduction.over("g", order_by="w")), validate_event
+        ) == {"A.g", "A.x"}
+    assert _round20_refs(
+        frame.select(out=operand.cast(pl.Float64, strict=False).sum().over("g", order_by="w")),
+        validate_event,
+    ) == {"A.g", "A.w", "A.x"}
+
+
+@pytest.mark.parametrize("projected", [False, True])
+@pytest.mark.parametrize("dtype", [pl.Int64, pl.Float64])
+def test_list_agg_uses_element_order_dtype_and_length(
+    projected: bool, dtype: Any, validate_event: Any
+) -> None:
+    for keys, values in [([0, 1, 2], [4, None, 2]), ([1, 2, 0], [4, 3, 2])]:
+        frame = _round20_source("A", x=pl.Series(values, dtype=dtype), g=[0] * 3, w=keys)
+        items = pl.col("x").over("g", order_by="w", mapping_strategy="join")
+        if projected:
+            frame, items = frame.select(items=items), pl.col("items")
+        deps = {"A.*", "A.g", "A.x"}
+        ordered = deps | {"A.w"}
+        for expr, expected, refs in [
+            (pl.len(), 3, {"A.*", "A.g"}),
+            (pl.len().cast(pl.Int64), 3, {"A.*", "A.g"}),
+            (pl.element().sort().min(), 2, ordered if dtype == pl.Float64 else deps),
+            (
+                (pl.element() + 1).sum(),
+                sum(x + 1 for x in values if x is not None),
+                ordered if dtype == pl.Float64 else deps,
+            ),
+            (pl.element().min(), 2, ordered if dtype == pl.Float64 else deps),
+            (pl.element().first(), 4 if keys[0] == 0 else 2, ordered),
+            (
+                pl.element().sum(),
+                sum(x for x in values if x is not None),
+                ordered if dtype == pl.Float64 else deps,
+            ),
+        ]:
+            query = frame.select(out=items.list.agg(expr))
+            assert query.collect()["out"].to_list() == [expected] * 3
+            assert _round20_refs(query, validate_event) == refs
+
+
+@pytest.mark.parametrize("mapping", ["group_to_rows", "join", "explode"])
+def test_window_scalar_reductions_observe_order_through_their_operands(
+    mapping: Any, validate_event: Any
+) -> None:
+    x = pl.col("x")
+    frame = _round20_source("A", x=[1, 3, 2], g=[0] * 3, w=[1, 2, 0])
+    for body, observes in [
+        (x.sort().min(), False),
+        (x.filter(x > 0).sum(), False),
+        (x.min().first(), False),
+        (pl.struct(m=x.min()), False),
+        (x.filter(pl.int_range(0, pl.len()) == 0).sum(), True),
+        (x.filter(x > x.first()).sum(), True),
+        (x.mean(), True),
+        (x.first(), True),
+        (x.cast(pl.Float64).sort().min(), True),
+    ]:
+        query = frame.select(out=body.over("g", order_by="w", mapping_strategy=mapping))
+        query.collect()
+        refs = _round20_refs(query, validate_event)
+        assert {"A.x", "A.g"} <= refs
+        assert ("A.w" in refs) == observes, body
+
+
+@pytest.mark.parametrize("mapping", ["group_to_rows", "join", "explode"])
+def test_float_sort_then_min_still_observes_window_tie_order(
+    mapping: Any, validate_event: Any
+) -> None:
+    values = set()
+    for keys in ([0, 1], [1, 0]):
+        frame = _round20_source("A", x=[-0.0, 0.0], g=[0, 0], w=keys)
+        window = pl.col("x").sort().min().over("g", order_by="w", mapping_strategy=mapping)
+        query = frame.select(out=1.0 / window)
+        values.update(query.collect()["out"].to_list())
+        assert _round20_refs(query, validate_event) == {"A.g", "A.w", "A.x"}
+    assert values == {float("-inf"), float("inf")}
+
+
+def test_temporal_functions_only_infer_exact_results_for_nonfractional_options(
+    validate_event: Any,
+) -> None:
+    x = pl.col("x")
+    durations = _round20_source(
+        "A", x=[timedelta(milliseconds=i) for i in (500, 1500, 3000)], g=[0] * 3, w=[2, 0, 1]
+    )
+    datetimes = durations.with_columns(x=pl.lit(datetime(2026, 1, 1)) + x)
+    for frame, operand, observes_order in [
+        (durations, x.dt.total_seconds(), False),
+        (durations, x.dt.total_seconds(fractional=True), True),
+        (datetimes, x.dt.year(), False),
+        (datetimes, x.dt.second(fractional=True), True),
+    ]:
+        query = frame.select(out=operand.sum().over("g", order_by="w"))
+        query.collect()
+        refs = {"A.g", "A.x"} | ({"A.w"} if observes_order else set())
+        assert _round20_refs(query, validate_event) == refs
+
+
+@pytest.mark.parametrize("keys", [(0, 1, 2), (2, 0, 1), (1, 2, 0)])
+def test_exact_quantiles_medians_and_duration_sums_ignore_input_order(
+    keys: tuple[int, ...],
+    validate_event: Any,
+) -> None:
+    x = pl.col("x")
+    frame = _round20_source("A", x=pl.Series([4, 2, 3], dtype=pl.UInt64), w=keys, g=[0] * 3)
+    for expr in (x.median(), x.quantile(0.5, interpolation="nearest")):
+        query = frame.sort("w").select(out=expr)
+        assert query.collect().item() == 3.0
+        assert _round20_refs(query, validate_event) == {"A.x"}
+    items = x.over("g", order_by="w", mapping_strategy="join")
+    query = frame.select(out=items.list.median())
+    assert query.collect()["out"].to_list() == [3.0] * 3
+    assert _round20_refs(query, validate_event) == {"A.*", "A.g", "A.x"}
+
+    durations = frame.with_columns(x=x.cast(pl.Int64).cast(pl.Duration("us")))
+    for expr, refs in [
+        (x.sum().over("g", order_by="w"), {"A.g", "A.x"}),
+        (items.list.sum(), {"A.*", "A.g", "A.x"}),
+    ]:
+        query = durations.select(out=expr)
+        assert query.collect()["out"].to_list() == [timedelta(microseconds=9)] * 3
+        assert _round20_refs(query, validate_event) == refs
+    float_query = frame.with_columns(x=x.cast(pl.Float64)).select(out=items.list.median())
+    assert _round20_refs(float_query, validate_event) == {"A.*", "A.g", "A.w", "A.x"}

@@ -976,7 +976,11 @@ fn function_height(name: &str, data: &Object<'_>) -> PyResult<FunctionHeight> {
 pub(super) fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut ExprId)) {
     use ExprNode::*;
     match expr {
-        Column(_) | Literal { .. } | Len | Opaque { .. } => {}
+        Column(_) | Element | Literal { .. } | Len | Opaque { .. } => {}
+        ListAgg { input, function } => {
+            visit(input);
+            visit(function);
+        }
         Alias { expr, .. }
         | Inferred { expr, .. }
         | Cast { expr, .. }
@@ -1307,6 +1311,14 @@ fn recover_builtin(
     let display = display.trim();
     let node = if display == "len()" {
         ExprNode::Len
+    } else if display == "element()" {
+        ExprNode::Element
+    } else if let Some((left, op, right)) = displayed_binary(display) {
+        ExprNode::BinaryExpr {
+            left: recover_builtin(left, scope, nodes, depth + 1, false)?,
+            op: format!("Operator.{op}"),
+            right: recover_builtin(right, scope, nodes, depth + 1, false)?,
+        }
     } else if let Some(name) = displayed_column(display) {
         scope
             .iter()
@@ -1315,7 +1327,7 @@ fn recover_builtin(
     } else if is_display_scalar(display) {
         ExprNode::Literal {
             value: display.into(),
-            dtype: String::new(),
+            dtype: displayed_literal_dtype(display).into(),
             is_series: false,
             non_null: display.rsplit(": ").next() != Some("null"),
         }
@@ -1367,11 +1379,16 @@ fn recover_builtin(
             (
                 "",
                 "implode" | "first" | "last" | "min" | "max" | "sum" | "mean" | "median"
-                | "product" | "count" | "null_count" | "n_unique",
+                | "product" | "count" | "len" | "null_count" | "n_unique",
                 "",
             ) => ExprNode::Agg {
                 name: method.into(),
                 args: vec![expr],
+            },
+            ("", "sort", "asc" | "desc") => ExprNode::Sort { expr },
+            ("", "filter", predicate) => ExprNode::Filter {
+                input: expr,
+                by: recover_builtin(predicate, scope, nodes, depth + 1, false)?,
             },
             ("", "get" | "gather", index) => ExprNode::Gather {
                 expr,
@@ -1464,6 +1481,20 @@ fn recover_builtin(
                 }
             }
             ("list" | "arr" | "array", "eval" | "agg", arg) if named_columns(arg).is_empty() => {
+                // Both versions serialize list.agg as Eval/ListAgg, but
+                // their visitors omit the receiver and evaluation expression.
+                if namespace == "list" && method == "agg" {
+                    let start = nodes.len();
+                    if let Some(function) = recover_builtin(arg, &[], nodes, depth + 1, false) {
+                        let id = nodes.len();
+                        nodes.push(ExprNode::ListAgg {
+                            input: expr,
+                            function,
+                        });
+                        return Some(id);
+                    }
+                    nodes.truncate(start);
+                }
                 let operation = match arg {
                     "element().unique()" => "Unique",
                     "element().unique_stable()" => "Unique(stable)",
@@ -1510,6 +1541,56 @@ fn recover_builtin(
     let id = nodes.len();
     nodes.push(node);
     Some(id)
+}
+
+fn displayed_binary(display: &str) -> Option<(&str, &str, &str)> {
+    let inner = display.strip_prefix('(')?.strip_suffix(')')?;
+    let mut nesting = 0usize;
+    let mut binary = None;
+    for (index, ch) in punctuation(inner) {
+        match ch {
+            '(' | '[' | '{' => nesting += 1,
+            ')' | ']' | '}' => nesting = nesting.checked_sub(1)?,
+            ' ' if nesting == 0 && binary.is_none() => {
+                let Some((op, right)) = inner[index + 1..].split_once(' ') else {
+                    continue;
+                };
+                let op = match op {
+                    "+" => "Plus",
+                    "-" => "Minus",
+                    "*" => "Multiply",
+                    "/" => "TrueDivide",
+                    "//" => "FloorDivide",
+                    "%" => "Modulus",
+                    "==" => "Eq",
+                    "!=" => "NotEq",
+                    ">" => "Gt",
+                    ">=" => "GtEq",
+                    "<" => "Lt",
+                    "<=" => "LtEq",
+                    _ => continue,
+                };
+                binary = Some((&inner[..index], op, right));
+            }
+            _ => {}
+        }
+    }
+    binary.filter(|_| nesting == 0)
+}
+
+fn displayed_literal_dtype(display: &str) -> &'static str {
+    let value = display.rsplit(": ").next().unwrap_or(display);
+    if value.parse::<i128>().is_ok() {
+        "Int128"
+    } else if value.parse::<f64>().is_ok() {
+        "Float64"
+    } else if matches!(value, "true" | "false") {
+        "Boolean"
+    } else if value == "null" {
+        "Null"
+    } else {
+        ""
+    }
 }
 
 fn is_display_scalar(display: &str) -> bool {

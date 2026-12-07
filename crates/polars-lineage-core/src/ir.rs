@@ -328,6 +328,11 @@ pub struct WindowOrderOptions {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ExprNode {
     Column(String),
+    Element,
+    ListAgg {
+        input: ExprId,
+        function: ExprId,
+    },
     Literal {
         value: String,
         dtype: String,

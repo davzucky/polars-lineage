@@ -61,6 +61,7 @@ enum OrderEpoch {
     StableExprSort(usize),
     ExplodedWindow(Rc<ExplodedWindowPermutation>),
     FramePosition(NodeId),
+    ScopedInput(NodeId, ExprId, bool),
     CartesianSide(NodeId, bool, Box<Self>),
     JoinRight(NodeId, Box<Self>),
     UnionArms(NodeId, Vec<usize>, Box<Self>),
@@ -123,6 +124,13 @@ impl RowSources {
             std::mem::take(&mut self.presence),
             std::mem::take(&mut self.multiplicity),
         ]);
+    }
+
+    fn add_epoch(&mut self, epoch: &OrderEpoch, order: &Provenance) {
+        self.epochs.insert(epoch.clone(), order.clone());
+        for rows in self.column_rows.values_mut() {
+            Rc::make_mut(rows).add_epoch(epoch, order);
+        }
     }
 
     fn add_ordering(&mut self, sources: Provenance) {
