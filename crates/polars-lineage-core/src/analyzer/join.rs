@@ -410,24 +410,32 @@ impl Analyzer<'_> {
             let matched_keys = if is_right { matched_to_left } else { None };
             let follows_left_order =
                 matches!(maintain_order, JoinOrder::Left | JoinOrder::LeftRight);
-            let (rows, observes_alignment) = input_scope.join_scope(&JoinScope {
+            let (rows, alignment) = input_scope.join_scope(&JoinScope {
                 node: id,
                 is_right,
                 cartesian,
                 input: &input.rows,
                 output: preserved_scope,
-                payload_keys: (!preserves_input && !left_on.is_empty()).then_some(keys),
+                payload_keys: (!left_on.is_empty()).then_some(keys),
                 matched_keys,
                 skip_input_order: is_right && unique_right_in_left_order,
                 follows_left_order,
             });
+            // Matching consumes the input permutation, so later expressions
+            // can see identical joined epochs even when the values changed.
+            if !left_only {
+                if let Some(control) = &alignment {
+                    let payload = value.columns.get_mut(output).expect("retained join column");
+                    *payload = std::mem::take(payload).with_control(control);
+                }
+            }
             if let Some(previous) = value.rows.column_rows.get_mut(output) {
                 let scopes = [(previous.as_ref(), true), (&rows, true)];
                 *previous = Rc::new(RowSources::union_scopes(id, &scopes).expect("join scopes"));
             } else if cartesian
                 || (follows_left_order
                     && matched_keys.is_some_and(|keys| !keys.ordering.is_empty()))
-                || observes_alignment
+                || alignment.is_some()
                 || input.rows.column_rows.contains_key(name)
                 || !rows.epochs.is_empty()
                 || !rows.branch_order.is_empty()
@@ -504,7 +512,7 @@ struct JoinScope<'a> {
 }
 
 impl RowSources {
-    fn join_scope(&self, join: &JoinScope<'_>) -> (Self, bool) {
+    fn join_scope(&self, join: &JoinScope<'_>) -> (Self, Option<Provenance>) {
         let JoinScope {
             node,
             is_right,
@@ -555,10 +563,11 @@ impl RowSources {
                 .clone()
                 .without_covered_row_counts(&input.multiplicity),
         ]);
-        let alignment = payload_keys.and_then(|keys| Self::paired_order([keys, self]));
-        let observes_alignment = alignment.is_some();
-        if let Some(alignment) = alignment {
-            scope.add_presence(alignment.indirect(Join, "join payload alignment"));
+        let alignment = payload_keys
+            .and_then(|keys| Self::paired_order([keys, self]))
+            .map(|order| order.indirect(Join, "join payload alignment"));
+        if let Some(alignment) = &alignment {
+            scope.add_presence(alignment.clone());
         }
         if cartesian {
             // Each factor has its own sequence of values.
@@ -588,7 +597,7 @@ impl RowSources {
                 )
             })
             .collect();
-        (scope, observes_alignment)
+        (scope, alignment)
     }
 }
 

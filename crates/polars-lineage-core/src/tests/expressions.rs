@@ -1761,6 +1761,13 @@ fn stable_sort_keys_keep_identity_only_when_the_ir_captures_it() {
     let clip = function("clip", vec![2, 11, 13], "('clip', True, True)");
     let other_clip = function("clip", vec![2, 11, 14], "('clip', True, True)");
     let to_integer = |dtype| function("StringFunction.ToInteger", vec![2, 11], dtype);
+    let json_decode = |dtype| function("StringFunction.JsonDecode", vec![2], dtype);
+    let nanosecond_bins = ExprNode::Function {
+        name: "bin_intervals".into(),
+        args: vec![2],
+        height: FunctionHeight::Elementwise,
+        options: None,
+    };
     let bound = |value| ExprNode::Literal {
         value,
         dtype: "Int64".into(),
@@ -1779,6 +1786,9 @@ fn stable_sort_keys_keep_identity_only_when_the_ir_captures_it() {
         (clip, other_clip, true),
         (to_integer("Int8"), to_integer("Int8"), false),
         (to_integer("Int8"), to_integer("Int64"), true),
+        (json_decode("Int64"), json_decode("Int64"), false),
+        (json_decode("Int64"), json_decode("Float64"), true),
+        (nanosecond_bins.clone(), nanosecond_bins, true),
     ] {
         graph.exprs.insert(3, first);
         graph.exprs.insert(4, second);
@@ -2097,4 +2107,185 @@ fn opaque_expression_and_its_mask_observe_filtered_rows_after_projection() {
             [("dataframe_0", "k"), ("dataframe_0", "v")]
         );
     }
+}
+
+#[test]
+fn strict_cast_keeps_a_non_null_length_out_of_the_product_null_mask() {
+    let function = |name: &str, arg| ExprNode::Function {
+        name: name.into(),
+        args: vec![arg],
+        height: FunctionHeight::Elementwise,
+        options: None,
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "y", "k"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("out", 8)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("k"),
+            ExprNode::SortBy {
+                expr: 0,
+                by: vec![2],
+                stable: None,
+            },
+            ExprNode::ConcatList {
+                args: vec![3],
+                length_args: vec![],
+            },
+            function("ListFunction.Length", 4),
+            ExprNode::Cast {
+                expr: 5,
+                dtype: "Float64".into(),
+                options: Some(0),
+            },
+            ExprNode::BinaryExpr {
+                left: 6,
+                right: 1,
+                op: "Operator.Multiply".into(),
+            },
+            function("BooleanFunction.IsNull", 7),
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    assert_eq!(refs(deps(&result, "out")), [("dataframe_0", "y")]);
+
+    graph.exprs.insert(
+        6,
+        ExprNode::Cast {
+            expr: 5,
+            dtype: "Int8".into(),
+            options: Some(1),
+        },
+    );
+    let result = analyze(&graph).unwrap();
+    assert_eq!(
+        refs(deps(&result, "out")),
+        [("dataframe_0", "k"), ("dataframe_0", "y")]
+    );
+}
+
+#[test]
+fn opaque_batch_observes_projected_away_cross_join_rows() {
+    let result = analyze(&plan(
+        [
+            memory(0, &["x"]),
+            memory(1, &["p"]),
+            PlanNode::Join {
+                input_left: 0,
+                input_right: 1,
+                left_on: vec![],
+                right_on: vec![],
+                join_type: JoinKind::Cross,
+                validation: JoinValidation::ManyToMany,
+                maintain_order: JoinOrder::None,
+                suffix: "_right".into(),
+                predicate: None,
+                coalesce: None,
+                schema: schema(&["x", "p"]),
+            },
+            PlanNode::SimpleProjection {
+                input: 2,
+                columns: vec!["x".into()],
+                schema: schema(&["x"]),
+            },
+            PlanNode::Select {
+                input: 3,
+                exprs: vec![named("out", 0)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [ExprNode::Opaque {
+            description: "opaque_udf:python expression".into(),
+            referenced_columns: vec!["x".into()],
+        }],
+    ))
+    .unwrap();
+    assert_eq!(result.fields["out"].confidence, Confidence::Inferred);
+    assert_eq!(
+        refs(deps(&result, "out")),
+        [("dataframe_0", "x"), ("dataframe_1", "*")]
+    );
+}
+
+#[test]
+fn exploded_windows_with_different_partitions_observe_frame_order_when_paired() {
+    let window = |key| ExprNode::Window {
+        function: 3,
+        partition_by: vec![key],
+        order_by: vec![],
+        explode_mapping: true,
+        join_mapping: false,
+        rolling: false,
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "y", "k"]),
+            PlanNode::Sort {
+                input: 0,
+                by: vec![named("k", 2)],
+                schema: schema(&["x", "y", "k"]),
+            },
+            PlanNode::Select {
+                input: 1,
+                exprs: vec![named("n", 4), named("m", 5)],
+                schema: schema(&["n", "m"]),
+            },
+            PlanNode::Select {
+                input: 2,
+                exprs: vec![named("out", 9), named("sum", 10), named("len", 11)],
+                schema: schema(&["out", "sum", "len"]),
+            },
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("k"),
+            ExprNode::Len,
+            window(0),
+            window(1),
+            col("n"),
+            col("m"),
+            ExprNode::BinaryExpr {
+                left: 6,
+                right: 7,
+                op: "Operator.Multiply".into(),
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![8],
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![6],
+            },
+            ExprNode::Agg {
+                name: "len".into(),
+                args: vec![6],
+            },
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    assert_eq!(
+        refs(deps(&result, "out")),
+        [
+            ("dataframe_0", "*"),
+            ("dataframe_0", "k"),
+            ("dataframe_0", "x"),
+            ("dataframe_0", "y"),
+        ]
+    );
+    for field in ["sum", "len"] {
+        assert!(!refs(deps(&result, field)).contains(&("dataframe_0", "k")));
+    }
+
+    graph.exprs.insert(5, window(0));
+    let result = analyze(&graph).unwrap();
+    assert!(!refs(deps(&result, "out")).contains(&("dataframe_0", "k")));
 }

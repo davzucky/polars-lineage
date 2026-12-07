@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use polars_lineage_core::ir::StableSortOptions;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use super::{
     attr, item, kind, string, ExprId, ExprNode, FieldSchema, FunctionHeight, NamedExpr, Object,
@@ -104,19 +104,24 @@ impl<'py> Walker<'_, 'py> {
             } = &mut node
             {
                 match name.as_str() {
-                    "StringFunction.ToInteger" | "StringFunction.Strptime" | "replace_strict"
+                    "StringFunction.JsonDecode"
+                    | "StringFunction.ToInteger"
+                    | "StringFunction.Strptime"
+                    | "replace_strict"
                         if *height == FunctionHeight::Elementwise =>
                     {
                         // The typed visitor omits the requested dtype for these functions.
                         let dtype = self.in_expr_scope(scope, || {
                             Ok(self.nt.call_method1("get_dtype", (raw,)))
                         })?;
-                        *options = match (options.take(), dtype) {
-                            (Some(signature), Ok(dtype)) => {
-                                Some(format!("{signature} -> {}", string(&dtype)?))
-                            }
-                            _ => None,
-                        };
+                        *options = options
+                            .take()
+                            .zip(
+                                dtype
+                                    .ok()
+                                    .and_then(|dtype| dtype_signature(&dtype).ok().flatten()),
+                            )
+                            .map(|(signature, dtype)| format!("{signature} -> {dtype}"));
                     }
                     "as_struct" => {
                         if let Some(fields) = self.struct_members(raw, args, scope)? {
@@ -144,6 +149,23 @@ impl<'py> Walker<'_, 'py> {
                         }
                     }
                     _ => {}
+                }
+            }
+            if let ExprNode::Cast {
+                expr,
+                dtype,
+                options: Some(options @ 1),
+            } = &mut node
+            {
+                let source = self.in_expr_scope(scope, || {
+                    Ok(self.nt.call_method1("get_dtype", (*expr,)).ok())
+                })?;
+                if let Some(source) = source {
+                    if infallible_numeric_cast(&string(&source)?, dtype) {
+                        // An implicit widening cast is marked non-strict in Polars.
+                        // It has the same value and null mask as a strict cast.
+                        *options = 0;
+                    }
                 }
             }
             visit_children(&mut node, |id| {
@@ -342,7 +364,12 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                 is_series: series && value.call_method0("len")?.extract::<usize>()? != 1,
                 non_null,
                 value: string(&value)?,
-                dtype: string(&expr.getattr("dtype")?)?,
+                // Temporal scalars and single-element series can have lossy displays.
+                dtype: if scalar_option(&value) {
+                    string(&expr.getattr("dtype")?)?
+                } else {
+                    String::new()
+                },
             }
         }
         "Alias" => ExprNode::Alias {
@@ -430,15 +457,9 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                     k: *k,
                     by: Vec::new(),
                 },
-                ("ListFunction.SetOperation", _) => ExprNode::Function {
-                    name,
-                    args,
-                    height: FunctionHeight::Elementwise,
-                    options: Some(item(&data, 1)?),
-                },
                 ("ListFunction.Diff", _) if item::<String>(&data, 2)? == "drop" => {
                     ExprNode::Function {
-                        options: Some(data.repr()?.extract()?),
+                        options: function_options(&name, &data, expr)?,
                         name: "ListFunction.Diff(drop)".into(),
                         args,
                         height: FunctionHeight::Elementwise,
@@ -495,7 +516,7 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                     _,
                 ) => ExprNode::Agg { name, args },
                 _ => {
-                    let options = function_options(&name, &data)?;
+                    let options = function_options(&name, &data, expr)?;
                     ExprNode::Function {
                         height: function_height(&name, &data)?,
                         name,
@@ -554,25 +575,94 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
     }))
 }
 
-fn function_options(name: &str, data: &Object<'_>) -> PyResult<Option<String>> {
-    if matches!(name, "ListFunction.Sample" | "StructFunction.MapFieldNames") {
+fn infallible_numeric_cast(source: &str, target: &str) -> bool {
+    fn integer(dtype: &str) -> Option<(bool, u8)> {
+        let (signed, width) = if let Some(width) = dtype.strip_prefix("UInt") {
+            (false, width)
+        } else {
+            (true, dtype.strip_prefix("Int")?)
+        };
+        Some((signed, width.parse().ok()?))
+    }
+    match (integer(source), integer(target)) {
+        (Some((source_signed, source_width)), Some((target_signed, target_width))) => {
+            (source_signed == target_signed && source_width <= target_width)
+                || (!source_signed && target_signed && source_width < target_width)
+        }
+        (Some((_, width)), None) => target == "Float64" || (target == "Float32" && width <= 64),
+        (None, Some(_)) => source == "Boolean",
+        (None, None) => matches!(
+            (source, target),
+            ("Float32" | "Float64" | "Boolean", "Float64") | ("Float32" | "Boolean", "Float32")
+        ),
+    }
+}
+
+fn dtype_signature(dtype: &Object<'_>) -> PyResult<Option<String>> {
+    match string(&dtype.call_method0("base_type")?)?.as_str() {
+        "Boolean" | "Int8" | "Int16" | "Int32" | "Int64" | "Int128" | "UInt8" | "UInt16"
+        | "UInt32" | "UInt64" | "UInt128" | "Float16" | "Float32" | "Float64" | "String"
+        | "Binary" | "Null" | "Date" | "Datetime" | "Time" | "Duration" | "Decimal" => {
+            Ok(Some(dtype.repr()?.extract()?))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn scalar_option(value: &Object<'_>) -> bool {
+    if let Ok(float) = value.cast_exact::<PyFloat>() {
+        return !float.value().is_nan();
+    }
+    value.is_none()
+        || value.is_exact_instance_of::<PyBool>()
+        || value.is_exact_instance_of::<PyInt>()
+        || value.is_exact_instance_of::<PyString>()
+        || value.is_exact_instance_of::<PyBytes>()
+}
+
+fn lossless_option(value: &Object<'_>) -> PyResult<bool> {
+    if !value.is_exact_instance_of::<PyTuple>() && !value.is_exact_instance_of::<PyList>() {
+        return Ok(scalar_option(value));
+    }
+    for item in value.try_iter()? {
+        if !lossless_option(&item?)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn function_options(name: &str, data: &Object<'_>, expr: &Object<'_>) -> PyResult<Option<String>> {
+    // Polars 2.1/2.2 omit row encoding context and dynamic predicate settings.
+    // Sampling and callbacks do not establish repeatable equality.
+    if matches!(
+        name,
+        "ListFunction.Sample"
+            | "StructFunction.MapFieldNames"
+            | "row_encode_ordered"
+            | "row_encode_unordered"
+            | "dynamic_pred"
+            | "ffi_plugin"
+    ) || !expr.getattr("options")?.is_none()
+    {
         return Ok(None);
     }
-    let signature = if name == "bin_intervals" {
-        let bounds = data.get_item(1)?.call_method0("to_list")?;
-        (
-            name,
-            bounds,
-            data.get_item(2)?,
-            data.get_item(3)?,
-            data.get_item(4)?,
-        )
-            .into_pyobject(data.py())?
-            .repr()?
-    } else {
-        data.repr()?
+    let Ok(tuple) = data.cast_exact::<PyTuple>() else {
+        return Ok(None);
     };
-    Ok(Some(signature.extract()?))
+    // The typed operation name is stored separately. Only compare options
+    // whose Python representations retain their values. This excludes the
+    // PySeries of breakpoints in bin_intervals.
+    for arg in tuple.iter().skip(1) {
+        if !lossless_option(&arg)? {
+            return Ok(None);
+        }
+    }
+    if name == "ListFunction.SetOperation" && tuple.len() == 2 {
+        // The analyzer uses the operation to determine which operand supplies order.
+        return Ok(tuple.get_item(1)?.extract().ok());
+    }
+    Ok(Some(tuple.repr()?.extract()?))
 }
 
 fn function_height(name: &str, data: &Object<'_>) -> PyResult<FunctionHeight> {

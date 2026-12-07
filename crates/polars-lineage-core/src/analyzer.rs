@@ -58,6 +58,7 @@ enum OrderEpoch {
     FrameSort(NodeId),
     ExprSort(NodeId, ExprId, bool),
     StableExprSort(usize),
+    ExplodedWindow(NodeId, bool, Vec<ExprId>),
     FramePosition(NodeId),
     CartesianSide(NodeId, bool, Box<Self>),
     JoinRight(NodeId, Box<Self>),

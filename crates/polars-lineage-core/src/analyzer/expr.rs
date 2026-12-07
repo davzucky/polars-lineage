@@ -327,6 +327,10 @@ impl<'a> Expressions<'a> {
             rows.epochs.clone_from(&keys.epochs);
             rows.branch_order.clone_from(&keys.branch_order);
         }
+        if !height.effects.epochs.is_empty() {
+            let scope = rows.get_or_insert_with(|| height.rows(self.row_sources));
+            scope.epochs.extend(height.effects.epochs);
+        }
         if let Some(scope) = &mut rows {
             if !scope.cartesian_sides.is_empty()
                 && (height.has_series_literal || !self.permutation_equivariant([id])?)
@@ -485,10 +489,13 @@ impl<'a> Expressions<'a> {
                         let mut partition = self.window_partitions(partition_by)?;
                         partition.inferred |= join_mapping;
                         presence.push(partition);
-                        let ordering = self
-                            .window_rows
-                            .get(&(id, self.nonempty_group))
-                            .map_or(&self.row_sources.ordering, |rows| &rows.ordering);
+                        let ordering =
+                            if let Some(rows) = self.window_rows.get(&(id, self.nonempty_group)) {
+                                height.effects.epochs.extend(rows.epochs.clone());
+                                &rows.ordering
+                            } else {
+                                &self.row_sources.ordering
+                            };
                         height.effects.add_ordering(ordering.clone());
                         let inner = &self.window_heights[&(id, self.nonempty_group)];
                         if inner.ignores_input_multiplicity() {
@@ -778,6 +785,7 @@ impl<'a> Expressions<'a> {
             || !self.row_sources.position_epochs.is_empty()
             || !self.row_sources.epochs.is_empty()
             || !self.sort_rows.is_empty()
+            || !self.window_rows.is_empty()
     }
 
     fn canonical_sort_key(&mut self, id: ExprId) -> Result<Option<ExprId>, LineageError> {
@@ -807,8 +815,10 @@ impl<'a> Expressions<'a> {
                 vec![]
             }
             Literal {
-                is_series: false, ..
-            } => vec![],
+                is_series: false,
+                dtype,
+                ..
+            } if !dtype.is_empty() => vec![],
             Alias { expr, .. } => return Ok(self.canonical_keys[expr]),
             Cast { expr, dtype, .. } if !dtype.is_empty() => vec![expr],
             BinaryExpr { left, right, .. } => vec![left, right],
@@ -867,6 +877,33 @@ impl<'a> Expressions<'a> {
         let next = interner.permutations.len();
         Ok(OrderEpoch::StableExprSort(
             *interner.permutations.entry(permutation).or_insert(next),
+        ))
+    }
+
+    fn exploded_window_epoch(
+        &mut self,
+        id: ExprId,
+        partition_by: &[ExprId],
+        order_by: &[ExprId],
+        one_row_per_group: bool,
+    ) -> Result<OrderEpoch, LineageError> {
+        let distinct = OrderEpoch::ExprSort(self.node, id, self.nonempty_group);
+        // Bodies that emit multiple rows can change positions within a group.
+        // The IR also lacks the direction and null placement of explicit order keys.
+        if !one_row_per_group || !order_by.is_empty() {
+            return Ok(distinct);
+        }
+        let mut keys = Vec::with_capacity(partition_by.len());
+        for &key in partition_by {
+            let Some(shape) = self.canonical_sort_key(key)? else {
+                return Ok(distinct);
+            };
+            keys.push(shape);
+        }
+        Ok(OrderEpoch::ExplodedWindow(
+            self.node,
+            self.nonempty_group,
+            keys,
         ))
     }
 
@@ -1212,17 +1249,31 @@ impl<'a> Expressions<'a> {
                 };
                 values.direct(Transformation, op, false)
             }
-            ExprNode::Cast { expr, dtype, .. } => {
-                let mut value = self.get(*expr).with_value_nullability();
-                value.outer_non_null = false;
+            ExprNode::Cast {
+                expr,
+                dtype,
+                options,
+            } => {
+                let value = self.get(*expr).with_value_nullability();
+                let outer_non_null = value.outer_non_null;
+                let outer_nulls = value.outer_nulls.clone();
                 let description = format!("cast to {dtype}");
-                if is_list_dtype(dtype) {
+                let mut cast = if is_list_dtype(dtype) {
                     value.transform_struct(&description)
                 } else {
                     value
                         .into_list_value()
                         .direct(Transformation, &description, false)
+                };
+                // The visitor marks strict and proven infallible casts as option 0.
+                if *options == Some(0) {
+                    cast.outer_non_null = outer_non_null;
+                    cast.outer_nulls = outer_nulls;
+                } else {
+                    cast.outer_non_null = false;
+                    cast.outer_nulls = None;
                 }
+                cast
             }
             ExprNode::ConcatList { args, length_args } => {
                 let length =
@@ -1634,15 +1685,32 @@ impl<'a> Expressions<'a> {
                     true,
                 )?;
                 if !rolling {
-                    if let Some(keys) = self.referenced_rows(partition_by.iter().copied())? {
+                    let keys = self.referenced_rows(partition_by.iter().copied())?;
+                    if *explode_mapping || keys.is_some() {
                         let mut rows = self.row_sources.frame_scope();
-                        rows.epochs.extend(keys.epochs);
-                        rows.branch_order.extend(keys.branch_order);
-                        rows.add_ordering(keys.ordering);
+                        if let Some(keys) = keys {
+                            rows.epochs.extend(keys.epochs);
+                            rows.branch_order.extend(keys.branch_order);
+                            rows.add_ordering(keys.ordering);
+                        }
+                        if *explode_mapping {
+                            let epoch = self.exploded_window_epoch(
+                                id,
+                                partition_by,
+                                order_by,
+                                height.is_fixed() && !height.has_series_literal,
+                            )?;
+                            let order = Provenance::merge([
+                                rows.ordering.clone(),
+                                self.window_order(order_by, true)?,
+                            ]);
+                            rows.epochs.insert(epoch, order);
+                        }
                         self.window_rows
                             .insert((id, self.nonempty_group), Rc::new(rows));
                     }
                 }
+                let height = &self.window_heights[&(id, self.nonempty_group)];
                 if !rolling
                     && value.is_empty()
                     && value.outer_non_null
@@ -1860,9 +1928,11 @@ impl<'a> Expressions<'a> {
                 description,
                 referenced_columns,
             } => {
-                let controls = self.row_sources.all().without_row_counts();
-                let mut value = self
-                    .opaque_inputs(referenced_columns)?
+                let inputs = self.opaque_inputs(referenced_columns)?;
+                // A batch can observe rows contributed by a source even when
+                // every column from that source has been projected away.
+                let controls = self.row_sources.all().without_covered_row_counts(&inputs);
+                let mut value = inputs
                     .direct(Transformation, &format!("inferred: {description}"), false)
                     .with_control(&controls);
                 value.outer_non_null = false;

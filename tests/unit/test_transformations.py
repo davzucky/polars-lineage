@@ -4669,3 +4669,106 @@ def test_stable_sort_does_not_equate_inferred_date_formats(validate_event: Any) 
     ).select(out=(c("a") * c("b")).sum())
     assert query.collect().item() == 11
     assert _round20_refs(query, validate_event) == {"A.x", "A.y", "A.k"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("key_kind", ["json", "nanosecond_bins"])
+def test_stable_sort_distinguishes_lossy_function_options(
+    key_kind: str, reverse: bool, validate_event: Any
+) -> None:
+    c = pl.col
+    if key_kind == "json":
+        keys = ["9007199254740992", "9007199254740993"]
+        first = c("k").str.json_decode(pl.Int64)
+        second = c("k").str.json_decode(pl.Float64)
+    else:
+        keys = pl.Series([1, 2], dtype=pl.Datetime("ns"))
+        first = c("k").bin_intervals(pl.Series([1], dtype=pl.Datetime("ns")), labels=False)
+        second = c("k").bin_intervals(pl.Series([2], dtype=pl.Datetime("ns")), labels=False)
+    frame = _round20_source("A", x=[1, 2], y=[3, 4], k=keys[::-1] if reverse else keys)
+    query = frame.select(
+        a=c("x").sort_by(first, maintain_order=True),
+        b=c("y").sort_by(second, maintain_order=True),
+    ).select(out=(c("a") * c("b")).sum())
+    assert query.collect().item() == (10 if reverse else 11)
+    assert _round20_refs(query, validate_event) == {"A.k", "A.x", "A.y"}
+
+
+@pytest.mark.parametrize(
+    ("how", "side", "validation"), [("left", "R", "m:1"), ("right", "L", "m:m")]
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_join_payload_observes_its_own_key_permutation(
+    how: Any, side: str, validation: Any, reverse: bool, validate_event: Any
+) -> None:
+    c = pl.col
+    order = [2, 1, 0] if reverse else [0, 1, 2]
+    left = _round20_source("L", a=[1, 2, 3], b=[4, 5, 6], p=[3, 4, 5], k=order)
+    right = _round20_source("R", a=[1, 2, 3], b=[4, 5, 6], z=[10, 20, 30], k=order)
+    keys = [c(name).sort_by("k", maintain_order=True) for name in ("a", "b")]
+    left = left.select(*(keys if side == "L" else ["a", "b"]), "p")
+    right = right.select(*(keys if side == "R" else ["a", "b"]), "z")
+    query = left.join(
+        right, on=["a", "b"], how=how, validate=validation, maintain_order="left_right"
+    ).select(out=(c("p") * c("z")).sum())
+    assert query.collect().item() == (220 if reverse else 260)
+    assert {f"{side}.k", "L.p", "R.z"} <= _round20_refs(query, validate_event)
+
+
+def test_cast_preserves_non_nullable_length_during_promotion(validate_event: Any) -> None:
+    c = pl.col
+    frame = _round20_source("A", x=[7, 9], k=[2, 1], y=pl.Series([None, 2.0], dtype=pl.Float64))
+    size = pl.concat_list(c("x").sort_by("k", maintain_order=True)).list.len()
+    for length in (size, size.cast(pl.Float64), size.cast(pl.Float64, strict=False)):
+        query = frame.select(out=(length * c("y")).is_null())
+        assert query.collect()["out"].to_list() == [True, False]
+        assert _round20_refs(query, validate_event) == {"A.y"}
+
+    frame = _round20_source("A", xs=[[0] * 128, [0]], k=[2, 1])
+    size = c("xs").sort_by("k", maintain_order=True).list.len()
+    query = frame.select(out=size.cast(pl.Int8, strict=False).is_null())
+    assert query.collect()["out"].to_list() == [False, True]
+    assert _round20_refs(query, validate_event) == {"A.k", "A.xs"}
+
+
+@pytest.mark.parametrize("right_rows", [1, 3])
+def test_opaque_batch_observes_projected_away_cross_join_rows(
+    right_rows: int, validate_event: Any
+) -> None:
+    left = _round20_source("L", x=[1, 2])
+    right = _round20_source("R", p=list(range(right_rows)))
+    batch = pl.map_batches(
+        ["x"], lambda values: values[0].sum(), return_dtype=pl.Int64, returns_scalar=True
+    )
+    query = left.join(right, how="cross").select("x").select(out=batch)
+    assert query.collect().item() == 3 * right_rows
+    assert _round20_refs(query, validate_event) == {"L.x", "R.*"}
+    assert json.loads(query.lineage.to_json())["fields"]["out"]["confidence"] == "inferred"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_exploded_window_alignment_tracks_partition_encounter_order(
+    reverse: bool, validate_event: Any
+) -> None:
+    c = pl.col
+    frame = _round20_source(
+        "A", x=[0, 0, 1, 1, 1], y=[0, 1, 1, 0, 0], k=[4, 3, 2, 1, 0] if reverse else range(5)
+    ).sort("k")
+    first = pl.len().over("x", mapping_strategy="explode")
+    second = pl.len().over("y", mapping_strategy="explode")
+    windows = frame.select(n=first, m=second)
+    query = windows.select(out=(c("n") * c("m")).sum())
+    assert query.collect().item() == (13 if reverse else 12)
+    assert _round20_refs(query, validate_event) == {"A.*", "A.k", "A.x", "A.y"}
+    inline = frame.select(out=(first * second).sum())
+    assert inline.collect().item() == query.collect().item()
+    assert _round20_refs(inline, validate_event) == {"A.*", "A.k", "A.x", "A.y"}
+    for expr in (c("n").sum(), c("n").len(), pl.len()):
+        assert "A.k" not in _round20_refs(windows.select(out=expr), validate_event)
+
+    same_partition = frame.select(
+        n=first, m=pl.col("y").count().over("x", mapping_strategy="explode")
+    )
+    assert "A.k" not in _round20_refs(
+        same_partition.select(out=(c("n") * c("m")).sum()), validate_event
+    )

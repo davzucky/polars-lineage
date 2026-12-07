@@ -1293,3 +1293,92 @@ fn validated_left_join_tracks_struct_member_alignment_and_skips_complete_right_t
     assert!(fields.contains(&("dataframe_0", "k")));
     assert!(!fields.contains(&("dataframe_1", "r")));
 }
+
+#[test]
+fn join_payload_keeps_the_alignment_of_its_own_keys() {
+    for (kind, validation, sorted_side, key_dataset) in [
+        (JoinKind::Left, JoinValidation::ManyToOne, 1, "dataframe_1"),
+        (
+            JoinKind::Right,
+            JoinValidation::ManyToMany,
+            0,
+            "dataframe_0",
+        ),
+    ] {
+        let mut node = join(kind, Some(true), &["a", "b", "p", "z", "k"]);
+        let PlanNode::Join {
+            input_left,
+            input_right,
+            left_on,
+            right_on,
+            validation: validate,
+            maintain_order,
+            ..
+        } = &mut node
+        else {
+            unreachable!()
+        };
+        if sorted_side == 0 {
+            *input_left = 2;
+        } else {
+            *input_right = 2;
+        }
+        *left_on = vec![named("a", 0), named("b", 1)];
+        *right_on = left_on.clone();
+        *validate = validation;
+        *maintain_order = JoinOrder::LeftRight;
+        let payload = if sorted_side == 0 { "p" } else { "z" };
+        let sort = |expr| ExprNode::SortBy {
+            expr,
+            by: vec![2],
+            stable: Some(StableSortOptions {
+                descending: vec![false],
+                nulls_last: vec![false],
+            }),
+        };
+        let result = analyze(&plan(
+            [
+                memory(0, &["a", "b", "k", "p"]),
+                memory(1, &["a", "b", "k", "z"]),
+                PlanNode::Select {
+                    input: sorted_side,
+                    exprs: vec![
+                        named("a", 5),
+                        named("b", 6),
+                        named(payload, 3 + sorted_side),
+                    ],
+                    schema: schema(&["a", "b", payload]),
+                },
+                node,
+                PlanNode::Select {
+                    input: 3,
+                    exprs: vec![named("out", 8)],
+                    schema: schema(&["out"]),
+                },
+            ],
+            [
+                col("a"),
+                col("b"),
+                col("k"),
+                col("p"),
+                col("z"),
+                sort(0),
+                sort(1),
+                ExprNode::BinaryExpr {
+                    left: 3,
+                    right: 4,
+                    op: "Multiply".into(),
+                },
+                ExprNode::Agg {
+                    name: "sum".into(),
+                    args: vec![7],
+                },
+            ],
+        ))
+        .unwrap();
+        let fields = refs(deps(&result, "out"));
+        assert!(fields.contains(&(key_dataset, "k")));
+        assert!(fields.contains(&("dataframe_0", "p")));
+        assert!(fields.contains(&("dataframe_1", "z")));
+    }
+}
