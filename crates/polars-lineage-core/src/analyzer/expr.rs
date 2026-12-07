@@ -2,7 +2,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use crate::ir::{ExprId, ExprNode, FunctionHeight, NamedExpr, NodeId, StableSortOptions};
+use crate::ir::{
+    ExprId, ExprNode, FunctionHeight, NamedExpr, NodeId, StableSortOptions, WindowOrderOptions,
+};
 use crate::model::TransformationSubtype::{Filter as FilterEffect, *};
 use crate::LineageError;
 
@@ -127,6 +129,17 @@ struct StablePermutation {
     receiver: SortScope,
     keys: Vec<(usize, Option<SortScope>)>,
     options: StableSortOptions,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ExplodedWindowPermutation {
+    node: NodeId,
+    grouped: bool,
+    partitions: Vec<usize>,
+    order_by: Vec<usize>,
+    order_options: Option<WindowOrderOptions>,
+    frame: SortScope,
+    body_epochs: Vec<OrderEpoch>,
 }
 
 #[derive(Default)]
@@ -904,28 +917,36 @@ impl<'a> Expressions<'a> {
         id: ExprId,
         partition_by: &[ExprId],
         order_by: &[ExprId],
+        order_options: Option<WindowOrderOptions>,
         one_row_per_group: bool,
         body_epochs: Vec<OrderEpoch>,
     ) -> Result<OrderEpoch, LineageError> {
         let distinct = OrderEpoch::ExprSort(self.node, id, self.nonempty_group);
         // Multi-row bodies need a known within-group permutation to share an epoch.
-        // The IR also lacks the direction and null placement of explicit order keys.
-        if (!one_row_per_group && body_epochs.is_empty()) || !order_by.is_empty() {
+        if (!one_row_per_group && body_epochs.is_empty())
+            || (!order_by.is_empty() && order_options.is_none())
+        {
             return Ok(distinct);
         }
-        let mut keys = Vec::with_capacity(partition_by.len());
-        for &key in partition_by {
+        let mut keys = Vec::with_capacity(partition_by.len() + order_by.len());
+        for &key in partition_by.iter().chain(order_by) {
             let Some(shape) = self.canonical_sort_key(key)? else {
                 return Ok(distinct);
             };
             keys.push(shape);
         }
-        Ok(OrderEpoch::ExplodedWindow(
-            self.node,
-            self.nonempty_group,
-            keys,
-            body_epochs,
-        ))
+        let order_by = keys.split_off(partition_by.len());
+        Ok(OrderEpoch::ExplodedWindow(Rc::new(
+            ExplodedWindowPermutation {
+                node: self.node,
+                grouped: self.nonempty_group,
+                partitions: keys,
+                order_by,
+                order_options,
+                frame: self.row_sources.into(),
+                body_epochs,
+            },
+        )))
     }
 
     pub(super) fn paired_control(
@@ -1673,10 +1694,10 @@ impl<'a> Expressions<'a> {
                 function,
                 partition_by,
                 order_by,
+                order_options,
                 explode_mapping,
                 join_mapping,
                 rolling,
-                ..
             } => {
                 let mut value = self.memo[&(*function, !rolling)].as_ref().clone();
                 if *rolling {
@@ -1695,26 +1716,26 @@ impl<'a> Expressions<'a> {
                         && height.preserves_input_height()
                         && !self.permutation_equivariant([*function])?);
                 let one_row_per_group = height.is_fixed() && !height.has_series_literal;
-                let order_by = if *explode_mapping
+                let value_order_by = if *explode_mapping
                     && one_row_per_group
                     && !body_uses_order
                     && !order_by.is_empty()
                     && self.is_order_invariant_scalar_reduction(*function)?
                 {
-                    // Ordering within a group cannot change its reduction or its encounter order.
+                    // The group can move even when its reduction is order-invariant.
                     &[][..]
                 } else {
                     order_by.as_slice()
                 };
-                let ordered_values = !order_by.is_empty()
+                let ordered_values = !value_order_by.is_empty()
                     && (produces_list
                         || body_uses_order
                         || (*explode_mapping && !height.is_fixed()));
-                let ordering = self.window_order(order_by, ordered_values)?;
+                let ordering = self.window_order(value_order_by, ordered_values)?;
                 let alignment = self.paired_control(
                     std::iter::once(*function)
                         .chain(partition_by.iter().copied())
-                        .chain(order_by.iter().copied().filter(|_| ordered_values)),
+                        .chain(value_order_by.iter().copied().filter(|_| ordered_values)),
                     true,
                 )?;
                 if !rolling {
@@ -1744,18 +1765,18 @@ impl<'a> Expressions<'a> {
                                 id,
                                 partition_by,
                                 order_by,
+                                *order_options,
                                 one_row_per_group,
                                 body_epochs,
                             )?;
+                            rows.add_ordering(self.window_order(order_by, true)?);
                             let body_order = value
                                 .row_order
                                 .as_deref()
                                 .filter(|_| !one_row_per_group)
                                 .cloned();
                             let order = Provenance::merge(
-                                [rows.ordering.clone(), self.window_order(order_by, true)?]
-                                    .into_iter()
-                                    .chain(body_order),
+                                std::iter::once(rows.ordering.clone()).chain(body_order),
                             );
                             rows.epochs.insert(epoch, order);
                         }
@@ -1996,16 +2017,23 @@ impl<'a> Expressions<'a> {
         };
         let mut result = result;
         if self.reads_row_positions(id)? {
-            let scope = self.referenced_rows(self.children(id)?)?;
+            let operands = self.children(id)?;
+            let scope = self.referenced_rows(operands.iter().copied())?;
             let rows = scope.as_ref().unwrap_or(self.row_sources);
+            // Inline exploded windows establish their order before any projection.
+            let order = [
+                rows.ordering.clone(),
+                self.projection_height(operands)?.effects.ordering,
+            ];
             if matches!(expr, ExprNode::Agg { name, .. } if name == "implode") {
-                Rc::make_mut(&mut result.list_order[0]).with_value_control(rows.ordering.clone());
+                Rc::make_mut(&mut result.list_order[0])
+                    .with_value_control(Provenance::merge(order));
             } else {
                 let order = Provenance::merge(
-                    std::iter::once(rows.ordering.clone())
-                        .chain(result.row_order.as_deref().cloned()),
+                    order
+                        .into_iter()
+                        .chain(result.row_order.take().as_deref().cloned()),
                 );
-                result.row_order = None;
                 result = result.with_control(&order);
             }
         }

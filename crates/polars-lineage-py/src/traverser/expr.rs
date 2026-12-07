@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use polars_lineage_core::ir::StableSortOptions;
+use polars_lineage_core::ir::{StableSortOptions, WindowOrderOptions};
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use super::{
@@ -402,19 +402,21 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
             falsy: attr(expr, "falsy")?,
         },
         "Window" => {
-            let order_by = expr.getattr("order_by")?;
-            let order_by = if order_by.is_none() {
-                Vec::new()
-            } else if let Ok(id) = order_by.extract::<ExprId>() {
-                vec![id]
+            let order_by: Option<ExprId> = attr(expr, "order_by")?;
+            let order_options = if order_by.is_some() {
+                Some(WindowOrderOptions {
+                    descending: attr(expr, "order_by_descending")?,
+                    nulls_last: attr(expr, "order_by_nulls_last")?,
+                })
             } else {
-                order_by.extract()?
+                None
             };
             let mapping = attr::<String>(&expr.getattr("options")?, "kind")?;
             ExprNode::Window {
                 function: attr(expr, "function")?,
                 partition_by: attr(expr, "partition_by")?,
-                order_by,
+                order_by: order_by.into_iter().collect(),
+                order_options,
                 explode_mapping: mapping == "explode",
                 join_mapping: mapping == "join",
                 rolling: false,
@@ -424,6 +426,7 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
             function: attr(expr, "function")?,
             partition_by: Vec::new(),
             order_by: vec![attr(expr, "index_column")?],
+            order_options: None,
             explode_mapping: false,
             join_mapping: false,
             rolling: true,
@@ -1239,6 +1242,7 @@ fn recover_builtin(
                     function: expr,
                     partition_by,
                     order_by,
+                    order_options: None,
                     join_mapping: true,
                     explode_mapping: !must_join,
                     rolling: false,

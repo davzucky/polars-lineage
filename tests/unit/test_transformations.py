@@ -4799,25 +4799,89 @@ def test_exploded_window_body_sort_is_observed_when_paired(
     assert _round20_refs(single, validate_event) == {"A.g", "A.x"}
 
 
-@pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("projected", [False, True])
-def test_ordered_scalar_exploded_windows_share_group_order(
-    projected: bool, reverse: bool, validate_event: Any
+@pytest.mark.parametrize(
+    ("group", "order_by", "descending", "nulls_last", "expected"),
+    [
+        ("g", "w", False, False, 56),
+        ("other_g", "w", False, False, 48),
+        ("g", None, False, False, 64),
+        ("g", "w", True, False, 64),
+        ("g", "w", False, True, 64),
+    ],
+)
+def test_ordered_scalar_exploded_windows_observe_group_order(
+    projected: bool,
+    group: str,
+    order_by: str | None,
+    descending: bool,
+    nulls_last: bool,
+    expected: int,
+    validate_event: Any,
 ) -> None:
     c = pl.col
-    order = [2, 1, 0] if reverse else [0, 1, 2]
-    frame = _round20_source("A", g=[0, 0, 1], x=[1, 2, 7], y=[3, 4, 5], k=order, w=order[::-1])
-    frame = frame.sort("k")
-    a, b = (c(n).sum().over("g", order_by="w", mapping_strategy="explode") for n in ("x", "y"))
+    frame = _round20_source(
+        "A",
+        g=[0, 1, 0],
+        other_g=[0, 1, 1],
+        x=[1, 7, 2],
+        y=[3, 5, 4],
+        k=[0, 1, 2],
+        w=[2, 1, None if nulls_last else 0],
+    ).sort("k")
+    a = c("x").sum().over("g", order_by="w", mapping_strategy="explode")
+    b = (
+        c("y")
+        .sum()
+        .over(
+            group,
+            order_by=order_by,
+            descending=descending,
+            nulls_last=nulls_last,
+            mapping_strategy="explode",
+        )
+    )
     if projected:
         frame = frame.select(a=a, b=b)
         a, b = c("a"), c("b")
     paired = frame.select(out=(a * b).sum())
-    assert paired.collect().item() == 56
-    assert _round20_refs(paired, validate_event) == {"A.g", "A.x", "A.y"}
+    assert paired.collect().item() == expected
+    refs = {"A.g", f"A.{group}", "A.x", "A.y"}
+    if (group, order_by, descending, nulls_last) != ("g", "w", False, False):
+        refs.update({"A.k", "A.w"})
+    assert _round20_refs(paired, validate_event) == refs
     first = frame.select(out=a.first())
-    assert first.collect().item() == (7 if reverse else 3)
-    assert _round20_refs(first, validate_event) == {"A.g", "A.k", "A.x"}
+    assert first.collect().item() == 7
+    assert _round20_refs(first, validate_event) == {"A.g", "A.k", "A.w", "A.x"}
+    for expr, size in [(a.sum(), 10), (a.len(), 2)]:
+        single = frame.select(out=expr)
+        assert single.collect().item() == size
+        assert {"A.k", "A.w"}.isdisjoint(_round20_refs(single, validate_event))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_exploded_scalar_window_order_keeps_key_branch_dependencies(
+    reverse: bool, validate_event: Any
+) -> None:
+    left = _round20_source("A", g=[0, 1, 0], x=[1, 7, 2])
+    right = (
+        _round20_source(
+            "B",
+            w=[2, 1, 0, 3],
+            s=[3, 2, 1, 0] if reverse else [0, 1, 2, 3],
+            keep=[True, True, True, False],
+        )
+        .filter("keep")
+        .sort("s")
+    )
+    frame = pl.concat([left, right], how="horizontal")
+    window = pl.col("x").sum().over("g", order_by="w", mapping_strategy="explode")
+    first = frame.select(out=window.first())
+    assert first.collect().item() == (3 if reverse else 7)
+    assert {"B.w", "B.s", "B.keep"} <= _round20_refs(first, validate_event)
+    total = frame.select(out=window.sum())
+    assert total.collect().item() == 10
+    assert {"B.w", "B.s"}.isdisjoint(_round20_refs(total, validate_event))
 
 
 @pytest.mark.parametrize("reverse", [False, True])

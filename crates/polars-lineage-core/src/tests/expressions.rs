@@ -225,6 +225,7 @@ fn window_retains_aggregation_and_attaches_controls_to_its_field() {
             function: 4,
             partition_by: vec![1],
             order_by: vec![2],
+            order_options: None,
             explode_mapping: false,
             join_mapping: false,
             rolling: false,
@@ -246,6 +247,7 @@ fn a_window_on_a_plain_column_is_a_transformation() {
             function: 0,
             partition_by: vec![0],
             order_by: vec![],
+            order_options: None,
             explode_mapping: false,
             join_mapping: false,
             rolling: false,
@@ -458,6 +460,7 @@ fn window_height_distinguishes_distinct_counts_from_runs() {
                         function: 4,
                         partition_by: vec![1],
                         order_by: vec![if order_on_exploded { 3 } else { 2 }],
+                        order_options: None,
                         explode_mapping: true,
                         join_mapping: false,
                         rolling: false,
@@ -614,6 +617,7 @@ fn ordered_distinct_window_height_depends_on_the_operand_multiset() {
                         function: 4,
                         partition_by: vec![1],
                         order_by: vec![2],
+                        order_options: None,
                         explode_mapping: !join,
                         join_mapping: join,
                         rolling: false,
@@ -815,6 +819,7 @@ fn group_and_window_reductions_distinguish_nonempty_groups_from_filtered_operand
         function,
         partition_by: vec![1],
         order_by: vec![],
+        order_options: None,
         explode_mapping: false,
         join_mapping: false,
         rolling: false,
@@ -997,6 +1002,7 @@ fn ranked_reduction_in_nonempty_groups_can_nullify_lists_and_structs() {
         function,
         partition_by: vec![key],
         order_by: vec![],
+        order_options: None,
         join_mapping: false,
         explode_mapping: false,
         rolling: false,
@@ -1113,6 +1119,7 @@ fn nonnull_ranked_window_lists_keep_nonnull_lengths() {
             function,
             partition_by: vec![1],
             order_by: vec![],
+            order_options: None,
             join_mapping: false,
             explode_mapping: false,
             rolling: false,
@@ -1496,6 +1503,7 @@ fn nested_list_comparisons_observe_only_inner_order() {
         function,
         partition_by: vec![1],
         order_by,
+        order_options: None,
         join_mapping: true,
         explode_mapping: false,
         rolling: false,
@@ -1622,6 +1630,7 @@ fn exploded_window_order_key_carries_horizontal_branch_order() {
                 function: 1,
                 partition_by: vec![2],
                 order_by: vec![3],
+                order_options: None,
                 explode_mapping: true,
                 join_mapping: false,
                 rolling: false,
@@ -1898,6 +1907,7 @@ fn recovered_list_reverse_keeps_selected_outer_null_dependencies() {
                 function: 4,
                 partition_by: vec![2],
                 order_by: vec![8],
+                order_options: None,
                 explode_mapping: false,
                 join_mapping: false,
                 rolling: false,
@@ -2220,6 +2230,7 @@ fn exploded_windows_with_different_partitions_observe_frame_order_when_paired() 
         function: 3,
         partition_by: vec![key],
         order_by: vec![],
+        order_options: None,
         explode_mapping: true,
         join_mapping: false,
         rolling: false,
@@ -2296,6 +2307,7 @@ fn exploded_window_body_sort_is_observed_when_paired() {
         function,
         partition_by: vec![2],
         order_by: vec![],
+        order_options: None,
         explode_mapping: true,
         join_mapping: false,
         rolling: false,
@@ -2384,26 +2396,28 @@ fn exploded_window_body_sort_is_observed_when_paired() {
 }
 
 #[test]
-fn ordered_scalar_exploded_windows_share_group_order() {
+fn ordered_scalar_exploded_windows_observe_group_order() {
     let agg = |name: &str, expr| ExprNode::Agg {
         name: name.into(),
         args: vec![expr],
     };
-    let window = |function| ExprNode::Window {
-        function,
-        partition_by: vec![2],
-        order_by: vec![3],
-        explode_mapping: true,
-        join_mapping: false,
-        rolling: false,
-    };
-    let result = analyze(&plan(
+    let window =
+        |function, partition, order_by: Option<(ExprId, WindowOrderOptions)>| ExprNode::Window {
+            function,
+            partition_by: vec![partition],
+            order_by: order_by.map(|(key, _)| key).into_iter().collect(),
+            order_options: order_by.map(|(_, options)| options),
+            explode_mapping: true,
+            join_mapping: false,
+            rolling: false,
+        };
+    let mut graph = plan(
         [
-            memory(0, &["x", "y", "g", "w", "k"]),
+            memory(0, &["x", "y", "g", "w", "k", "other_g"]),
             PlanNode::Sort {
                 input: 0,
                 by: vec![named("k", 4)],
-                schema: schema(&["x", "y", "g", "w", "k"]),
+                schema: schema(&["x", "y", "g", "w", "k", "other_g"]),
             },
             PlanNode::Select {
                 input: 1,
@@ -2412,8 +2426,13 @@ fn ordered_scalar_exploded_windows_share_group_order() {
             },
             PlanNode::Select {
                 input: 2,
-                exprs: vec![named("out", 12), named("first", 13)],
-                schema: schema(&["out", "first"]),
+                exprs: vec![
+                    named("out", 12),
+                    named("first", 13),
+                    named("sum", 14),
+                    named("len", 15),
+                ],
+                schema: schema(&["out", "first", "sum", "len"]),
             },
         ],
         [
@@ -2424,8 +2443,8 @@ fn ordered_scalar_exploded_windows_share_group_order() {
             col("k"),
             agg("sum", 0),
             agg("sum", 1),
-            window(5),
-            window(6),
+            window(5, 2, Some((3, WindowOrderOptions::default()))),
+            window(6, 2, Some((17, WindowOrderOptions::default()))),
             col("a"),
             col("b"),
             ExprNode::BinaryExpr {
@@ -2435,9 +2454,13 @@ fn ordered_scalar_exploded_windows_share_group_order() {
             },
             agg("sum", 11),
             agg("first", 9),
+            agg("sum", 9),
+            agg("len", 9),
+            col("other_g"),
+            col("w"),
         ],
-    ))
-    .unwrap();
+    );
+    let result = analyze(&graph).unwrap();
     assert_eq!(
         refs(deps(&result, "out")),
         [
@@ -2451,7 +2474,35 @@ fn ordered_scalar_exploded_windows_share_group_order() {
         [
             ("dataframe_0", "g"),
             ("dataframe_0", "k"),
+            ("dataframe_0", "w"),
             ("dataframe_0", "x")
         ],
     );
+    for field in ["sum", "len"] {
+        let actual = refs(deps(&result, field));
+        assert!(!actual.contains(&("dataframe_0", "k")));
+        assert!(!actual.contains(&("dataframe_0", "w")));
+    }
+
+    let descending = WindowOrderOptions {
+        descending: true,
+        nulls_last: false,
+    };
+    let nulls_last = WindowOrderOptions {
+        descending: false,
+        nulls_last: true,
+    };
+    for (partition, order_by, partition_name) in [
+        (16, Some((17, WindowOrderOptions::default())), "other_g"),
+        (2, None, "g"),
+        (2, Some((17, descending)), "g"),
+        (2, Some((17, nulls_last)), "g"),
+    ] {
+        graph.exprs.insert(8, window(6, partition, order_by));
+        let result = analyze(&graph).unwrap();
+        let actual = refs(deps(&result, "out"));
+        for field in ["g", partition_name, "k", "w", "x", "y"] {
+            assert!(actual.contains(&("dataframe_0", field)), "{actual:?}");
+        }
+    }
 }

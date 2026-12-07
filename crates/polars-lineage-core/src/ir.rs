@@ -319,6 +319,12 @@ pub struct StableSortOptions {
     pub nulls_last: Vec<bool>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WindowOrderOptions {
+    pub descending: bool,
+    pub nulls_last: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ExprNode {
     Column(String),
@@ -363,6 +369,8 @@ pub enum ExprNode {
         function: ExprId,
         partition_by: Vec<ExprId>,
         order_by: Vec<ExprId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order_options: Option<WindowOrderOptions>,
         // Both mapping flags are set when recovery cannot disambiguate the display.
         #[serde(default)]
         explode_mapping: bool,

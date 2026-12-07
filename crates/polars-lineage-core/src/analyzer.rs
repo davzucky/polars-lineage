@@ -20,7 +20,7 @@ use crate::model::{
 };
 use crate::uri::{parse_dataset_uri, parse_polars_path};
 
-use self::expr::{column, Expressions, SortInterner};
+use self::expr::{column, ExplodedWindowPermutation, Expressions, SortInterner};
 use self::provenance::{normalize, Columns, Provenance};
 use TransformationSubtype::{
     Filter as FilterEffect, GroupBy as GroupEffect, Identity, Sort as SortEffect,
@@ -58,7 +58,7 @@ enum OrderEpoch {
     FrameSort(NodeId),
     ExprSort(NodeId, ExprId, bool),
     StableExprSort(usize),
-    ExplodedWindow(NodeId, bool, Vec<ExprId>, Vec<OrderEpoch>),
+    ExplodedWindow(Rc<ExplodedWindowPermutation>),
     FramePosition(NodeId),
     CartesianSide(NodeId, bool, Box<Self>),
     JoinRight(NodeId, Box<Self>),
