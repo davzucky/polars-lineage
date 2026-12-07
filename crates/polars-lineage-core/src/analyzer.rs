@@ -2135,6 +2135,7 @@ impl Analyzer<'_> {
         if matches!(node, Sort { .. }) {
             for column in value.columns.values_mut() {
                 column.forget_multiset_order();
+                column.sorted_value_set = false;
             }
         }
         // Row selection can change how many shift-created nulls survive.
@@ -2242,12 +2243,22 @@ impl Analyzer<'_> {
             }
             return Ok(());
         }
-        let rejected_null = expressions.null_rejecting_column(predicate.expr)?.map(
-            |(name, pure_null_check, rejects_null)| {
-                (name.to_owned(), pure_null_check, rejects_null)
-            },
-        );
-        let rejected_padding_siblings: Vec<_> = rejected_null
+        let rejected_nulls = expressions
+            .null_rejecting_columns(predicate.expr)?
+            .into_iter()
+            .map(|(name, pure, rejects)| (name.to_owned(), pure, rejects))
+            .collect::<Vec<_>>();
+        let mut height_candidates = rejected_nulls.iter().filter(|(name, _, _)| {
+            value.columns[name].has_null_padding()
+                || value.columns[name].union_null_counts.is_some()
+        });
+        let height_candidate = height_candidates.next().filter(|(name, _, _)| {
+            // One compatible padding arm can bound the filter height. The
+            // individual non-null guarantees do not require a common arm.
+            height_candidates
+                .all(|(other, _, _)| value.rows.aligned_padding(&value.columns, name, other))
+        });
+        let rejected_padding_siblings: BTreeSet<_> = rejected_nulls
             .iter()
             .flat_map(|(name, _, _)| {
                 value
@@ -2299,8 +2310,7 @@ impl Analyzer<'_> {
             .then_some(*join)
         });
         let (presence, multiplicity) = value.rows.height_parts();
-        let (height, multiplicity) = match rejected_null
-            .as_ref()
+        let (height, multiplicity) = match height_candidate
             .map(|(name, pure, _)| (name.as_str(), *pure))
         {
             Some((name, pure_null_check)) if value.columns[name].has_null_padding() => {
@@ -2389,7 +2399,7 @@ impl Analyzer<'_> {
         }
         value.add_row_dependencies(deps, subtype, description);
         value.rows.set_height(height, multiplicity);
-        if let Some((name, _, rejects_null)) = rejected_null {
+        for (name, _, rejects_null) in rejected_nulls {
             let column = value
                 .columns
                 .get_mut(&name)

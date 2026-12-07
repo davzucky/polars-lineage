@@ -42,9 +42,8 @@ def test_distinct_window_endpoints_observe_scattered_positions(
     check(
         a.select(out=getattr(getattr(X, mask)().over(G), end)()),
         [True],
-        {"A.g", "A.x"},
+        {"A.*"},
         validate_event,
-        absent=set(),
     )
 
 

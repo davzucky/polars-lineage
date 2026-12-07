@@ -3,6 +3,7 @@ mod frame_height;
 mod joins;
 mod operators;
 mod round53;
+mod round54;
 mod serialization;
 
 use crate::ir::*;
@@ -74,4 +75,45 @@ fn has(dep: &InputFieldDep, kind: TransformationType, subtype: TransformationSub
     dep.transformations
         .iter()
         .any(|t| t.r#type == kind && t.subtype.as_ref() == Some(&subtype))
+}
+
+fn select(input: NodeId, outputs: &[(&str, ExprId)]) -> PlanNode {
+    PlanNode::Select {
+        input,
+        exprs: outputs.iter().map(|&(name, id)| named(name, id)).collect(),
+        schema: schema(&outputs.iter().map(|&(name, _)| name).collect::<Vec<_>>()),
+    }
+}
+
+fn agg(name: &str, arg: ExprId) -> ExprNode {
+    ExprNode::Agg {
+        name: name.into(),
+        args: vec![arg],
+    }
+}
+
+fn function(name: &str, args: Vec<ExprId>, height: FunctionHeight) -> ExprNode {
+    ExprNode::Function {
+        name: name.into(),
+        args,
+        height,
+        options: None,
+    }
+}
+
+fn window(
+    function: ExprId,
+    partition: ExprId,
+    order_by: Vec<ExprId>,
+    explode_mapping: bool,
+) -> ExprNode {
+    ExprNode::Window {
+        function,
+        partition_by: vec![partition],
+        order_by,
+        order_options: None,
+        explode_mapping,
+        join_mapping: false,
+        rolling: false,
+    }
 }

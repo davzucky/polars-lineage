@@ -56,7 +56,7 @@ impl Walker<'_, '_> {
 
         let py = self.nt.py();
         let writer = Py::new(py, PlanWriter::default())?;
-        if !self.serialize_preflighted_plan_json(writer.bind(py))? {
+        if !self.serialize_preflighted_plan_json(writer.bind(py), SCAN_BYTE_BUDGET)? {
             return Ok(BTreeMap::new());
         }
         let Some(joins) = writer.borrow_mut(py).take_joins() else {
@@ -98,24 +98,16 @@ impl Walker<'_, '_> {
                     visit(id, node)?;
                     match kind(node)?.as_str() {
                         "DataFrameScan" => {
-                            let df = node.getattr("df")?;
-                            let size: usize = df.call_method0("estimated_size")?.extract()?;
-                            let height: usize = df.call_method0("height")?.extract()?;
-                            let width: usize = df.call_method0("width")?.extract()?;
-                            // Serialized rows have overhead even when their values are empty.
-                            let floor = height.saturating_mul(width.max(1)).saturating_mul(16);
-                            frame_bytes = frame_bytes.saturating_add(size.max(floor));
-                            if frame_bytes.saturating_add(bytes) > byte_budget
-                                || !charge_enum_dictionaries(
-                                    df.call_method0("dtypes")?.extract::<Vec<_>>()?,
-                                    &mut bytes,
-                                )?
-                                || (height != 0
-                                    && !charge_nested_columns(
-                                        df.call_method0("get_columns")?.extract()?,
-                                        &mut bytes,
-                                    )?)
-                            {
+                            let frame = node.getattr("df")?;
+                            if !charge_frame_payload(
+                                &frame,
+                                &mut frame_bytes,
+                                byte_budget.saturating_sub(bytes),
+                                true,
+                            )? || !charge_enum_dictionaries(
+                                frame.call_method0("dtypes")?.extract::<Vec<_>>()?,
+                                &mut bytes,
+                            )? {
                                 return Ok(false);
                             }
                         }
@@ -281,7 +273,7 @@ impl Walker<'_, '_> {
                 }
                 "Literal" => {
                     if !charge_enum_dictionaries([expr.getattr("dtype")?], bytes)?
-                        || !charge_literal(expr.getattr("value")?, bytes)?
+                        || !charge_literal(expr.getattr("value")?, bytes, SCAN_BYTE_BUDGET)?
                     {
                         return Ok(false);
                     }
@@ -373,7 +365,37 @@ pub(super) fn charge_dictionaries<'py>(
     Ok(true)
 }
 
-pub(super) fn charge_literal(value: Object<'_>, bytes: &mut usize) -> PyResult<bool> {
+pub(super) fn charge_frame_payload(
+    frame: &Object<'_>,
+    bytes: &mut usize,
+    budget: usize,
+    charge_row_slots: bool,
+) -> PyResult<bool> {
+    let size: usize = frame.call_method0("estimated_size")?.extract()?;
+    let height: usize = frame.call_method0("height")?.extract()?;
+    let width: usize = frame.call_method0("width")?.extract()?;
+    // Serialized rows have overhead even when their values are empty.
+    let floor = if charge_row_slots {
+        height.saturating_mul(width.max(1)).saturating_mul(16)
+    } else {
+        0
+    };
+    *bytes = bytes.saturating_add(size.max(floor));
+    Ok(*bytes <= budget
+        && (!charge_row_slots
+            || height == 0
+            || charge_nested_columns(
+                frame.call_method0("get_columns")?.extract()?,
+                bytes,
+                budget,
+            )?))
+}
+
+pub(super) fn charge_literal(
+    value: Object<'_>,
+    bytes: &mut usize,
+    budget: usize,
+) -> PyResult<bool> {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
         let size = if let Ok(value) = value.cast::<PyString>() {
@@ -389,19 +411,19 @@ pub(super) fn charge_literal(value: Object<'_>, bytes: &mut usize) -> PyResult<b
             let size: usize = column.call_method0("estimated_size")?.extract()?;
             let len: usize = column.call_method0("len")?.extract()?;
             *bytes = bytes.saturating_add(size.max(len.saturating_mul(16)));
-            if *bytes > SCAN_BYTE_BUDGET || !charge_nested_columns(vec![column], bytes)? {
+            if *bytes > budget || !charge_nested_columns(vec![column], bytes, budget)? {
                 return Ok(false);
             }
             continue;
         } else if let Ok(items) = value.cast::<PyList>() {
             let size = items.len().saturating_mul(16);
-            if bytes.saturating_add(size) <= SCAN_BYTE_BUDGET {
+            if bytes.saturating_add(size) <= budget {
                 pending.extend(items.iter());
             }
             size
         } else if let Ok(fields) = value.cast::<PyDict>() {
             let size = fields.len().saturating_mul(16);
-            if bytes.saturating_add(size) <= SCAN_BYTE_BUDGET {
+            if bytes.saturating_add(size) <= budget {
                 pending.extend(fields.iter().map(|(_, value)| value));
             }
             size
@@ -409,14 +431,18 @@ pub(super) fn charge_literal(value: Object<'_>, bytes: &mut usize) -> PyResult<b
             0
         };
         *bytes = bytes.saturating_add(size);
-        if *bytes > SCAN_BYTE_BUDGET {
+        if *bytes > budget {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-fn charge_nested_columns(mut columns: Vec<Object<'_>>, bytes: &mut usize) -> PyResult<bool> {
+fn charge_nested_columns(
+    mut columns: Vec<Object<'_>>,
+    bytes: &mut usize,
+    budget: usize,
+) -> PyResult<bool> {
     let Some(first) = columns.first() else {
         return Ok(true);
     };
@@ -440,7 +466,7 @@ fn charge_nested_columns(mut columns: Vec<Object<'_>>, bytes: &mut usize) -> PyR
                     .call_method1("cast", (polars.getattr("String")?,))?;
                 let size: usize = labels.call_method0("estimated_size")?.extract()?;
                 *bytes = bytes.saturating_add(size);
-                if *bytes > SCAN_BYTE_BUDGET {
+                if *bytes > budget {
                     return Ok(false);
                 }
                 continue;
@@ -448,7 +474,7 @@ fn charge_nested_columns(mut columns: Vec<Object<'_>>, bytes: &mut usize) -> PyR
             "Struct" => {
                 let width = dtype.getattr("fields")?.len()?;
                 *bytes = bytes.saturating_add(height.saturating_mul(width).saturating_mul(16));
-                if *bytes > SCAN_BYTE_BUDGET {
+                if *bytes > budget {
                     return Ok(false);
                 }
                 let fields: Vec<Object<'_>> = column
@@ -473,7 +499,7 @@ fn charge_nested_columns(mut columns: Vec<Object<'_>>, bytes: &mut usize) -> PyR
             _ => continue,
         };
         *bytes = bytes.saturating_add(count.saturating_mul(16));
-        if *bytes > SCAN_BYTE_BUDGET {
+        if *bytes > budget {
             return Ok(false);
         }
         if count == 0 {

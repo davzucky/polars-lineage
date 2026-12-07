@@ -4,47 +4,6 @@ use crate::{analyze, model::Confidence};
 
 use super::*;
 
-fn select(input: NodeId, outputs: &[(&str, ExprId)]) -> PlanNode {
-    PlanNode::Select {
-        input,
-        exprs: outputs.iter().map(|&(name, id)| named(name, id)).collect(),
-        schema: schema(&outputs.iter().map(|&(name, _)| name).collect::<Vec<_>>()),
-    }
-}
-
-fn agg(name: &str, arg: ExprId) -> ExprNode {
-    ExprNode::Agg {
-        name: name.into(),
-        args: vec![arg],
-    }
-}
-
-fn function(name: &str, args: Vec<ExprId>, height: FunctionHeight) -> ExprNode {
-    ExprNode::Function {
-        name: name.into(),
-        args,
-        height,
-        options: None,
-    }
-}
-
-fn window(
-    function: ExprId,
-    partition: ExprId,
-    order_by: Vec<ExprId>,
-    explode_mapping: bool,
-) -> ExprNode {
-    ExprNode::Window {
-        function,
-        partition_by: vec![partition],
-        order_by,
-        order_options: None,
-        explode_mapping,
-        join_mapping: false,
-        rolling: false,
-    }
-}
-
 fn legacy(value: &str, dtype: &str) -> ExprNode {
     serde_json::from_value(json!({"Literal": {"value": value, "dtype": dtype}})).unwrap()
 }

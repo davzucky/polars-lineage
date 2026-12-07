@@ -3881,11 +3881,13 @@ fn distinct_window_endpoints_depend_on_how_flags_are_scattered() {
             refs(deps(&result, "ordered")),
             [("dataframe_0", "x"), ("dataframe_0", "y")]
         );
-        assert_eq!(
-            refs(deps(&result, "partitioned")),
-            [("dataframe_0", "g"), ("dataframe_0", "x")]
-        );
-        for field in ["one_partition", "exploded", "part_any", "part_max"] {
+        for field in [
+            "partitioned",
+            "one_partition",
+            "exploded",
+            "part_any",
+            "part_max",
+        ] {
             assert_eq!(
                 refs(deps(&result, field)),
                 [("dataframe_0", "*")],

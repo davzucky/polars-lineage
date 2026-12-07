@@ -10,7 +10,9 @@ use crate::ir::{
 use crate::model::TransformationSubtype::{Filter as FilterEffect, *};
 use crate::LineageError;
 
-use super::provenance::{Columns, DistinctEnd, DistinctFlags, NullPadPosition, Provenance};
+use super::provenance::{
+    Columns, DistinctEnd, DistinctFlags, NullPadPosition, Provenance, UnionNullCounts,
+};
 use super::{
     broadcast_height, multiplied_height, postorder, slice_height, sliced_height, CollectedHeight,
     CollectedHeights, ElementOrder, OrderEpoch, ReverseDomain, RowSources, SortDomain,
@@ -249,6 +251,7 @@ enum ExactDtype {
     Summable,
     Ordered,
     ScalarOrder,
+    TieSafeOrder,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -792,6 +795,7 @@ impl<'a> Expressions<'a> {
             .with_list_length(None)
             .without_row_order()
             .with_control(&length);
+        value.invalidate_positional_nulls();
         value.outer_non_null = false;
         value.outer_nulls = None;
         (rows, Some(ListElement { value, exact }))
@@ -832,6 +836,7 @@ impl<'a> Expressions<'a> {
             .without_row_order()
             .with_aggregated_null_paths(&value);
         if collects && !uncertain {
+            value.invalidate_positional_nulls();
             value.outer_non_null = receiver.outer_non_null;
             value.outer_nulls = Some(Rc::new(nulls.clone()));
         } else {
@@ -1784,6 +1789,7 @@ impl<'a> Expressions<'a> {
                     ExactDtype::Integer,
                     ExactDtype::Summable,
                     ExactDtype::ScalarOrder,
+                    ExactDtype::TieSafeOrder,
                 ]
                 .into_iter()
                 .filter(|&kind| {
@@ -1854,7 +1860,10 @@ impl<'a> Expressions<'a> {
                         child(*arg, depth, kind)
                     }));
                 }
-                Some(Struct { fields }) if depth == 0 && kind == ExactDtype::Ordered => {
+                Some(Struct { fields })
+                    if depth == 0
+                        && matches!(kind, ExactDtype::Ordered | ExactDtype::TieSafeOrder) =>
+                {
                     pending.extend(fields.iter().map(|field| child(field.expr, depth, kind)));
                 }
                 Some(StructField { expr, name }) => {
@@ -2936,6 +2945,8 @@ impl<'a> Expressions<'a> {
         } else {
             Provenance::default()
         };
+        let members_cover_emptiness = self.sorted_value_set_endpoint(name, &operands)
+            && values.members_cover_emptiness(&null_rows);
         let null_rows = Rc::new(null_rows.indirect(Aggregation, "reduction input row count"));
         let outer_nulls = nullable
             .then(|| Provenance::merge([values.outer_null_sources(), null_rows.as_ref().clone()]));
@@ -2985,7 +2996,7 @@ impl<'a> Expressions<'a> {
             );
         }
         if let Some(nulls) = outer_nulls {
-            if !null_rows.is_empty() {
+            if !members_cover_emptiness && !null_rows.is_empty() {
                 value = value.with_empty_reduction(&null_rows);
             }
             value.outer_nulls = Some(Rc::new(nulls));
@@ -3033,20 +3044,14 @@ impl<'a> Expressions<'a> {
         } else {
             self.get(expr)
         };
-        let selects_positions = !matches!(description, "sort" | "sort by");
-        let positional_mask =
-            selects_positions && (value.positional_shift_nulls || value.has_positional_null_mask);
-        if positional_mask
+        let sorts = matches!(description, "sort" | "sort by");
+        let positional_mask = value.has_positional_null_mask || value.positional_shift_nulls;
+        if (positional_mask && !sorts)
             || subtype == Aggregation
             || matches!(description, "gather" | "slice" | "gather_every")
         {
+            // Selecting positions can expose where a window scattered its nulls.
             let mask = value.outer_null_sources();
-            let mask = if positional_mask {
-                // The selected values can expose where a window scattered its nulls.
-                mask.observe_row_order()
-            } else {
-                mask
-            };
             value.outer_nulls = Some(Rc::new(mask.direct(subtype.clone(), description, false)));
         }
         if description == "gather" {
@@ -3062,6 +3067,7 @@ impl<'a> Expressions<'a> {
             .transform_values(subtype, description)
             .with_control(&control);
         value.has_positional_null_mask = positional_mask;
+        value.positional_shift_nulls = false;
         if matches!(
             description,
             "sort" | "sort by" | "slice" | "gather_every" | "filter values"
@@ -3375,11 +3381,22 @@ impl<'a> Expressions<'a> {
     }
 
     fn constant_reduction_operand(&self, name: &str, args: &[ExprId]) -> Option<bool> {
-        match (name, args) {
-            ("sum" | "min" | "max" | "product" | "mean" | "median", [arg]) => self
-                .memo
-                .get(&(*arg, self.nonempty_group))
-                .and_then(|value| value.zero_or_one),
+        let [arg] = args else { return None };
+        let value = self.memo.get(&(*arg, self.nonempty_group))?;
+        match name {
+            "sum" | "min" | "max" | "product" | "mean" | "median" => value.zero_or_one,
+            "first"
+            | "last"
+            | "first_non_null"
+            | "last_non_null"
+            | "BooleanFunction.Any"
+            | "BooleanFunction.All"
+            | "BooleanFunction.Any(ignore_nulls=false)"
+            | "BooleanFunction.All(ignore_nulls=false)"
+                if value.outer_non_null && !value.inferred =>
+            {
+                value.zero_or_one
+            }
             _ => None,
         }
     }
@@ -3411,15 +3428,59 @@ impl<'a> Expressions<'a> {
         let ("first" | "last" | "first_non_null" | "last_non_null", [arg]) = (name, args) else {
             return false;
         };
-        // Equal scalar values must have the same representation. In particular,
-        // floating-point ties can expose different signed zeros.
-        matches!(
-            self.unaliased(*arg),
-            Ok(ExprNode::Sort { expr, .. }) if self.has_exact_dtype(*expr, 0, ExactDtype::ScalarOrder)
-        ) && self
-            .memo
+        self.memo
             .get(&(*arg, self.nonempty_group))
-            .is_some_and(|value| value.value_set_rows.is_some())
+            .is_some_and(|value| value.sorted_value_set)
+    }
+
+    fn is_self_sort(&self, id: ExprId) -> bool {
+        match self.unaliased(id) {
+            Ok(ExprNode::Sort { .. }) => true,
+            Ok(ExprNode::SortBy { expr, by, .. }) => {
+                let [key] = by.as_slice() else { return false };
+                self.unaliased_id(*expr)
+                    .is_ok_and(|expr| self.unaliased_id(*key).ok() == Some(expr))
+                    || matches!(
+                        (self.unaliased(*expr), self.unaliased(*key)),
+                        (Ok(ExprNode::Column(left)), Ok(ExprNode::Column(right))) if left == right
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    fn set_selection_nulls(
+        &self,
+        value: &mut Provenance,
+        input: ExprId,
+        min_rows: u128,
+    ) -> Result<(), LineageError> {
+        let height = self.projection_height([input])?;
+        if let Some(len) = height.exact {
+            value.outer_non_null = len as u128 >= min_rows;
+            value.outer_all_null = !value.outer_non_null;
+            value.outer_nulls = None;
+            value.has_positional_null_mask = false;
+        } else if min_rows == 1
+            && (self.input_nonempty || self.nonempty_group)
+            && height.preserves_input_height()
+        {
+            value.outer_non_null = true;
+            value.outer_nulls = None;
+            value.has_positional_null_mask = false;
+        } else {
+            let rows = height.operand_rows(&self.row_sources);
+            let nulls = if min_rows == 1 {
+                rows.emptiness()
+            } else {
+                rows.height()
+            };
+            value.outer_nulls = Some(Rc::new(
+                nulls.indirect(Aggregation, "positional input rows"),
+            ));
+            value.has_positional_null_mask = true;
+        }
+        Ok(())
     }
 
     fn padding_preserving_fill(
@@ -3632,10 +3693,10 @@ impl<'a> Expressions<'a> {
         }
     }
 
-    pub(super) fn null_rejecting_column(
+    pub(super) fn null_rejecting_columns(
         &self,
         id: ExprId,
-    ) -> Result<Option<(&'a str, bool, bool)>, LineageError> {
+    ) -> Result<Vec<(&'a str, bool, bool)>, LineageError> {
         let inputs = |id| -> Result<Vec<ExprId>, LineageError> {
             Ok(match self.expression(id)? {
                 ExprNode::Alias { expr, .. } => vec![*expr],
@@ -3660,7 +3721,10 @@ impl<'a> Expressions<'a> {
             .flatten()
             .map(|&(name, _, _)| name)
             .collect();
-        let mut found = None;
+        let conjunction = matches!(self.unaliased(id)?,
+            ExprNode::BinaryExpr { op, .. }
+                if matches!(boolean_connective(op), Some(BooleanConnective::And)));
+        let mut found = Vec::new();
         for name in candidates {
             let source = &self.columns[name];
             let test = |shared_padding| -> Result<bool, LineageError> {
@@ -3706,18 +3770,16 @@ impl<'a> Expressions<'a> {
                 }
                 _ => self.null_predicate_leaf(id)? == Some((name, PadTruth::FALSE, true)),
             };
-            if !pure && !source.has_null_padding() && source.union_null_counts.is_none() {
+            if !pure
+                && !conjunction
+                && !source.has_null_padding()
+                && source.union_null_counts.is_none()
+            {
                 continue;
             }
             let rejects_null = test(false)?;
             if rejects_null || (source.has_null_padding() && test(true)?) {
-                if let Some((prior, _, _)) = found {
-                    if !self.row_sources.aligned_padding(self.columns, prior, name) {
-                        return Ok(None);
-                    }
-                } else {
-                    found = Some((name, pure, rejects_null));
-                }
+                found.push((name, pure, rejects_null));
             }
         }
         Ok(found)
@@ -3968,12 +4030,14 @@ impl<'a> Expressions<'a> {
                         ExprNode::ListAgg { .. }
                     );
                     if !preserves_nulls {
+                        value.invalidate_positional_nulls();
                         value.outer_non_null = false;
                         value.outer_nulls = Some(Rc::new(self.opaque_inputs(inputs)?));
                     }
                 }
                 value.mark_inferred();
                 value.value_set_rows = None;
+                value.sorted_value_set = false;
                 value
             }
             ExprNode::BinaryExpr { left, op, right } => {
@@ -4025,7 +4089,7 @@ impl<'a> Expressions<'a> {
                 options,
             } => {
                 let value = self.get(*expr).with_exposed_join_nullability();
-                let value = if dtype_is_exact(dtype, 0, ExactDtype::Summable)
+                let mut value = if dtype_is_exact(dtype, 0, ExactDtype::Summable)
                     || dtype.starts_with("Float")
                 {
                     value
@@ -4055,6 +4119,10 @@ impl<'a> Expressions<'a> {
                     .then(|| value.shifted_union_count.clone())
                     .flatten();
                 let description = format!("cast to {dtype}");
+                let preserves_nulls = *options == Some(0) || constant.is_some();
+                let positional_nulls = preserves_nulls
+                    .then(|| value.take_positional_nulls())
+                    .flatten();
                 let mut cast = if is_list_dtype(dtype) {
                     value.transform_struct(&description)
                 } else {
@@ -4078,10 +4146,11 @@ impl<'a> Expressions<'a> {
                 cast.union_null_counts = union_null_counts;
                 cast.shifted_union_count = shifted_union_count;
                 cast.outer_all_null = outer_all_null;
-                if *options == Some(0) || constant.is_some() {
+                if preserves_nulls {
                     cast.padding_base_non_null = padding_base_non_null;
                     cast.outer_non_null = outer_non_null;
                     cast.outer_nulls = outer_nulls;
+                    cast.restore_positional_nulls(positional_nulls);
                 } else {
                     cast.outer_non_null = false;
                     cast.outer_nulls = None;
@@ -4419,6 +4488,7 @@ impl<'a> Expressions<'a> {
                         if !toward_padding {
                             value = value.position_null_padding(NullPadPosition::Shifted);
                         }
+                        value.invalidate_positional_nulls();
                         value.outer_non_null = false;
                         value.outer_nulls = None;
                     }
@@ -4532,15 +4602,19 @@ impl<'a> Expressions<'a> {
                         values.outer_non_null = non_null;
                         values.outer_nulls = Some(Rc::new(sources));
                     } else if let [arg] = args.as_slice() {
+                        let source = self.get(*arg);
                         if matches!(name.as_str(), "abs" | "negate")
                             || (null_preserving_numeric_unary(name)
-                                && (self.has_exact_dtype(*arg, 0, ExactDtype::Float)
+                                && (source.has_positional_null_mask
+                                    || self.has_exact_dtype(*arg, 0, ExactDtype::Float)
                                     || self.has_exact_dtype(*arg, 0, ExactDtype::Integer)))
                         {
-                            let source = self.get(*arg);
                             values.outer_non_null = source.outer_non_null;
                             values.outer_all_null = source.outer_all_null;
-                            values.outer_nulls = Some(Rc::new(source.outer_null_sources()));
+                            values.outer_nulls =
+                                Some(Rc::new(source.deferred_outer_null_sources()));
+                            values.has_positional_null_mask = source.has_positional_null_mask;
+                            values.positional_shift_nulls = source.positional_shift_nulls;
                             if matches!(name.as_str(), "abs" | "negate") {
                                 values.padding_base_non_null = source.padding_is_only_null_source();
                             }
@@ -4660,7 +4734,7 @@ impl<'a> Expressions<'a> {
             {
                 let mut value = Provenance::default().with_non_null_outer();
                 let operand = self.get(args[0]);
-                value.inferred = operand.inferred;
+                value.inferred = operand.deferred_outer_null_sources().inferred;
                 if operand.padding_is_only_null_source() {
                     self.with_operand_height(value, "count", [args[0]], true)?
                 } else if operand.outer_non_null || operand.positional_shift_nulls {
@@ -4676,7 +4750,7 @@ impl<'a> Expressions<'a> {
             {
                 let values = self
                     .get(args[0])
-                    .outer_null_sources()
+                    .deferred_outer_null_sources()
                     .without_row_order()
                     .direct(Aggregation, name, true);
                 self.with_operand_height(values, name, [args[0]], true)?
@@ -4688,14 +4762,13 @@ impl<'a> Expressions<'a> {
                 let operand = self.get(args[0]);
                 if operand.outer_non_null {
                     let mut value = Provenance::default().with_non_null_outer();
-                    value.inferred = operand.inferred;
+                    value.inferred = operand.deferred_outer_null_sources().inferred;
                     value
                 } else {
-                    let values = operand.outer_null_sources().without_row_order().direct(
-                        Aggregation,
-                        name,
-                        is_masking(name),
-                    );
+                    let values = operand
+                        .deferred_outer_null_sources()
+                        .without_row_order()
+                        .direct(Aggregation, name, is_masking(name));
                     let rows = self
                         .projection_height([args[0]])?
                         .operand_rows(&self.row_sources);
@@ -4773,10 +4846,27 @@ impl<'a> Expressions<'a> {
                         let nonempty = height.exact.is_some_and(|height| height > 0)
                             || ((self.input_nonempty || self.nonempty_group)
                                 && height.preserves_input_height());
-                        if nonempty || (is_one && name == "product") {
+                        let vacuous = match name.as_str() {
+                            "product"
+                            | "BooleanFunction.All"
+                            | "BooleanFunction.All(ignore_nulls=false)" => is_one,
+                            "BooleanFunction.Any" | "BooleanFunction.Any(ignore_nulls=false)" => {
+                                !is_one
+                            }
+                            _ => false,
+                        };
+                        if nonempty || vacuous {
                             value
                         } else {
-                            let rows = height.operand_rows(&self.row_sources).height();
+                            let rows = height.operand_rows(&self.row_sources);
+                            let rows = if matches!(
+                                name.as_str(),
+                                "min" | "max" | "product" | "mean" | "median"
+                            ) {
+                                rows.height()
+                            } else {
+                                rows.emptiness()
+                            };
                             let mut value =
                                 Self::with_row_count(Provenance::default(), name, rows.clone());
                             if reduction_can_return_null_on_empty(name) {
@@ -5017,6 +5107,13 @@ impl<'a> Expressions<'a> {
                         && height.preserves_input_height()
                         && !self.permutation_equivariant([*function])?);
                 let one_row_per_group = height.is_fixed() && !height.has_series_literal;
+                let constant_element = value.zero_or_one.filter(|_| {
+                    value.outer_non_null
+                        && !value.inferred
+                        && !*rolling
+                        && !inferred_mapping
+                        && height.preserves_input_height()
+                });
                 let partition_by = self.varying_partition_keys(partition_by)?;
                 let scalar_partition = partition_by.is_empty();
                 let identity_column = if scalar_partition
@@ -5218,7 +5315,7 @@ impl<'a> Expressions<'a> {
                             .clone()
                             .with_control(&partition_controls),
                     );
-                    if !explode_mapping {
+                    if !explode_mapping && !order_by.is_empty() {
                         flags.end = None;
                     }
                     // Duplicates may land in different partitions.
@@ -5255,23 +5352,29 @@ impl<'a> Expressions<'a> {
                     })
                 };
 
-                if value.has_identity() {
+                if let Some(constant) = constant_element {
+                    value = Provenance::default().with_non_null_outer();
+                    value.zero_or_one = (!produces_list).then_some(constant);
+                } else if value.has_identity() {
                     value = value.transform_values(Transformation, "window function");
                 }
                 let mut value = if produces_list {
                     let rows =
                         ordered_rows.unwrap_or_else(|| height.operand_rows(&self.row_sources));
-                    let order = Provenance::merge(
-                        [rows.ordering, ordering.clone()]
-                            .into_iter()
-                            .chain(value.row_order.take().as_deref().cloned()),
-                    );
+                    let order = if constant_element.is_some() {
+                        // Permuting identical elements cannot change the list.
+                        Provenance::default()
+                    } else {
+                        Provenance::merge(
+                            [rows.ordering, ordering.clone()]
+                                .into_iter()
+                                .chain(value.row_order.take().as_deref().cloned()),
+                        )
+                    };
                     value.list_order.insert(0, Rc::new(order));
-                    let content = Provenance::merge(
-                        [partition, alignment]
-                            .into_iter()
-                            .chain(body_uses_order.then_some(ordering.clone())),
-                    );
+                    let content = Provenance::merge([partition, alignment].into_iter().chain(
+                        (body_uses_order && constant_element.is_none()).then_some(ordering.clone()),
+                    ));
                     // The display fallback can represent a window that returns the
                     // original nullable list instead of wrapping it in a new list.
                     value.fixed_list_len = None;
@@ -5279,6 +5382,8 @@ impl<'a> Expressions<'a> {
                         value = value.with_non_null_outer();
                     }
                     value.with_control(&content)
+                } else if constant_element.is_some() {
+                    value
                 } else {
                     value.with_control(&Provenance::merge([partition, ordering.clone(), alignment]))
                 };
@@ -5345,6 +5450,7 @@ impl<'a> Expressions<'a> {
                 if let Some(source) = identity_column {
                     value.distinct_flags = source.distinct_flags.clone();
                     value.value_set_rows = source.value_set_rows.clone();
+                    value.sorted_value_set = source.sorted_value_set;
                 }
                 value
             }
@@ -5373,16 +5479,25 @@ impl<'a> Expressions<'a> {
                     } => NullPadPosition::sorted(*nulls_last),
                     _ => NullPadPosition::Arbitrary,
                 };
-                let values = self
+                let self_sort = self.is_self_sort(id);
+                let mut values = self
                     .select_values(*expr, Transformation, name, Provenance::default())
                     .expose_zero_padding()
                     .position_null_padding(position);
                 let source = self.get(*expr);
+                if self_sort && values.has_positional_null_mask {
+                    // A value sort orders the nulls by their count and null placement.
+                    if let Some(mask) = &mut values.outer_nulls {
+                        Rc::make_mut(mask).row_order = None;
+                    }
+                }
                 let mut values = if height_keys.is_empty() && source.value_set_rows.is_some() {
                     // Multiplicity affects the sorted sequence, but not its value set.
                     let mut values = values;
                     values.defer_row_order(height.operand_rows(&self.row_sources).all());
                     values.value_set_rows = source.value_set_rows;
+                    values.sorted_value_set =
+                        self_sort && self.has_exact_dtype(*expr, 0, ExactDtype::TieSafeOrder);
                     values
                 } else {
                     self.with_operand_height(values, name, operands, true)?
@@ -5450,12 +5565,14 @@ impl<'a> Expressions<'a> {
                     }
                     rows = Some(Rc::new(scope));
                     if !by.is_empty() {
-                        if let Some(mask) = &mut values.outer_nulls {
-                            let mask = Rc::make_mut(mask);
-                            mask.row_order = Some(Rc::new(Provenance::merge(
-                                std::iter::once(order.clone())
-                                    .chain(mask.row_order.as_deref().cloned()),
-                            )));
+                        if !self_sort {
+                            if let Some(mask) = &mut values.outer_nulls {
+                                let mask = Rc::make_mut(mask);
+                                mask.row_order = Some(Rc::new(Provenance::merge(
+                                    std::iter::once(order.clone())
+                                        .chain(mask.row_order.as_deref().cloned()),
+                                )));
+                            }
                         }
                         values.row_order = Some(Rc::new(Provenance::merge(
                             std::iter::once(order).chain(values.row_order.as_deref().cloned()),
@@ -5483,11 +5600,28 @@ impl<'a> Expressions<'a> {
                         self.many(by).indirect(Sort, "top k ranking"),
                     ]),
                 );
-                self.with_selection_rows(
+                let mut values = self.with_selection_rows(
                     values,
                     std::iter::once(*expr).chain(by.iter().copied()),
                     "top k input rows",
-                )?
+                )?;
+                let source = self.get(*expr);
+                if by.is_empty() && source.has_positional_null_mask {
+                    let rows = self
+                        .projection_height([*expr])?
+                        .operand_rows(&self.row_sources);
+                    let counts = Provenance::merge([
+                        source.deferred_outer_null_sources().without_row_order(),
+                        self.get(*k).observe_row_order(),
+                        rows.height(),
+                    ]);
+                    values.union_null_counts = Some(Rc::new(UnionNullCounts {
+                        nulls: counts.clone(),
+                        non_nulls: counts,
+                        null_end: None,
+                    }));
+                }
+                values
             }
             ExprNode::Filter { input, by } => {
                 let control = self.get(*by).indirect(Filter, "filter predicate");
@@ -5527,14 +5661,30 @@ impl<'a> Expressions<'a> {
                     value = value.with_nullability(&Rc::new(index_nulls));
                 }
                 value.defer_row_order(index_order);
+                let mut source = self.get(*expr);
                 if *scalar {
-                    let rows = self
-                        .projection_height([*expr])?
-                        .operand_rows(&self.row_sources);
-                    value.outer_nulls = Some(Rc::new(Provenance::merge([
-                        value.outer_null_sources(),
-                        rows.presence.indirect(Filter, "scalar gather input rows"),
-                    ])));
+                    if let Some(index) = self
+                        .integer_literal(*idx)?
+                        .filter(|_| source.outer_non_null)
+                    {
+                        let min_rows = index.unsigned_abs() + u128::from(index >= 0);
+                        self.set_selection_nulls(&mut value, *expr, min_rows)?;
+                    } else {
+                        value.outer_nulls = Some(Rc::new(Provenance::merge([
+                            value.outer_null_sources(),
+                            receiver_rows
+                                .presence
+                                .indirect(Filter, "scalar gather input rows"),
+                        ])));
+                    }
+                } else if source.has_positional_null_mask
+                    && self.projection_height([*expr])?.preserves_input_height()
+                    && matches!(self.unaliased(*idx)?,
+                        ExprNode::Function { name, args, options, .. }
+                            if name == "RangeFunction.IntRange"
+                                && self.is_frame_height_range(args, options.as_deref())?)
+                {
+                    value.restore_positional_nulls(source.take_positional_nulls());
                 }
                 value
             }
@@ -5656,14 +5806,28 @@ impl<'a> Expressions<'a> {
                 );
                 if deferred_order {
                     result.row_order = Some(Rc::new(order));
-                } else if result.positional_shift_nulls {
+                } else if result.positional_shift_nulls
+                    || matches!(expr, ExprNode::Agg { name, args }
+                        if matches!(name.as_str(), "first" | "last" | "first_non_null" | "last_non_null")
+                            && matches!(args.as_slice(), [arg]
+                                if self.is_self_sort(*arg) && self.get(*arg).has_positional_null_mask))
+                {
                     result.with_value_control(order);
                 } else {
                     result = result.with_control(&order);
                 }
             }
         }
-        if let ExprNode::Agg { .. } = expr {
+        if let ExprNode::Agg { name, args } = expr {
+            if let [arg] = args.as_slice() {
+                if matches!(
+                    name.as_str(),
+                    "first" | "last" | "first_non_null" | "last_non_null"
+                ) && self.get(*arg).outer_non_null
+                {
+                    self.set_selection_nulls(&mut result, *arg, 1)?;
+                }
+            }
             if discards_order {
                 result.row_order = None;
             } else {
@@ -5732,6 +5896,9 @@ impl<'a> Expressions<'a> {
                     .copied()
                     .filter(|&arg| !self.get(arg).outer_non_null)
                     .collect();
+                let preserves_mask = matches!(expr, ExprNode::BinaryExpr { .. })
+                    && divisor.is_none()
+                    && matches!(nullable.as_slice(), [arg] if self.get(*arg).has_positional_null_mask);
                 let masks: BTreeSet<_> = nullable.iter().copied().chain(divisor).collect();
                 let alignment = if masks.len() > 1 {
                     self.paired_control(masks, false)?
@@ -5754,7 +5921,9 @@ impl<'a> Expressions<'a> {
                         .iter()
                         .map(|&arg| {
                             let value = self.get(arg);
-                            if matches!(expr, ExprNode::BinaryExpr { .. }) {
+                            if preserves_mask {
+                                value.without_null_padding().deferred_outer_null_sources()
+                            } else if matches!(expr, ExprNode::BinaryExpr { .. }) {
                                 value.without_null_padding().outer_null_sources()
                             } else {
                                 value.outer_null_sources()
@@ -5765,6 +5934,7 @@ impl<'a> Expressions<'a> {
                         .chain(padding),
                 );
                 result.outer_non_null = nullable.is_empty() && divisor.is_none();
+                result.has_positional_null_mask = preserves_mask;
                 result.outer_nulls = Some(Rc::new(nulls));
             }
         }
@@ -6359,7 +6529,10 @@ fn is_exact_function_output(name: &str, options: Option<&str>, kind: ExactDtype)
 }
 
 fn field_has_exact_dtype(field: &FieldSchema, depth: usize, kind: ExactDtype) -> bool {
-    if field.dtype == "Struct" && depth == 0 && kind == ExactDtype::Ordered {
+    if field.dtype == "Struct"
+        && depth == 0
+        && matches!(kind, ExactDtype::Ordered | ExactDtype::TieSafeOrder)
+    {
         return !field.children.is_empty()
             && field
                 .children
@@ -6396,7 +6569,7 @@ fn dtype_is_exact(mut dtype: &str, mut depth: usize, kind: ExactDtype) -> bool {
         } else {
             break;
         };
-        if depth < dimensions && kind != ExactDtype::Ordered {
+        if depth < dimensions && !matches!(kind, ExactDtype::Ordered | ExactDtype::TieSafeOrder) {
             return false;
         }
         depth = depth.saturating_sub(dimensions);
@@ -6406,7 +6579,7 @@ fn dtype_is_exact(mut dtype: &str, mut depth: usize, kind: ExactDtype) -> bool {
         return false;
     }
     if kind == ExactDtype::Float {
-        return matches!(dtype, "Float32" | "Float64");
+        return matches!(dtype, "Float16" | "Float32" | "Float64");
     }
     if matches!(
         dtype,
@@ -6425,14 +6598,17 @@ fn dtype_is_exact(mut dtype: &str, mut depth: usize, kind: ExactDtype) -> bool {
     ) {
         return true;
     }
-    if !matches!(kind, ExactDtype::Ordered | ExactDtype::ScalarOrder) {
+    if !matches!(
+        kind,
+        ExactDtype::Ordered | ExactDtype::ScalarOrder | ExactDtype::TieSafeOrder
+    ) {
         return kind == ExactDtype::Summable && dtype.split('(').next() == Some("Duration");
     }
     if let Some(fields) = dtype
         .strip_prefix("Struct({")
         .and_then(|s| s.strip_suffix("})"))
     {
-        return kind == ExactDtype::Ordered && struct_dtype_is_exact(fields);
+        return kind != ExactDtype::ScalarOrder && struct_dtype_is_exact(fields, kind);
     }
     matches!(
         dtype.split('(').next().unwrap_or(dtype),
@@ -6449,7 +6625,7 @@ fn dtype_is_exact(mut dtype: &str, mut depth: usize, kind: ExactDtype) -> bool {
 }
 
 // Polars displays a nested struct as Struct({'name': Dtype, ...}).
-fn struct_dtype_is_exact(fields: &str) -> bool {
+fn struct_dtype_is_exact(fields: &str, kind: ExactDtype) -> bool {
     if fields.is_empty() {
         return true;
     }
@@ -6481,7 +6657,7 @@ fn struct_dtype_is_exact(fields: &str) -> bool {
         if !name.starts_with(['\'', '"'])
             || !parts
                 .next()
-                .is_some_and(|dtype| dtype_is_exact(dtype.trim(), 0, ExactDtype::Ordered))
+                .is_some_and(|dtype| dtype_is_exact(dtype.trim(), 0, kind))
         {
             return false;
         }

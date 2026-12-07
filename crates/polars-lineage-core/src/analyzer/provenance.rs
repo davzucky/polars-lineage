@@ -122,8 +122,11 @@ pub(super) struct Provenance {
     pub distinct_flags: Option<DistinctFlags>,
     // Row selection controls on the side of an outer join that retains every value.
     pub value_set_rows: Option<Rc<Provenance>>,
+    // A self-sort with representation-independent ties exposes value-set endpoints.
+    pub sorted_value_set: bool,
     pub union_null_counts: Option<Rc<UnionNullCounts>>,
     pub shifted_union_count: Option<Rc<Self>>,
+    // The mask's row_order only affects operations that observe its positions.
     pub has_positional_null_mask: bool,
     pub positional_shift_nulls: bool,
     pub outer_non_null: bool,
@@ -278,8 +281,10 @@ impl Provenance {
     pub fn clear_row_order(&mut self) {
         self.window_order_keys = None;
         self.row_order = None;
-        if let Some(mask) = &mut self.outer_nulls {
-            Rc::make_mut(mask).row_order = None;
+        if !self.has_positional_null_mask {
+            if let Some(mask) = &mut self.outer_nulls {
+                Rc::make_mut(mask).row_order = None;
+            }
         }
         if let Some(members) = &mut self.members {
             for member in Rc::make_mut(members).values_mut() {
@@ -352,10 +357,11 @@ impl Provenance {
         };
         let opaque = self.opaque_members.take();
         let mut pending: Vec<_> = members.values().chain(opaque.as_deref()).collect();
-        let mut origins = Vec::new();
+        let mut controls = Vec::new();
         while let Some(field) = pending.pop() {
+            controls.extend(field.positional_null_order().cloned());
             if field.file_origin != FileOrigin::None {
-                origins.push(Self {
+                controls.push(Self {
                     file_origin: field.file_origin.clone(),
                     ..Self::default()
                 });
@@ -365,8 +371,8 @@ impl Provenance {
             }
             pending.extend(field.opaque_members.as_deref());
         }
-        if !origins.is_empty() {
-            self.with_value_control(Self::merge(origins));
+        if !controls.is_empty() {
+            self.with_value_control(Self::merge(controls));
         }
     }
 
@@ -418,6 +424,7 @@ impl Provenance {
     fn merge_values(parts: impl IntoIterator<Item = Self>, union: bool) -> Self {
         let mut result = Self::default();
         for mut part in parts {
+            part.materialize_positional_null_order();
             match (&mut result.file_origin, &part.file_origin) {
                 (_, FileOrigin::None) => {}
                 (state @ FileOrigin::None, origin) => *state = origin.clone(),
@@ -952,11 +959,13 @@ impl Provenance {
     }
 
     pub fn with_element_shape(mut self, element: &Self) -> Self {
+        self.invalidate_positional_nulls();
         self.fixed_list_len = element.fixed_list_len;
         self.list_length = element.list_length.clone();
         self.outer_non_null = element.outer_non_null;
         self.outer_all_null = element.outer_all_null;
         self.outer_nulls = element.outer_nulls.clone();
+        self.has_positional_null_mask = element.has_positional_null_mask;
         self
     }
 
@@ -970,9 +979,37 @@ impl Provenance {
         // The outer container's null mask does not describe its elements.
         self.outer_non_null = false;
         self.outer_all_null = false;
+        self.invalidate_positional_nulls();
         self.outer_nulls = None;
         self.observe_nulls()
             .transform_values(TransformationSubtype::Transformation, "explode")
+    }
+
+    pub fn members_cover_emptiness(&self, rows: &Self) -> bool {
+        let Some(fields) = &self.members else {
+            return false;
+        };
+        if self.opaque_members.is_some() || self.list_length.is_some() {
+            return false;
+        }
+        let mut pending: Vec<_> = fields.values().collect();
+        while let Some(field) = pending.pop() {
+            // Preserve emptiness for computed fields with an independent value,
+            // shape or validity, such as a constant in a constructed struct.
+            if field.outer_non_null
+                || field.outer_all_null
+                || field.outer_nulls.is_some()
+                || field.list_length.is_some()
+                || field.opaque_members.is_some()
+                || !rows.clone().without_covered_row_counts(field).is_empty()
+            {
+                return false;
+            }
+            if let Some(fields) = &field.members {
+                pending.extend(fields.values());
+            }
+        }
+        true
     }
 
     pub fn with_empty_reduction(mut self, control: &Rc<Self>) -> Self {
@@ -1006,9 +1043,40 @@ impl Provenance {
 
     pub fn invalidate_positional_nulls(&mut self) {
         if self.has_positional_null_mask {
+            self.materialize_positional_null_order();
             self.has_positional_null_mask = false;
             self.positional_shift_nulls = false;
             self.outer_nulls = None;
+        }
+    }
+
+    fn positional_null_order(&self) -> Option<&Self> {
+        self.has_positional_null_mask
+            .then(|| self.outer_nulls.as_deref()?.row_order.as_deref())
+            .flatten()
+    }
+
+    fn materialize_positional_null_order(&mut self) {
+        if let Some(order) = self.positional_null_order().cloned() {
+            Rc::make_mut(self.outer_nulls.as_mut().unwrap()).row_order = None;
+            self.with_value_control(order);
+        }
+    }
+
+    pub fn take_positional_nulls(&mut self) -> Option<(Rc<Self>, bool)> {
+        if self.has_positional_null_mask {
+            self.has_positional_null_mask = false;
+            let shift = std::mem::take(&mut self.positional_shift_nulls);
+            return self.outer_nulls.take().map(|mask| (mask, shift));
+        }
+        None
+    }
+
+    pub fn restore_positional_nulls(&mut self, mask: Option<(Rc<Self>, bool)>) {
+        if let Some((mask, shift)) = mask {
+            self.outer_nulls = Some(mask);
+            self.has_positional_null_mask = true;
+            self.positional_shift_nulls = shift;
         }
     }
 
@@ -1024,6 +1092,7 @@ impl Provenance {
     pub fn clear_multiset_facts(&mut self) {
         self.distinct_flags = None;
         self.value_set_rows = None;
+        self.sorted_value_set = false;
         self.union_null_counts = None;
         self.shifted_union_count = None;
     }
@@ -1048,9 +1117,22 @@ impl Provenance {
     }
 
     pub fn outer_null_sources(&self) -> Self {
+        let mut nulls = self.deferred_outer_null_sources();
+        if self.has_positional_null_mask {
+            nulls = nulls.observe_row_order();
+        }
+        nulls
+    }
+
+    pub fn deferred_outer_null_sources(&self) -> Self {
+        let inferred = if self.members.is_some() {
+            self.struct_container_inferred
+        } else {
+            self.inferred
+        };
         if self.outer_non_null || self.outer_all_null {
             return Self {
-                inferred: self.inferred,
+                inferred,
                 ..Self::default()
             };
         }
@@ -1062,7 +1144,7 @@ impl Provenance {
                 row_order: self.row_order.clone(),
                 ..self.value_paths()
             });
-        value.inferred |= self.inferred;
+        value.inferred |= inferred;
         value.nullability = self.nullability.clone();
         value.null_padding = self.null_padding.clone();
         value.padding_position = self.padding_position;
@@ -1141,6 +1223,7 @@ impl Provenance {
         let opaque_members = self.opaque_members.take();
         let list_length = self.list_length.take();
         let width = self.fixed_list_len.take();
+        let positional_nulls = self.take_positional_nulls();
         let outer_nulls = self.outer_nulls.take();
         let outer_non_null = self.outer_non_null;
         let mut value = self.direct(subtype.clone(), description, false);
@@ -1169,6 +1252,7 @@ impl Provenance {
             )
         });
         value.outer_nulls = outer_nulls;
+        value.restore_positional_nulls(positional_nulls);
         value
     }
 
@@ -1187,6 +1271,8 @@ impl Provenance {
         let unique = self.unique_values;
         let integer_bounds = self.integer_bounds;
         let distinct_flags = self.distinct_flags.take();
+        let value_set_rows = self.value_set_rows.take();
+        let sorted_value_set = self.sorted_value_set;
         let union_null_counts = self.union_null_counts.take();
         let shifted_union_count = self.shifted_union_count.take();
         let padding_base_non_null = self.padding_base_non_null;
@@ -1197,6 +1283,8 @@ impl Provenance {
         value.unique_values = unique;
         value.integer_bounds = integer_bounds;
         value.distinct_flags = distinct_flags;
+        value.value_set_rows = value_set_rows;
+        value.sorted_value_set = sorted_value_set;
         value.union_null_counts = union_null_counts;
         value.shifted_union_count = shifted_union_count;
         value.padding_base_non_null = padding_base_non_null;
@@ -1247,6 +1335,7 @@ impl Provenance {
         masking: bool,
     ) -> Self {
         self.window_order_keys = None;
+        self.invalidate_positional_nulls();
         self.flatten_members();
         if let FileOrigin::Single(origin) = &mut self.file_origin {
             Rc::make_mut(origin).transforms.push(Transformation {

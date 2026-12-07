@@ -1,10 +1,12 @@
 //! Bound work hidden by folding before expanding a plan to JSON.
 
+use std::collections::BTreeSet;
+
 use pyo3::prelude::*;
 
 use super::{
     attr,
-    join_validation::{charge_dictionaries, charge_literal},
+    join_validation::{charge_dictionaries, charge_frame_payload, charge_literal},
     kind,
     plan_json::PlanWriter,
     ExprId, Walker,
@@ -16,8 +18,9 @@ impl Walker<'_, '_> {
     pub(super) fn serialize_preflighted_plan_json(
         &self,
         writer: &Bound<'_, PlanWriter>,
+        budget: usize,
     ) -> PyResult<bool> {
-        if !self.folded_plan_ir_fits()? {
+        if !self.folded_plan_ir_fits(budget)? {
             return Ok(false);
         }
         // Folded slices hide their inputs from the visitor. The binary DSL
@@ -25,7 +28,7 @@ impl Walker<'_, '_> {
         // An incomplete binary stream (including a blocked callback) cannot
         // establish a bound on the JSON serializer's work.
         let py = self.nt.py();
-        let binary = Py::new(py, PlanWriter::for_shape_preflight(DSL_BYTE_BUDGET))?;
+        let binary = Py::new(py, PlanWriter::for_shape_preflight(budget))?;
         if self
             .serialize_plan("serialize_binary", binary.bind(py))
             .is_err()
@@ -36,13 +39,15 @@ impl Walker<'_, '_> {
         Ok(self.serialize_plan("serialize_json", writer).is_ok())
     }
 
-    fn folded_plan_ir_fits(&self) -> PyResult<bool> {
+    fn folded_plan_ir_fits(&self, budget: usize) -> PyResult<bool> {
         // Conversion allocates the input before replacing a zero slice with
         // an empty scan. Include disconnected arena entries in the budget.
         const MAX_NODES: usize = 100_000;
         let mut last = self.root;
+        let mut reachable = BTreeSet::new();
         if !self.visit_plan_occurrences(self.root, |id, _, _| {
             last = last.max(id);
+            reachable.insert(id);
             Ok(last < MAX_NODES)
         })? {
             return Ok(false);
@@ -59,19 +64,22 @@ impl Walker<'_, '_> {
                 match kind(&node)?.as_str() {
                     "DataFrameScan" => {
                         let frame = node.getattr("df")?;
-                        let size: usize = frame.call_method0("estimated_size")?.extract()?;
                         let width: usize = frame.call_method0("width")?.extract()?;
                         frame_bytes = frame_bytes
-                            .saturating_add(size)
                             .saturating_add(width.saturating_add(1).saturating_mul(4096));
-                        if frame_bytes > DSL_BYTE_BUDGET
-                            || !charge_dictionaries(
-                                frame.call_method0("dtypes")?.extract::<Vec<_>>()?,
-                                &mut frame_bytes,
-                                DSL_BYTE_BUDGET,
-                                true,
-                            )?
-                        {
+                        // The binary estimate can size reachable frames. Charge the
+                        // hidden rows before Polars serializes their folded inputs.
+                        if !charge_frame_payload(
+                            &frame,
+                            &mut frame_bytes,
+                            budget,
+                            !reachable.contains(&id),
+                        )? || !charge_dictionaries(
+                            frame.call_method0("dtypes")?.extract::<Vec<_>>()?,
+                            &mut frame_bytes,
+                            budget,
+                            true,
+                        )? {
                             return Ok(false);
                         }
                     }
@@ -99,18 +107,18 @@ impl Walker<'_, '_> {
                         && !charge_dictionaries(
                             [expr.getattr("dtype")?],
                             &mut frame_bytes,
-                            DSL_BYTE_BUDGET,
+                            budget,
                             true,
                         )?
                     {
                         return Ok(false);
                     }
                     if kind == "Literal"
-                        && !charge_literal(expr.getattr("value")?, &mut literal_bytes)?
+                        && !charge_literal(expr.getattr("value")?, &mut literal_bytes, budget)?
                     {
                         return Ok(false);
                     }
-                    if frame_bytes.saturating_add(literal_bytes) > DSL_BYTE_BUDGET {
+                    if frame_bytes.saturating_add(literal_bytes) > budget {
                         return Ok(false);
                     }
                 }
