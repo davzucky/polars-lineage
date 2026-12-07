@@ -56,6 +56,8 @@ impl NullPadPosition {
 #[derive(Clone)]
 pub(super) struct DistinctFlags {
     pub multiset: Rc<Provenance>,
+    pub ordered: bool,
+    pub value_set_rows: Option<Rc<Provenance>>,
     pub end: Option<DistinctEnd>,
 }
 
@@ -115,6 +117,8 @@ pub(super) struct Provenance {
     pub unique_values: bool,
     pub integer_bounds: Option<(i128, i128)>,
     pub distinct_flags: Option<DistinctFlags>,
+    // Row selection controls on the side of an outer join that retains every value.
+    pub value_set_rows: Option<Rc<Provenance>>,
     pub union_null_counts: Option<Rc<UnionNullCounts>>,
     pub shifted_union_count: Option<Rc<Self>>,
     pub has_positional_null_mask: bool,
@@ -659,6 +663,18 @@ impl Provenance {
             .apply(Indirect, subtype.into(), desc, false)
     }
 
+    pub fn mark_inferred(&mut self) {
+        self.inferred = true;
+        if let Some(members) = &mut self.members {
+            for member in Rc::make_mut(members).values_mut() {
+                member.mark_inferred();
+            }
+        }
+        if let Some(member) = &mut self.opaque_members {
+            Rc::make_mut(member).mark_inferred();
+        }
+    }
+
     pub fn struct_field(&self, name: &str, description: &str) -> Self {
         let mut value = self
             .members
@@ -957,6 +973,7 @@ impl Provenance {
 
     pub fn clear_multiset_facts(&mut self) {
         self.distinct_flags = None;
+        self.value_set_rows = None;
         self.union_null_counts = None;
         self.shifted_union_count = None;
     }

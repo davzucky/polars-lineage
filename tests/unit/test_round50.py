@@ -295,8 +295,12 @@ def test_distinct_flags_keep_end_and_multiset_through_projection_and_cast(
     for expr, expected in [(flag, True), (flag.cast(pl.Int64), 1)]:
         for projected in [a.select(v=expr), a.with_columns(v=expr)]:
             check(projected.select(out=getattr(V, end)()), [expected], {"A.*"}, validate_event)
-            for agg, value in [("mean", 2 / 3), ("min", 0), ("max", 1)]:
-                check(projected.select(out=getattr(V, agg)()), [value], {"A.x"}, validate_event)
+            for agg, value, refs in [
+                ("mean", 2 / 3, {"A.*", "A.x"}),
+                ("min", 0, {"A.*", "A.x"}),
+                ("max", 1, {"A.*"}),
+            ]:
+                check(projected.select(out=getattr(V, agg)()), [value], refs, validate_event)
     for reduced in [a.with_columns(v=flag).filter(K), a.with_columns(v=flag).slice(1, 1)]:
         query = reduced.select(out=V.min())
         check(query, query.collect()["out"].to_list(), {"A.x", "A.y"}, validate_event, absent=set())

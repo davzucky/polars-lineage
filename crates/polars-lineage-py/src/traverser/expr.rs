@@ -5,7 +5,7 @@ use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use super::{
     attr, item, kind, plan_json::PlanWriter, string, ExprId, ExprNode, FieldSchema, FunctionHeight,
-    NamedExpr, Object, SourceTag, Walker,
+    NamedExpr, NodeId, Object, SourceTag, Walker,
 };
 use pyo3::prelude::*;
 use serde_json::Value;
@@ -376,9 +376,13 @@ impl<'py> Walker<'_, 'py> {
         if self.explain_plan.is_none() {
             // The private schema-cached frame owns the same resolved plan
             // supplied to the visitor. Displaying it cannot resolve callbacks again.
+            let current: NodeId = self.nt.call_method0("get_node")?.extract()?;
+            let fits = self.visit_plan_occurrences(self.root, |_, _, _| Ok(true));
+            self.nt.call_method1("set_node", (current,))?;
             self.explain_plan = Some(
                 self.resolved
                     .as_ref()
+                    .filter(|_| fits.unwrap_or(false))
                     .and_then(|ldf| ldf.call_method0("describe_plan").ok())
                     .and_then(|plan| plan.extract().ok())
                     .unwrap_or_default(),

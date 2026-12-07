@@ -336,6 +336,7 @@ impl Analyzer<'_> {
 
         for column in value.columns.values_mut() {
             *column = std::mem::take(column).expose_null_padding();
+            column.value_set_rows = None;
         }
         value.inherit(&[left.clone(), right.clone()]);
         if cartesian {
@@ -553,6 +554,23 @@ impl Analyzer<'_> {
                     let payload = value.columns.get_mut(output).expect("retained join column");
                     *payload = std::mem::take(payload).with_control(control);
                 }
+            }
+            if matches!(
+                (join_type, is_right),
+                (JoinKind::Left, false) | (JoinKind::Right, true)
+            ) {
+                // Matching can repeat a preserved-side value, but cannot remove
+                // it or introduce an additional value to this column.
+                value
+                    .columns
+                    .get_mut(output)
+                    .expect("retained join column")
+                    .value_set_rows = Some(
+                    input.columns[name]
+                        .value_set_rows
+                        .clone()
+                        .unwrap_or_else(|| Rc::new(input_scope.presence.clone())),
+                );
             }
             if let Some(previous) = value.rows.column_rows.get_mut(output) {
                 let scopes = [(previous.as_ref(), true), (&rows, true)];

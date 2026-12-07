@@ -92,14 +92,69 @@ pub(crate) fn graph<'py>(
     let reset = walker.nt.call_method1("set_node", (root,));
     result?;
     reset?;
-    Ok(PlanGraph {
+    let mut plan = PlanGraph {
         root,
         nodes: walker.nodes,
         exprs: walker.exprs,
         source_tags: walker.source_tags,
         destination,
         job: None,
-    })
+    };
+    if scan_id_offset != 0 {
+        normalize_node_ids(&mut plan, scan_id_offset);
+    }
+    Ok(plan)
+}
+
+// The private schema pipe allocates an arena entry before the original root.
+// Remove that offset from both node IDs and edges before the core names sources.
+fn normalize_node_ids(plan: &mut PlanGraph, offset: usize) {
+    use PlanNode::*;
+
+    plan.root -= offset;
+    plan.nodes = std::mem::take(&mut plan.nodes)
+        .into_iter()
+        .map(|(id, mut node)| {
+            match &mut node {
+                Scan { .. }
+                | DataFrameScan { .. }
+                | PythonScan { .. }
+                | EmptySliceScan { .. }
+                | UnresolvedEmptyScan { .. } => {}
+                Join {
+                    input_left,
+                    input_right,
+                    ..
+                }
+                | MergeSorted {
+                    input_left,
+                    input_right,
+                    ..
+                } => {
+                    *input_left -= offset;
+                    *input_right -= offset;
+                }
+                Union { inputs, .. } | HConcat { inputs, .. } | Opaque { inputs, .. } => {
+                    for input in inputs {
+                        *input -= offset;
+                    }
+                }
+                Select { input, .. }
+                | HStack { input, .. }
+                | SimpleProjection { input, .. }
+                | Filter { input, .. }
+                | GroupBy { input, .. }
+                | Distinct { input, .. }
+                | Sort { input, .. }
+                | Slice { input, .. }
+                | Cache { input, .. }
+                | MapFunction { input, .. }
+                | Reduce { input, .. }
+                | Sink { input, .. } => *input -= offset,
+            }
+            (id - offset, node)
+        })
+        .collect();
 }
 
 struct Walker<'a, 'py> {

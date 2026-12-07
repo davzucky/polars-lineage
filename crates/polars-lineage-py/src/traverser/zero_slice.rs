@@ -6,8 +6,11 @@ use pyo3::prelude::*;
 use serde_json::Value;
 
 use super::{
-    attr, item, join_validation::charge_literal, kind, plan_json::PlanWriter, ExprId, NodeId,
-    Walker,
+    attr, item,
+    join_validation::{charge_dictionaries, charge_literal},
+    kind,
+    plan_json::PlanWriter,
+    ExprId, NodeId, Walker,
 };
 
 const DSL_BYTE_BUDGET: usize = 2 * 1024 * 1024;
@@ -165,7 +168,14 @@ impl Walker<'_, '_> {
                         frame_bytes = frame_bytes
                             .saturating_add(size)
                             .saturating_add(width.saturating_add(1).saturating_mul(4096));
-                        if frame_bytes > DSL_BYTE_BUDGET {
+                        if frame_bytes > DSL_BYTE_BUDGET
+                            || !charge_dictionaries(
+                                frame.call_method0("dtypes")?.extract::<Vec<_>>()?,
+                                &mut frame_bytes,
+                                DSL_BYTE_BUDGET,
+                                true,
+                            )?
+                        {
                             return Ok(false);
                         }
                     }
@@ -188,10 +198,23 @@ impl Walker<'_, '_> {
             let mut literal_bytes = 0usize;
             for id in 0..=last_expr {
                 if let Ok(expr) = self.nt.call_method1("view_expression", (id,)) {
-                    if kind(&expr)? == "Literal"
-                        && (!charge_literal(expr.getattr("value")?, &mut literal_bytes)?
-                            || frame_bytes.saturating_add(literal_bytes) > DSL_BYTE_BUDGET)
+                    let kind = kind(&expr)?;
+                    if matches!(kind.as_str(), "Literal" | "Cast")
+                        && !charge_dictionaries(
+                            [expr.getattr("dtype")?],
+                            &mut frame_bytes,
+                            DSL_BYTE_BUDGET,
+                            true,
+                        )?
                     {
+                        return Ok(false);
+                    }
+                    if kind == "Literal"
+                        && !charge_literal(expr.getattr("value")?, &mut literal_bytes)?
+                    {
+                        return Ok(false);
+                    }
+                    if frame_bytes.saturating_add(literal_bytes) > DSL_BYTE_BUDGET {
                         return Ok(false);
                     }
                 }

@@ -3162,7 +3162,7 @@ fn filters_and_window_partitions_select_shift_null_positions() {
 
 #[test]
 fn union_counts_separate_null_and_non_null_membership() {
-    let output = analyze(&plan(
+    let mut graph = plan(
         [
             memory(0, &["x"]),
             select(0, &[("j", 1), ("keep", 7)]),
@@ -3226,8 +3226,8 @@ fn union_counts_separate_null_and_non_null_membership() {
             },
             agg("count", 16),
         ],
-    ))
-    .unwrap();
+    );
+    let output = analyze(&graph).unwrap();
     for field in ["nulls", "plain_nulls"] {
         assert_eq!(refs(deps(&output, field)), [("dataframe_0", "*")]);
     }
@@ -3241,6 +3241,27 @@ fn union_counts_separate_null_and_non_null_membership() {
     let filtered = refs(deps(&output, "filtered_sort"));
     assert!(filtered.contains(&("dataframe_2", "keep")));
     assert!(filtered.contains(&("dataframe_0", "*")));
+
+    graph.exprs.insert(
+        1,
+        ExprNode::Literal {
+            value: "None".into(),
+            dtype: "Int64".into(),
+            is_series: false,
+            known_len: None,
+            non_null: false,
+        },
+    );
+    graph.nodes.insert(1, select(0, &[("j", 1), ("keep", 0)]));
+    let typed_null = analyze(&graph).unwrap();
+    assert_eq!(
+        refs(deps(&typed_null, "plain_nulls")),
+        [("dataframe_0", "*")]
+    );
+    assert_eq!(
+        refs(deps(&typed_null, "plain_count")),
+        [("dataframe_2", "*"), ("dataframe_2", "keep")]
+    );
 }
 
 #[test]
@@ -3433,6 +3454,8 @@ fn distinct_flag_reductions_ignore_order_only_for_the_complete_multiset_or_match
                     ("mean", 10),
                     ("min", 11),
                     ("max", 12),
+                    ("reverse_sum", 15),
+                    ("sort_sum", 16),
                 ],
             ),
         ],
@@ -3458,6 +3481,14 @@ fn distinct_flag_reductions_ignore_order_only_for_the_complete_multiset_or_match
             agg("mean", 5),
             agg("min", 5),
             agg("max", 5),
+            function("reverse", vec![5], FunctionHeight::Preserving),
+            ExprNode::Sort {
+                expr: 5,
+                descending: false,
+                nulls_last: Some(false),
+            },
+            agg("sum", 13),
+            agg("sum", 14),
         ],
     );
     let output = analyze(&graph).unwrap();
@@ -3471,9 +3502,13 @@ fn distinct_flag_reductions_ignore_order_only_for_the_complete_multiset_or_match
         refs(deps(&output, "projected_first")),
         [("dataframe_0", "*")]
     );
-    for field in ["mean", "min", "max"] {
-        assert_eq!(refs(deps(&output, field)), [("dataframe_0", "x")]);
+    for field in ["mean", "min"] {
+        assert_eq!(
+            refs(deps(&output, field)),
+            [("dataframe_0", "*"), ("dataframe_0", "x")]
+        );
     }
+    assert_eq!(refs(deps(&output, "max")), [("dataframe_0", "*")]);
     let history = &deps(&output, "sum")[0].transformations;
     for step in [
         "BooleanFunction.IsFirstDistinct",
@@ -3483,6 +3518,14 @@ fn distinct_flag_reductions_ignore_order_only_for_the_complete_multiset_or_match
         assert!(history
             .iter()
             .any(|transformation| transformation.description == step));
+    }
+    for (field, step) in [("reverse_sum", "reverse"), ("sort_sum", "sort")] {
+        let inputs = deps(&output, field);
+        assert_eq!(refs(inputs), [("dataframe_0", "x")]);
+        assert!(inputs[0]
+            .transformations
+            .iter()
+            .any(|t| t.description == step));
     }
     let subset = analyze(&PlanGraph { root: 4, ..graph }).unwrap();
     let subset = refs(deps(&subset, "subset"));
@@ -3610,9 +3653,19 @@ fn null_rejecting_filters_drop_padding_but_null_accepting_filters_keep_it() {
             },
             binary("EqValidity", 4, 12),
             null,
+            binary("LtEq", 4, 1),
+            binary("And", 5, 15),
+            binary("Or", 5, 15),
+            function("BooleanFunction.Not", vec![5], Elementwise),
+            function("BooleanFunction.IsBetween", vec![4, 0, 1], Elementwise),
+            binary("And", 5, 9),
+            binary("Or", 5, 9),
+            function("BooleanFunction.Not", vec![9], Elementwise),
+            function("BooleanFunction.IsNotNull", vec![4], Elementwise),
+            function("BooleanFunction.Not", vec![23], Elementwise),
         ],
     );
-    for predicate in [5, 14] {
+    for predicate in [5, 14, 16, 17, 18, 19, 20] {
         graph.nodes.insert(5, filter(4, predicate, &["r", "keep"]));
         let result = analyze(&graph).unwrap();
         for field in ["len", "count", "nulls"] {
@@ -3623,7 +3676,7 @@ fn null_rejecting_filters_drop_padding_but_null_accepting_filters_keep_it() {
             );
         }
     }
-    for predicate in [9, 11, 13] {
+    for predicate in [9, 11, 13, 21, 22, 24] {
         graph.nodes.insert(5, filter(4, predicate, &["r", "keep"]));
         let result = analyze(&graph).unwrap();
         assert_eq!(
@@ -3714,6 +3767,35 @@ fn grouped_filters_pair_when_binary_comparison_reversals_cancel() {
         .insert(7, function("reverse", vec![10], FunctionHeight::Preserving));
     let control = analyze(&graph).unwrap();
     assert!(refs(deps(&control, "sum")).contains(&("dataframe_0", "g")));
+
+    for op in ["And", "Or"] {
+        graph.exprs.extend([
+            (17, function("reverse", vec![2], FunctionHeight::Preserving)),
+            (18, binary("Gt", 2, 3)),
+            (19, binary("Gt", 17, 3)),
+            (20, binary(op, 4, 18)),
+            (21, binary(op, 6, 19)),
+            (
+                22,
+                function("reverse", vec![21], FunctionHeight::Preserving),
+            ),
+            (23, binary(op, 6, 18)),
+            (
+                24,
+                function("reverse", vec![23], FunctionHeight::Preserving),
+            ),
+            (8, ExprNode::Filter { input: 1, by: 20 }),
+            (9, ExprNode::Filter { input: 2, by: 22 }),
+        ]);
+        let result = analyze(&graph).unwrap();
+        assert_eq!(
+            refs(deps(&result, "sum")),
+            [("dataframe_0", "x"), ("dataframe_0", "y")]
+        );
+        graph.exprs.insert(9, ExprNode::Filter { input: 2, by: 24 });
+        let result = analyze(&graph).unwrap();
+        assert!(refs(deps(&result, "sum")).contains(&("dataframe_0", "g")));
+    }
 }
 
 #[test]
@@ -3730,4 +3812,204 @@ fn filter_cast_cycles_report_an_expression_error() {
         analyze(&graph),
         Err(crate::LineageError::ExpressionCycle(0))
     ));
+}
+
+#[test]
+fn distinct_window_endpoints_depend_on_how_flags_are_scattered() {
+    for (mask, end) in [
+        ("BooleanFunction.IsFirstDistinct", "first"),
+        ("BooleanFunction.IsLastDistinct", "last"),
+    ] {
+        let mut ordered = window(4, vec![3]);
+        let ExprNode::Window { order_by, .. } = &mut ordered else {
+            unreachable!()
+        };
+        order_by.push(1);
+        let result = analyze(&plan(
+            [
+                memory(0, &["x", "y", "g"]),
+                select(
+                    0,
+                    &[("ordered", 8), ("partitioned", 9), ("one_partition", 10)],
+                ),
+            ],
+            [
+                col("x"),
+                col("y"),
+                col("g"),
+                literal(),
+                function(mask, vec![0], FunctionHeight::Preserving),
+                ordered,
+                window(4, vec![2]),
+                window(4, vec![3]),
+                agg(end, 5),
+                agg(end, 6),
+                agg(end, 7),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(
+            refs(deps(&result, "ordered")),
+            [("dataframe_0", "x"), ("dataframe_0", "y")]
+        );
+        assert_eq!(
+            refs(deps(&result, "partitioned")),
+            [("dataframe_0", "g"), ("dataframe_0", "x")]
+        );
+        assert_eq!(refs(deps(&result, "one_partition")), [("dataframe_0", "*")]);
+    }
+}
+
+#[test]
+fn explode_changes_distinct_mask_multiplicity_and_height() {
+    let mut input = schema(&["x", "items"]);
+    input[1].dtype = "List(Int64)".into();
+    let mut scan = memory(0, &["x", "items"]);
+    let PlanNode::DataFrameScan { schema, .. } = &mut scan else {
+        unreachable!()
+    };
+    *schema = input;
+    let reducers = [
+        ("BooleanFunction.IsFirstDistinct", "min"),
+        ("BooleanFunction.IsLastDistinct", "min"),
+        ("BooleanFunction.IsUnique", "min"),
+        ("BooleanFunction.IsDuplicated", "max"),
+        ("BooleanFunction.IsFirstDistinct", "mean"),
+        ("BooleanFunction.IsFirstDistinct", "max"),
+    ];
+    for (mask, reducer) in reducers {
+        let result = analyze(&plan(
+            [
+                scan.clone(),
+                PlanNode::MapFunction {
+                    input: 0,
+                    function: MapFunctionKind::Explode {
+                        columns: vec!["items".into()],
+                        preserves_rows: true,
+                        options: Some((true, true)),
+                    },
+                    schema: super::schema(&["x", "items"]),
+                },
+                select(1, &[("out", 2)]),
+            ],
+            [
+                col("x"),
+                function(mask, vec![0], FunctionHeight::Preserving),
+                agg(reducer, 1),
+            ],
+        ))
+        .unwrap();
+        let expected = if reducer == "max" && mask == "BooleanFunction.IsFirstDistinct" {
+            vec![("dataframe_0", "*"), ("dataframe_0", "items")]
+        } else {
+            vec![
+                ("dataframe_0", "*"),
+                ("dataframe_0", "items"),
+                ("dataframe_0", "x"),
+            ]
+        };
+        assert_eq!(refs(deps(&result, "out")), expected, "{reducer} of {mask}");
+    }
+}
+
+#[test]
+fn unresolved_empty_nested_members_stay_inferred_through_union_and_unnest() {
+    let mut nested = schema(&["s"]);
+    nested[0].dtype = "Struct".into();
+    nested[0].children = schema(&["x"]);
+    let mut live = memory(1, &[]);
+    let PlanNode::DataFrameScan { schema, .. } = &mut live else {
+        unreachable!()
+    };
+    schema.clone_from(&nested);
+    let graph = plan(
+        [
+            PlanNode::UnresolvedEmptyScan {
+                scan_id: 0,
+                schema: nested.clone(),
+            },
+            live,
+            PlanNode::Union {
+                inputs: vec![0, 1],
+                schema: nested,
+            },
+            select(2, &[("out", 1)]),
+            PlanNode::MapFunction {
+                input: 2,
+                function: MapFunctionKind::Unnest {
+                    columns: vec!["s".into()],
+                    separator: None,
+                },
+                schema: super::schema(&["x"]),
+            },
+            select(4, &[("out", 2)]),
+        ],
+        [
+            col("s"),
+            ExprNode::StructField {
+                expr: 0,
+                name: "x".into(),
+            },
+            col("x"),
+        ],
+    );
+    for root in [3, 5] {
+        let result = analyze(&PlanGraph {
+            root,
+            ..graph.clone()
+        })
+        .unwrap();
+        assert_eq!(result.fields["out"].confidence, Confidence::Inferred);
+        assert_eq!(
+            refs(deps(&result, "out")),
+            [("dataframe_0", "s"), ("dataframe_1", "s")]
+        );
+    }
+}
+
+#[test]
+fn filtering_a_window_observes_null_positions_without_filled_payloads() {
+    let mut shifted = window(8, vec![1]);
+    let ExprNode::Window { order_by, .. } = &mut shifted else {
+        unreachable!()
+    };
+    order_by.push(2);
+    let mut graph = plan(
+        [
+            memory(0, &["x", "g", "y", "keep"]),
+            select(0, &[("out", 11)]),
+        ],
+        [
+            col("x"),
+            col("g"),
+            col("y"),
+            col("keep"),
+            literal(),
+            function("fill_null", vec![0, 4], FunctionHeight::Elementwise),
+            function("shift", vec![5, 4], FunctionHeight::Preserving),
+            function("shift", vec![0, 4], FunctionHeight::Preserving),
+            ExprNode::Alias {
+                expr: 6,
+                name: "shifted".into(),
+            },
+            shifted,
+            ExprNode::Filter { input: 9, by: 3 },
+            agg("count", 10),
+        ],
+    );
+    for fill in [true, false] {
+        graph.exprs.insert(
+            8,
+            ExprNode::Alias {
+                expr: if fill { 6 } else { 7 },
+                name: "shifted".into(),
+            },
+        );
+        let result = analyze(&graph).unwrap();
+        let actual = refs(deps(&result, "out"));
+        for field in ["*", "g", "keep", "y"] {
+            assert!(actual.contains(&("dataframe_0", field)), "{actual:?}");
+        }
+        assert_eq!(actual.contains(&("dataframe_0", "x")), !fill);
+    }
 }

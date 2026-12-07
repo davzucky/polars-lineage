@@ -291,3 +291,47 @@ fn local_uri_paths_match_raw_dataset_names() {
     #[cfg(windows)]
     uri("file:///C:/data/a%20b.ipc", "file", r"C:\data\a b.ipc");
 }
+
+#[test]
+fn legacy_boolean_literal_filters_preserve_true_rows() {
+    for (literal, live) in [("True", true), ("False", false), ("null", false)] {
+        for explicit in [None, Some(literal != "null")] {
+            let field = json!([{"name":"x","dtype":"Int64"}]);
+            let mut document = json!({
+                "root": 2,
+                "nodes": {
+                    "0": {"DataFrameScan": {"scan_id":0,"schema":field,"projection":null,"selection":null}},
+                    "1": {"Filter": {"input":0,"predicate":{"expr":0,"output_name":"p"},"schema":field}},
+                    "2": {"Select": {"input":1,"exprs":[{"expr":2,"output_name":"out"}],
+                        "schema":[{"name":"out","dtype":"Int64"}]}}
+                },
+                "exprs": {
+                    "0": {"Literal": {"value": literal, "dtype":"Boolean"}},
+                    "1": {"Column":"x"},
+                    "2": {"Agg":{"name":"sum","args":[1]}}
+                },
+                "source_tags":{}, "destination":null, "job":null
+            });
+            if let Some(non_null) = explicit {
+                document["exprs"]["0"]["Literal"]["non_null"] = json!(non_null);
+            }
+            let plan: PlanGraph = serde_json::from_value(document).unwrap();
+            let result = analyze(&plan).unwrap();
+            let canonical: serde_json::Value = serde_json::from_str(&to_json(&result)).unwrap();
+            let event = to_run_event(&result, &Default::default());
+            let deps = canonical["fields"]["out"]["input_fields"]
+                .as_array()
+                .unwrap();
+            let ol_deps = event["outputs"][0]["facets"]["columnLineage"]["fields"]["out"]
+                ["inputFields"]
+                .as_array()
+                .unwrap();
+            assert_eq!(deps.len(), usize::from(live), "{literal}, {explicit:?}");
+            assert_eq!(ol_deps.len(), deps.len());
+            if live {
+                assert_eq!(deps[0]["field"], "x");
+                assert_eq!(ol_deps[0]["field"], "x");
+            }
+        }
+    }
+}

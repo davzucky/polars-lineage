@@ -156,11 +156,16 @@ impl PlanWriter {
         }
         let mut prefix = buffer[..end].to_vec();
         prefix.extend(ends.into_iter().rev());
-        serde_json::from_slice(&prefix).ok()
+        bounded_json(&prefix)
     }
 
     pub(super) fn buffered_json(&self) -> Option<serde_json::Value> {
-        serde_json::from_slice(self.buffer.as_deref()?).ok()
+        let buffer = self.buffer.as_deref()?;
+        if self.byte_budget.is_some() {
+            bounded_json(buffer)
+        } else {
+            serde_json::from_slice(buffer).ok()
+        }
     }
 
     pub(super) fn for_ipc() -> Self {
@@ -187,6 +192,42 @@ impl PlanWriter {
         self.parser.finish()?;
         Some(mem::take(&mut self.parser.ipc_scans))
     }
+}
+
+// A single DSL operator consumes several levels of JSON nesting.
+fn bounded_json(bytes: &[u8]) -> Option<serde_json::Value> {
+    const MAX_DEPTH: usize = 384;
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for &byte in bytes {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => quoted = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return None;
+                }
+            }
+            b'}' | b']' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    deserializer.disable_recursion_limit();
+    let mut values = deserializer.into_iter();
+    let value = values.next()?.ok()?;
+    values.next().is_none().then_some(value)
 }
 
 // Polars 2.1/2.2 store the binary DSL as MessagePack tables. JSON expands
@@ -876,6 +917,22 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_shape_reads_nested_operators_with_a_bounded_stack() {
+        let mut writer = PlanWriter::for_plan_shape(16 * 1024);
+        for _ in 0..180 {
+            writer.write(br#"{"input":"#).unwrap();
+        }
+        writer.write(br#"{"label":"[not a \"node\"]"}"#).unwrap();
+        writer.write(&[b'}'; 180]).unwrap();
+        assert!(writer.buffered_json().is_some());
+
+        let mut writer = PlanWriter::for_plan_shape(16 * 1024);
+        writer.write(&[b'['; 385]).unwrap();
+        writer.write(&[b']'; 385]).unwrap();
+        assert!(writer.buffered_json().is_none());
+    }
 
     #[test]
     fn shape_prefix_keeps_completed_siblings_without_frame_bytes() {

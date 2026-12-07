@@ -1830,3 +1830,82 @@ fn predicate_join_records_empty_branch_metadata_through_union() {
         }
     }
 }
+
+#[test]
+fn only_the_preserved_outer_side_keeps_its_distinct_values() {
+    for (kind, preserved, name, dataset) in [
+        (JoinKind::Left, true, "x", "dataframe_0"),
+        (JoinKind::Right, true, "y", "dataframe_1"),
+        (JoinKind::Full, false, "x", "dataframe_0"),
+        (JoinKind::Inner, false, "x", "dataframe_0"),
+        (JoinKind::Semi, false, "x", "dataframe_0"),
+        (JoinKind::Anti, false, "x", "dataframe_0"),
+    ] {
+        let fields: &[&str] = if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+            &["id", "x"]
+        } else {
+            &["id", "x", "id_r", "y"]
+        };
+        let agg = |name: &str, arg| ExprNode::Agg {
+            name: name.into(),
+            args: vec![arg],
+        };
+        let result = analyze(&plan(
+            [
+                memory(0, &["id", "x"]),
+                memory(1, &["id", "y"]),
+                join(kind.clone(), Some(false), fields),
+                PlanNode::Select {
+                    input: 2,
+                    exprs: vec![
+                        named("distinct", 3),
+                        named("flags", 4),
+                        named("min", 5),
+                        named("max", 6),
+                        named("sum", 7),
+                        named("len", 8),
+                    ],
+                    schema: schema(&["distinct", "flags", "min", "max", "sum", "len"]),
+                },
+            ],
+            [
+                col("id"),
+                col(name),
+                ExprNode::Function {
+                    name: "BooleanFunction.IsLastDistinct".into(),
+                    args: vec![1],
+                    height: FunctionHeight::Preserving,
+                    options: None,
+                },
+                agg("n_unique", 1),
+                agg("sum", 2),
+                agg("min", 1),
+                agg("max", 1),
+                agg("sum", 1),
+                agg("len", 1),
+            ],
+        ))
+        .unwrap();
+        for field in ["distinct", "flags", "min", "max", "sum", "len"] {
+            let actual = refs(deps(&result, field));
+            if preserved && matches!(field, "distinct" | "flags" | "min" | "max") {
+                assert_eq!(actual, [(dataset, name)], "{kind:?} {field}");
+            } else {
+                for key in [
+                    ("dataframe_0", "id"),
+                    ("dataframe_1", "id"),
+                    (
+                        if kind == JoinKind::Right {
+                            "dataframe_0"
+                        } else {
+                            "dataframe_1"
+                        },
+                        "*",
+                    ),
+                ] {
+                    assert!(actual.contains(&key), "{kind:?} {field}: {actual:?}");
+                }
+            }
+        }
+    }
+}

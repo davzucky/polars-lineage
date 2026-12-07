@@ -350,6 +350,7 @@ pub enum ExprNode {
         input: ExprId,
         function: ExprId,
     },
+    #[serde(deserialize_with = "deserialize_literal")]
     Literal {
         value: String,
         dtype: String,
@@ -358,7 +359,6 @@ pub enum ExprNode {
         // Length of a Series or of the elements in a scalar list literal.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         known_len: Option<usize>,
-        #[serde(default)]
         non_null: bool,
     },
     Alias {
@@ -483,4 +483,35 @@ pub enum ExprNode {
 
 fn is_false(value: &bool) -> bool {
     !value
+}
+
+type LiteralFields = (String, String, bool, Option<usize>, bool);
+
+fn deserialize_literal<'de, D>(deserializer: D) -> Result<LiteralFields, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Literal {
+        value: String,
+        dtype: String,
+        #[serde(default)]
+        is_series: bool,
+        known_len: Option<usize>,
+        non_null: Option<bool>,
+    }
+
+    let literal = Literal::deserialize(deserializer)?;
+    let non_null = literal.non_null.unwrap_or_else(|| {
+        !literal.is_series
+            && literal.dtype != "Null"
+            && (literal.dtype == "String" || !matches!(literal.value.as_str(), "null" | "None"))
+    });
+    Ok((
+        literal.value,
+        literal.dtype,
+        literal.is_series,
+        literal.known_len,
+        non_null,
+    ))
 }

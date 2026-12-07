@@ -318,8 +318,21 @@ fn charge_enum_dictionaries<'py>(
     dtypes: impl IntoIterator<Item = Object<'py>>,
     bytes: &mut usize,
 ) -> PyResult<bool> {
+    // The join and IPC preflight charges categorical column payloads separately.
+    charge_dictionaries(dtypes, bytes, SCAN_BYTE_BUDGET, false)
+}
+
+pub(super) fn charge_dictionaries<'py>(
+    dtypes: impl IntoIterator<Item = Object<'py>>,
+    bytes: &mut usize,
+    budget: usize,
+    include_categorical: bool,
+) -> PyResult<bool> {
     let mut dtypes: Vec<_> = dtypes.into_iter().collect();
     while let Some(dtype) = dtypes.pop() {
+        if include_categorical && !dtype.hasattr("base_type")? {
+            continue;
+        }
         match string(&dtype.call_method0("base_type")?)?.as_str() {
             "Enum" => {
                 let categories = dtype.getattr("categories")?;
@@ -327,8 +340,19 @@ fn charge_enum_dictionaries<'py>(
                 let size = size.max(categories.len()?.saturating_mul(16));
                 // Polars writes the labels at each dtype occurrence.
                 *bytes = bytes.saturating_add(size);
-                if *bytes > SCAN_BYTE_BUDGET {
-                    return Ok(false);
+            }
+            "Categorical" if include_categorical => {
+                for label in dtype.getattr("categories")?.try_iter()? {
+                    let label = label?;
+                    let size = if label.is_none() {
+                        0
+                    } else {
+                        label.cast::<PyString>()?.to_str()?.len()
+                    };
+                    *bytes = bytes.saturating_add(size.saturating_add(16));
+                    if *bytes > budget {
+                        return Ok(false);
+                    }
                 }
             }
             "List" | "Array" => dtypes.push(dtype.getattr("inner")?),
@@ -337,7 +361,11 @@ fn charge_enum_dictionaries<'py>(
                     dtypes.push(field?.getattr("dtype")?);
                 }
             }
+            "Map" => dtypes.extend([dtype.getattr("key")?, dtype.getattr("value")?]),
             _ => {}
+        }
+        if *bytes > budget {
+            return Ok(false);
         }
     }
     Ok(true)

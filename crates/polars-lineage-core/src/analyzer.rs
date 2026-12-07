@@ -948,7 +948,7 @@ impl Analyzer<'_> {
                 let dataset = parse_dataset_uri(None, &format!("dataframe_{scan_id}"), None);
                 let mut value = self.source(vec![dataset], schema, &[]);
                 for column in value.columns.values_mut() {
-                    column.inferred = true;
+                    column.mark_inferred();
                 }
                 value.rows.presence.inferred = true;
                 value
@@ -1995,6 +1995,7 @@ impl Analyzer<'_> {
                     function: MapFunctionKind::Hint
                         | MapFunctionKind::Rename { .. }
                         | MapFunctionKind::RowIndex { .. }
+                        | MapFunctionKind::Unnest { .. }
                         | MapFunctionKind::Rechunk,
                     ..
                 }
@@ -2098,6 +2099,7 @@ impl Analyzer<'_> {
                     function: MapFunctionKind::Hint
                         | MapFunctionKind::Rename { .. }
                         | MapFunctionKind::RowIndex { .. }
+                        | MapFunctionKind::Unnest { .. }
                         | MapFunctionKind::Rechunk,
                     ..
                 }
@@ -2113,7 +2115,11 @@ impl Analyzer<'_> {
                     column.invalidate_positional_nulls();
                 }
                 if !matches!(node, Union { .. } | MergeSorted { .. }) {
+                    let value_set_rows = matches!(node, Join { .. })
+                        .then(|| column.value_set_rows.take())
+                        .flatten();
                     column.clear_multiset_facts();
+                    column.value_set_rows = value_set_rows;
                 }
             }
         }
@@ -2186,12 +2192,6 @@ impl Analyzer<'_> {
         }
         let rejected_null = expressions
             .null_rejecting_column(predicate.expr)?
-            .filter(|(name, pure_null_check)| {
-                *pure_null_check
-                    || value.columns.get(*name).is_some_and(|column| {
-                        column.has_null_padding() || column.union_null_counts.is_some()
-                    })
-            })
             .map(|(name, pure_null_check)| (name.to_owned(), pure_null_check));
         let deps = predicate_value.clone().observe_row_order();
         let count_deps = predicate_value
@@ -2203,7 +2203,8 @@ impl Analyzer<'_> {
         } else {
             expressions.alignment_scope(predicate.expr)?
         };
-        if !expressions.evaluated_elementwise()? {
+        let elementwise = expressions.evaluated_elementwise()?;
+        if !elementwise {
             value.rows.include_multiplicity_in_presence();
         }
         // A predicate confined to either factor preserves the product's
@@ -2246,9 +2247,18 @@ impl Analyzer<'_> {
                         .without_row_order()
                         .indirect(subtype.clone(), description)
                 } else {
+                    let predicate_value = if elementwise {
+                        // Other operands can still see their own padding in the
+                        // rows that survive this column's null check.
+                        let mut real_rows = value.clone();
+                        let column = real_rows.columns.get_mut(name).expect("filter column");
+                        *column = std::mem::take(column).without_null_padding();
+                        self.expressions(id, &real_rows).value(predicate.expr)?
+                    } else {
+                        predicate_value
+                    };
                     predicate_value
                         .without_row_order()
-                        .without_null_padding()
                         .indirect(subtype.clone(), description)
                 };
                 (
