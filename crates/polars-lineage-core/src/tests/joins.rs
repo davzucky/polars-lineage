@@ -16,6 +16,7 @@ fn join(kind: JoinKind, coalesce: Option<bool>, fields: &[&str]) -> PlanNode {
         right_on: keys,
         join_type: kind,
         validation: JoinValidation::default(),
+        maintain_order: JoinOrder::None,
         suffix: "_r".into(),
         predicate: None,
         coalesce,
@@ -137,6 +138,7 @@ fn right_join_uses_resolved_schema_to_coalesce_cast_keys() {
             [
                 col("id"),
                 ExprNode::Cast {
+                    options: None,
                     expr: 0,
                     dtype: "Int64".into(),
                 },
@@ -361,6 +363,7 @@ fn computed_keys_disable_coalescing_and_keep_their_source_dependencies() {
         [
             col("id"),
             ExprNode::Cast {
+                options: None,
                 expr: 0,
                 dtype: "Int32".into(),
             },
@@ -434,6 +437,7 @@ fn semi_and_anti_join_height_ignores_right_branch_order() {
                     input_right: 4,
                     join_type: kind.clone(),
                     validation: JoinValidation::default(),
+                    maintain_order: JoinOrder::None,
                     left_on: vec![named("y", 1)],
                     right_on: vec![named("y", 1)],
                     suffix: "_right".into(),
@@ -459,4 +463,279 @@ fn semi_and_anti_join_height_ignores_right_branch_order() {
             kind == JoinKind::Inner
         );
     }
+}
+
+#[test]
+fn composite_existence_join_ignores_a_shared_stable_permutation() {
+    for kind in [JoinKind::Semi, JoinKind::Anti] {
+        let mut node = join(kind, None, &["x", "y"]);
+        let PlanNode::Join {
+            input_right,
+            left_on,
+            right_on,
+            ..
+        } = &mut node
+        else {
+            unreachable!()
+        };
+        *input_right = 2;
+        *left_on = vec![named("x", 0), named("y", 1)];
+        *right_on = left_on.clone();
+        let sort = |expr| ExprNode::SortBy {
+            expr,
+            by: vec![2],
+            stable: Some(StableSortOptions {
+                descending: vec![false],
+                nulls_last: vec![false],
+            }),
+        };
+        let result = analyze(&plan(
+            [
+                memory(0, &["x", "y"]),
+                memory(1, &["x", "y", "k"]),
+                PlanNode::HStack {
+                    input: 1,
+                    exprs: vec![named("x", 3), named("y", 4)],
+                    schema: schema(&["x", "y", "k"]),
+                },
+                node,
+                PlanNode::Select {
+                    input: 3,
+                    exprs: vec![named("out", 5)],
+                    schema: schema(&["out"]),
+                },
+            ],
+            [
+                col("x"),
+                col("y"),
+                col("k"),
+                sort(0),
+                sort(1),
+                ExprNode::Len,
+            ],
+        ))
+        .unwrap();
+        assert_eq!(
+            refs(deps(&result, "out")),
+            [
+                ("dataframe_0", "*"),
+                ("dataframe_0", "x"),
+                ("dataframe_0", "y"),
+                ("dataframe_1", "*"),
+                ("dataframe_1", "x"),
+                ("dataframe_1", "y")
+            ]
+        );
+    }
+}
+
+#[test]
+fn cartesian_join_preserves_alignment_and_filtered_column_rows() {
+    let mut node = join(JoinKind::Cross, None, &["x", "y", "k", "z", "a"]);
+    let PlanNode::Join { input_left, .. } = &mut node else {
+        unreachable!()
+    };
+    *input_left = 2;
+    let product = |right| ExprNode::BinaryExpr {
+        left: 3,
+        right,
+        op: "Multiply".into(),
+    };
+    let sum = |expr| ExprNode::Agg {
+        name: "sum".into(),
+        args: vec![expr],
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "y", "k"]),
+            memory(1, &["z"]),
+            PlanNode::HStack {
+                input: 0,
+                exprs: vec![named("a", 5)],
+                schema: schema(&["x", "y", "k", "a"]),
+            },
+            node,
+            PlanNode::Select {
+                input: 3,
+                exprs: vec![named("across", 8), named("within", 9)],
+                schema: schema(&["across", "within"]),
+            },
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("k"),
+            col("a"),
+            col("z"),
+            ExprNode::SortBy {
+                expr: 0,
+                by: vec![2],
+                stable: None,
+            },
+            product(4),
+            product(1),
+            sum(6),
+            sum(7),
+            sum(3),
+            literal(),
+            ExprNode::BinaryExpr {
+                left: 1,
+                right: 11,
+                op: "Eq".into(),
+            },
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    assert_eq!(
+        refs(deps(&result, "across")),
+        [("dataframe_0", "x"), ("dataframe_1", "z")]
+    );
+    assert_eq!(
+        refs(deps(&result, "within")),
+        [
+            ("dataframe_0", "k"),
+            ("dataframe_0", "x"),
+            ("dataframe_0", "y"),
+            ("dataframe_1", "*")
+        ]
+    );
+
+    graph.nodes.insert(
+        5,
+        PlanNode::Filter {
+            input: 2,
+            predicate: named("y", 12),
+            schema: schema(&["x", "y", "k", "a"]),
+        },
+    );
+    let PlanNode::Join { input_left, .. } = graph.nodes.get_mut(&3).unwrap() else {
+        unreachable!()
+    };
+    *input_left = 5;
+    graph.nodes.insert(
+        4,
+        PlanNode::Select {
+            input: 3,
+            exprs: vec![named("out", 10)],
+            schema: schema(&["out"]),
+        },
+    );
+    let result = analyze(&graph).unwrap();
+    assert_eq!(
+        refs(deps(&result, "out")),
+        [
+            ("dataframe_0", "k"),
+            ("dataframe_0", "x"),
+            ("dataframe_0", "y"),
+            ("dataframe_1", "*")
+        ]
+    );
+}
+
+#[test]
+fn ordered_join_drives_positions_on_cross_and_validated_joins() {
+    let sort = |input, fields: &[&str]| PlanNode::Sort {
+        input,
+        by: vec![named("k", 0)],
+        schema: schema(fields),
+    };
+    let mut cross = join(JoinKind::Cross, None, &["x", "k", "z"]);
+    let PlanNode::Join {
+        input_left,
+        maintain_order,
+        ..
+    } = &mut cross
+    else {
+        unreachable!()
+    };
+    *input_left = 2;
+    *maintain_order = JoinOrder::Left;
+    let result = analyze(&plan(
+        [
+            memory(0, &["x", "k"]),
+            memory(1, &["z"]),
+            sort(0, &["x", "k"]),
+            cross,
+            PlanNode::MapFunction {
+                input: 3,
+                function: MapFunctionKind::RowIndex {
+                    name: "i".into(),
+                    offset: 0,
+                },
+                schema: schema(&["i", "x", "k", "z"]),
+            },
+            PlanNode::Select {
+                input: 4,
+                exprs: vec![named("out", 4)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("k"),
+            col("x"),
+            col("i"),
+            ExprNode::BinaryExpr {
+                left: 1,
+                right: 2,
+                op: "Multiply".into(),
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![3],
+            },
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        refs(deps(&result, "out")),
+        [
+            ("dataframe_0", "k"),
+            ("dataframe_0", "x"),
+            ("dataframe_1", "*")
+        ]
+    );
+
+    let mut lookup = join(JoinKind::Left, None, &["x", "k"]);
+    let PlanNode::Join {
+        input_right,
+        left_on,
+        right_on,
+        validation,
+        maintain_order,
+        ..
+    } = &mut lookup
+    else {
+        unreachable!()
+    };
+    *input_right = 2;
+    *left_on = vec![named("x", 1)];
+    *right_on = left_on.clone();
+    *validation = JoinValidation::ManyToOne;
+    *maintain_order = JoinOrder::Right;
+    let result = analyze(&plan(
+        [
+            memory(0, &["x"]),
+            memory(1, &["x", "k"]),
+            sort(1, &["x", "k"]),
+            lookup,
+            PlanNode::Select {
+                input: 3,
+                exprs: vec![named("out", 2)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("k"),
+            col("x"),
+            ExprNode::Agg {
+                name: "first".into(),
+                args: vec![1],
+            },
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        refs(deps(&result, "out")),
+        [("dataframe_0", "x"), ("dataframe_1", "k")]
+    );
 }

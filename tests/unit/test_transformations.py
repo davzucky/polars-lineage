@@ -3850,3 +3850,179 @@ def test_recovered_list_reverse_preserves_window_mapping(
     assert default.collect()["xs"].to_list() == [3 + int(reverse), 1]
     deps = _validated_facet(default, validate_event)["fields"]["xs"]["inputFields"]
     assert {"g", "xs"} <= {d["field"] for d in deps}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_round19_stable_sort_alignment(reverse: bool, validate_event: Any) -> None:
+    frame = pl.LazyFrame({"x": [1, 2], "y": [3, 4], "k": [2, 1] if reverse else [1, 2]})
+    frame = frame.lineage.add_source(name="R")
+    lookup = pl.LazyFrame({"x": [1], "y": [3]}).lineage.add_source(name="P")
+    x, y, k, a, b = (pl.col(name) for name in ("x", "y", "k", "a", "b"))
+    sx, sy = (col.sort_by(k, maintain_order=True) for col in (x, y))
+    key = k.cast(pl.Float64)
+    rounded = (key / 100).round(0)
+    precise = (key / 100).round(2)
+    cases = [
+        (frame.with_columns(a=sx).with_columns(b=sy).select(out=(a * b).sum()), 11, {"R.x", "R.y"}),
+        (frame.select(y, k, a=sx).select(a, b=sy).select(out=(a * b).sum()), 11, {"R.x", "R.y"}),
+        (
+            frame.with_columns(a=sx)
+            .with_columns(k=-k)
+            .with_columns(b=sy)
+            .select(out=(a * b).sum()),
+            10,
+            {"R.k", "R.x", "R.y"},
+        ),
+        (
+            frame.select(
+                out=(
+                    x.sort_by(precise, maintain_order=True)
+                    * y.sort_by(precise, maintain_order=True)
+                ).sum()
+            ),
+            11,
+            {"R.x", "R.y"},
+        ),
+        (
+            frame.select(
+                out=(
+                    x.sort_by(rounded, maintain_order=True)
+                    * y.sort_by(precise, maintain_order=True)
+                ).sum()
+            ),
+            10 if reverse else 11,
+            {"R.k", "R.x", "R.y"},
+        ),
+        (
+            frame.select(
+                out=(
+                    x.sort_by(key, maintain_order=True) * y.sort_by(key, maintain_order=True)
+                ).sum()
+            ),
+            11,
+            {"R.x", "R.y"},
+        ),
+    ]
+    for how in ("semi", "anti"):
+        query = lookup.join(frame.with_columns(x=sx, y=sy), on=["x", "y"], how=how)
+        cases.append(
+            (
+                query.select(out=pl.len()),
+                int(how == "semi"),
+                {"P.*", "P.x", "P.y", "R.*", "R.x", "R.y"},
+            )
+        )
+    for query, result, expected in cases:
+        assert query.collect().item() == result
+        deps = _validated_facet(query, validate_event)["fields"]["out"]["inputFields"]
+        assert {f"{d['name']}.{d['field']}" for d in deps} == expected
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cartesian_join_keeps_side_specific_alignment(reverse: bool, validate_event: Any) -> None:
+    keys = [2, 1] if reverse else [1, 2]
+    frame = pl.LazyFrame({"x": [1, 2], "y": [3, 4], "k": keys}).lineage.add_source(name="R")
+    other = pl.LazyFrame({"z": [3, 4]}).lineage.add_source(name="P")
+    one = pl.LazyFrame({"z": [7]}).lineage.add_source(name="P")
+    lookup = pl.LazyFrame({"x": [1, 2]}).lineage.add_source(name="P")
+    x, y, a, z, i = (pl.col(name) for name in ("x", "y", "a", "z", "i"))
+    ordered = frame.with_columns(a=x.sort_by("k", maintain_order=True))
+    crossed = ordered.join(other, how="cross")
+    cases = [
+        (crossed.select(out=(a * z).sum()), 21, {"R.x", "P.z"}),
+        (crossed.select(out=(a * y).sum()), 20 if reverse else 22, {"R.x", "R.y", "R.k", "P.*"}),
+        (
+            ordered.filter(y == 3).join(one, how="cross").select(out=a.sum()),
+            2 if reverse else 1,
+            {"R.x", "R.y", "R.k", "P.*"},
+        ),
+        (
+            frame.sort("k")
+            .join(one, how="cross", maintain_order="left")
+            .with_row_index("i")
+            .select(out=(x * i).sum()),
+            1 if reverse else 2,
+            {"R.x", "R.k", "P.*"},
+        ),
+        (
+            lookup.join(
+                frame.sort("k"), on="x", how="left", validate="m:1", maintain_order="right"
+            ).select(out=x.first()),
+            2 if reverse else 1,
+            {"P.x", "R.k"},
+        ),
+    ]
+    for query, result, expected in cases:
+        assert query.collect().item() == result
+        deps = _validated_facet(query, validate_event)["fields"]["out"]["inputFields"]
+        assert {f"{d['name']}.{d['field']}" for d in deps} == expected
+
+    sliced = ordered.join(other, how="cross", maintain_order="left").slice(0, 1)
+    query = sliced.select(out=(a * z).sum())
+    assert query.collect().item() == (6 if reverse else 3)
+    deps = _validated_facet(query, validate_event)["fields"]["out"]["inputFields"]
+    assert {f"{d['name']}.{d['field']}" for d in deps} == {"R.x", "R.k", "P.z"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_nested_list_comparisons_consume_inner_order(reverse: bool, validate_event: Any) -> None:
+    keys = [2, 1] if reverse else [1, 2]
+    frame = pl.LazyFrame({"x": [1, 2], "g": [0, 0], "k": keys}).lineage.add_source(name="R")
+    frame = frame.with_columns(w=pl.col("x").over("g", order_by="k", mapping_strategy="join"))
+    inner = pl.col("w")
+    outer = inner.over("g", mapping_strategy="join")
+    for expr, result, uses_key in [
+        (outer.list.sort().list.first().list.first(), 2 if reverse else 1, True),
+        (outer.list.count_matches(pl.lit([1, 2])), 0 if reverse else 2, True),
+        (inner.list.sort().list.first(), 1, False),
+        (inner.list.count_matches(1), 1, False),
+    ]:
+        query = frame.select(out=expr)
+        assert query.collect()["out"].to_list() == [result] * 2
+        deps = _validated_facet(query, validate_event)["fields"]["out"]["inputFields"]
+        assert {d["field"] for d in deps} == {"*", "g", "x"} | ({"k"} if uses_key else set())
+
+
+@pytest.mark.parametrize("mapping", ["group_to_rows", "explode"])
+@pytest.mark.parametrize("use_eval", [False, True])
+@pytest.mark.parametrize("present", [False, True])
+def test_windowed_list_reverse_keeps_outer_nulls(
+    mapping: Any, use_eval: bool, present: bool, validate_event: Any
+) -> None:
+    frame = pl.LazyFrame({"xs": [[3] if present else None, [4]], "g": [0, 0]})
+    frame = frame.lineage.add_source(name="L")
+    items = pl.col("xs").over("g", mapping_strategy=mapping)
+    items = items.list.eval(pl.element().reverse()) if use_eval else items.list.reverse()
+    query = frame.select(v=items).select(out=pl.col("v").null_count())
+    assert query.collect().item() == int(not present)
+    deps = _validated_facet(query, validate_event)["fields"]["out"]["inputFields"]
+    assert "xs" in {d["field"] for d in deps}
+    assert json.loads(query.lineage.to_json())["fields"]["out"]["confidence"] == "inferred"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_window_order_key_follows_horizontal_branch(reverse: bool, validate_event: Any) -> None:
+    left = pl.LazyFrame({"x": [1, 2], "g": [0, 0]}).lineage.add_source(name="A")
+    right = pl.LazyFrame({"w": [1, 2], "s": [2, 1] if reverse else [1, 2]})
+    frame = pl.concat([left, right.lineage.add_source(name="B").sort("s")], how="horizontal")
+    x = pl.col("x")
+    for query, result in [
+        (frame.select(out=x.first().over("g", order_by="w")), [2 if reverse else 1] * 2),
+        (
+            frame.select(out=x.over("g", order_by="w", mapping_strategy="explode")),
+            [2, 1] if reverse else [1, 2],
+        ),
+        (
+            frame.select(out=x.over("g", order_by="w", mapping_strategy="join").list.first()),
+            [2 if reverse else 1] * 2,
+        ),
+    ]:
+        assert query.collect()["out"].to_list() == result
+        deps = _validated_facet(query, validate_event)["fields"]["out"]["inputFields"]
+        assert {"A.x", "A.g", "B.w", "B.s"} <= {f"{d['name']}.{d['field']}" for d in deps}
+    count = frame.select(x.unique().over("g", order_by="w", mapping_strategy="explode")).select(
+        out=pl.len()
+    )
+    assert count.collect().item() == 2
+    deps = _validated_facet(count, validate_event)["fields"]["out"]["inputFields"]
+    assert {"B.s", "B.w"}.isdisjoint(f"{d['name']}.{d['field']}" for d in deps)

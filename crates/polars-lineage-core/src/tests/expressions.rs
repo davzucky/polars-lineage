@@ -60,6 +60,7 @@ fn binary_and_cast_resolve_both_columns_without_identity_steps() {
             right: 1,
         },
         ExprNode::Cast {
+            options: None,
             expr: 2,
             dtype: "Float64".into(),
         },
@@ -137,6 +138,7 @@ fn masking_carries_into_later_direct_transformations() {
         col("a"),
         col("b"),
         ExprNode::Function {
+            options: None,
             name: "hash".into(),
             args: vec![0],
             height: FunctionHeight::Elementwise,
@@ -157,15 +159,18 @@ fn masking_is_inherited_after_an_earlier_unmasked_transformation() {
     let out = expressions([
         col("a"),
         ExprNode::Cast {
+            options: None,
             expr: 0,
             dtype: "UInt64".into(),
         },
         ExprNode::Function {
+            options: None,
             name: "hash".into(),
             args: vec![1],
             height: FunctionHeight::Elementwise,
         },
         ExprNode::Cast {
+            options: None,
             expr: 2,
             dtype: "String".into(),
         },
@@ -259,6 +264,7 @@ fn expression_filter_controls_stay_indirect_after_a_cast() {
         col("b"),
         ExprNode::Filter { input: 0, by: 1 },
         ExprNode::Cast {
+            options: None,
             expr: 2,
             dtype: "UInt64".into(),
         },
@@ -330,6 +336,7 @@ fn opaque_expression_propagates_inferred_confidence() {
             referenced_columns: vec!["c".into(), "a".into()],
         },
         ExprNode::Cast {
+            options: None,
             expr: 0,
             dtype: "String".into(),
         },
@@ -436,11 +443,13 @@ fn window_height_distinguishes_distinct_counts_from_runs() {
                     col("g"),
                     col("o"),
                     ExprNode::Function {
+                        options: None,
                         name: "cum_sum".into(),
                         args: vec![2],
                         height: FunctionHeight::Preserving,
                     },
                     ExprNode::Function {
+                        options: None,
                         name: name.into(),
                         args: vec![0],
                         height: FunctionHeight::Changing,
@@ -512,6 +521,7 @@ fn concat_list_null_checks_ignore_length_and_explode_retains_it() {
             },
             col("v"),
             ExprNode::Function {
+                options: None,
                 name: "BooleanFunction.IsNull".into(),
                 args: vec![6],
                 height: FunctionHeight::Elementwise,
@@ -521,6 +531,7 @@ fn concat_list_null_checks_ignore_length_and_explode_retains_it() {
                 args: vec![6],
             },
             ExprNode::Function {
+                options: None,
                 name: "ListFunction.Length".into(),
                 args: vec![6],
                 height: FunctionHeight::Elementwise,
@@ -565,6 +576,7 @@ fn ordered_distinct_window_height_depends_on_the_operand_multiset() {
         ),
         (
             ExprNode::Function {
+                options: None,
                 name: "StringFunction.Strptime".into(),
                 args: vec![0],
                 height: FunctionHeight::Preserving,
@@ -593,6 +605,7 @@ fn ordered_distinct_window_height_depends_on_the_operand_multiset() {
                     col("o"),
                     operand.clone(),
                     ExprNode::Function {
+                        options: None,
                         name: "unique".into(),
                         args: vec![3],
                         height: FunctionHeight::Changing,
@@ -608,6 +621,7 @@ fn ordered_distinct_window_height_depends_on_the_operand_multiset() {
                     col("window"),
                     if join {
                         ExprNode::Function {
+                            options: None,
                             name: "ListFunction.Length".into(),
                             args: vec![6],
                             height: FunctionHeight::Elementwise,
@@ -638,6 +652,7 @@ fn ordered_distinct_window_height_depends_on_the_operand_multiset() {
 #[test]
 fn list_null_checks_use_list_nullability_and_scalar_input_presence() {
     let func = |name: &str, arg| ExprNode::Function {
+        options: None,
         name: name.into(),
         args: vec![arg],
         height: FunctionHeight::Elementwise,
@@ -696,6 +711,7 @@ fn list_null_checks_use_list_nullability_and_scalar_input_presence() {
 #[test]
 fn scalar_reductions_keep_operand_and_empty_input_nullability() {
     let function = |name: &str, args| ExprNode::Function {
+        options: None,
         name: name.into(),
         args,
         height: FunctionHeight::Elementwise,
@@ -790,6 +806,7 @@ fn group_and_window_reductions_distinguish_nonempty_groups_from_filtered_operand
         args: vec![expr],
     };
     let is_null = |expr| ExprNode::Function {
+        options: None,
         name: "BooleanFunction.IsNull".into(),
         args: vec![expr],
         height: FunctionHeight::Elementwise,
@@ -863,11 +880,13 @@ fn list_slice_length_does_not_nullify_the_outer_list() {
                     length_args: vec![],
                 },
                 ExprNode::Function {
+                    options: None,
                     name: "ListFunction.Slice".into(),
                     args: args.clone(),
                     height: FunctionHeight::Elementwise,
                 },
                 ExprNode::Function {
+                    options: None,
                     name: op.into(),
                     args: vec![4],
                     height: FunctionHeight::Elementwise,
@@ -909,6 +928,7 @@ fn distinct_counts_use_sort_key_height_without_sort_key_values() {
                     stable: None,
                 },
                 ExprNode::Function {
+                    options: None,
                     name: "unique".into(),
                     args: vec![4],
                     height: FunctionHeight::Changing,
@@ -944,6 +964,7 @@ fn list_and_array_lengths_use_receiver_outer_nullability() {
                 length_args: vec![],
             },
             ExprNode::Function {
+                options: None,
                 name: "ListFunction.Slice".into(),
                 args: vec![3, 2, 1],
                 height: FunctionHeight::Elementwise,
@@ -953,11 +974,13 @@ fn list_and_array_lengths_use_receiver_outer_nullability() {
                 args: vec![3],
             },
             ExprNode::Function {
+                options: None,
                 name: name.into(),
                 args: vec![receiver],
                 height: FunctionHeight::Elementwise,
             },
             ExprNode::Function {
+                options: None,
                 name: "BooleanFunction.IsNull".into(),
                 args: vec![6],
                 height: FunctionHeight::Elementwise,
@@ -1021,11 +1044,13 @@ fn ranked_reduction_in_nonempty_groups_can_nullify_lists_and_structs() {
                         by: 2,
                     },
                     ExprNode::Function {
+                        options: None,
                         name: "BooleanFunction.IsNull".into(),
                         args: vec![4],
                         height: FunctionHeight::Elementwise,
                     },
                     ExprNode::Function {
+                        options: None,
                         name: "ListFunction.Length".into(),
                         args: vec![4],
                         height: FunctionHeight::Elementwise,
@@ -1040,6 +1065,7 @@ fn ranked_reduction_in_nonempty_groups_can_nullify_lists_and_structs() {
                         by: 2,
                     },
                     ExprNode::Function {
+                        options: None,
                         name: "BooleanFunction.IsNull".into(),
                         args: vec![14],
                         height: FunctionHeight::Elementwise,
@@ -1090,6 +1116,7 @@ fn nonnull_ranked_window_lists_keep_nonnull_lengths() {
             rolling: false,
         };
         let function = |name: &str, arg| ExprNode::Function {
+            options: None,
             name: name.into(),
             args: vec![arg],
             height: FunctionHeight::Elementwise,
@@ -1153,6 +1180,7 @@ fn invariant_reductions_strip_only_permutations_of_their_receiver() {
                     stable: None,
                 },
                 ExprNode::Cast {
+                    options: None,
                     expr: 4,
                     dtype: "Float64".into(),
                 },
@@ -1384,4 +1412,200 @@ fn stable_sort_by_shares_permutations_across_equivalent_expression_ids() {
             depends_on_key,
         );
     }
+}
+
+#[test]
+fn stable_sort_by_shares_cast_keys_across_projections() {
+    let sort = |expr, by| ExprNode::SortBy {
+        expr,
+        by: vec![by],
+        stable: Some(StableSortOptions {
+            descending: vec![false],
+            nulls_last: vec![false],
+        }),
+    };
+    let cast = |expr| ExprNode::Cast {
+        options: None,
+        expr,
+        dtype: "Float64".into(),
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "y", "k"]),
+            PlanNode::HStack {
+                input: 0,
+                exprs: vec![named("a", 5)],
+                schema: schema(&["x", "y", "k", "a"]),
+            },
+            PlanNode::HStack {
+                input: 1,
+                exprs: vec![named("b", 6)],
+                schema: schema(&["x", "y", "k", "a", "b"]),
+            },
+            PlanNode::Select {
+                input: 2,
+                exprs: vec![named("out", 10)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("k"),
+            cast(2),
+            cast(2),
+            sort(0, 3),
+            sort(1, 4),
+            col("a"),
+            col("b"),
+            ExprNode::BinaryExpr {
+                left: 7,
+                right: 8,
+                op: "Multiply".into(),
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![9],
+            },
+        ],
+    );
+    let expected = [("dataframe_0", "x"), ("dataframe_0", "y")];
+    assert_eq!(refs(deps(&analyze(&graph).unwrap(), "out")), expected);
+
+    graph.exprs.insert(
+        9,
+        ExprNode::BinaryExpr {
+            left: 5,
+            right: 6,
+            op: "Multiply".into(),
+        },
+    );
+    *graph.nodes.get_mut(&3).unwrap() = PlanNode::Select {
+        input: 0,
+        exprs: vec![named("out", 10)],
+        schema: schema(&["out"]),
+    };
+    assert_eq!(refs(deps(&analyze(&graph).unwrap(), "out")), expected);
+}
+
+#[test]
+fn nested_list_comparisons_observe_only_inner_order() {
+    let window = |function, order_by| ExprNode::Window {
+        function,
+        partition_by: vec![1],
+        order_by,
+        join_mapping: true,
+        explode_mapping: false,
+        rolling: false,
+    };
+    let function = |name: &str, args| ExprNode::Function {
+        options: None,
+        name: name.into(),
+        args,
+        height: FunctionHeight::Elementwise,
+    };
+    let result = analyze(&plan(
+        [
+            memory(0, &["x", "g", "k"]),
+            PlanNode::HStack {
+                input: 0,
+                exprs: vec![named("w", 3)],
+                schema: schema(&["x", "g", "k", "w"]),
+            },
+            PlanNode::Select {
+                input: 1,
+                exprs: vec![
+                    named("nested_sort", 10),
+                    named("nested_count", 11),
+                    named("sort", 13),
+                    named("count", 14),
+                ],
+                schema: schema(&["nested_sort", "nested_count", "sort", "count"]),
+            },
+        ],
+        [
+            col("x"),
+            col("g"),
+            col("k"),
+            window(0, vec![2]),
+            col("w"),
+            window(4, vec![]),
+            literal(),
+            function("ListFunction.Sort", vec![5]),
+            function("ListFunction.Get", vec![7, 6]),
+            ExprNode::Literal {
+                value: "[1, 2]".into(),
+                dtype: "List(Int64)".into(),
+                is_series: false,
+                non_null: true,
+            },
+            function("ListFunction.Get", vec![8, 6]),
+            function("ListFunction.CountMatches", vec![5, 9]),
+            function("ListFunction.Sort", vec![4]),
+            function("ListFunction.Get", vec![12, 6]),
+            function("ListFunction.CountMatches", vec![4, 6]),
+        ],
+    ))
+    .unwrap();
+    for (output, uses_key) in [
+        ("nested_sort", true),
+        ("nested_count", true),
+        ("sort", false),
+        ("count", false),
+    ] {
+        assert_eq!(
+            refs(deps(&result, output)).contains(&("dataframe_0", "k")),
+            uses_key,
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn exploded_window_order_key_carries_horizontal_branch_order() {
+    let result = analyze(&plan(
+        [
+            memory(0, &["x", "g"]),
+            memory(1, &["w", "s"]),
+            PlanNode::Sort {
+                input: 1,
+                by: vec![named("s", 0)],
+                schema: schema(&["w", "s"]),
+            },
+            PlanNode::HConcat {
+                inputs: vec![0, 2],
+                strict: true,
+                schema: schema(&["x", "g", "w", "s"]),
+            },
+            PlanNode::Select {
+                input: 3,
+                exprs: vec![named("out", 4)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("s"),
+            col("x"),
+            col("g"),
+            col("w"),
+            ExprNode::Window {
+                function: 1,
+                partition_by: vec![2],
+                order_by: vec![3],
+                explode_mapping: true,
+                join_mapping: false,
+                rolling: false,
+            },
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        refs(deps(&result, "out")),
+        [
+            ("dataframe_0", "g"),
+            ("dataframe_0", "x"),
+            ("dataframe_1", "s"),
+            ("dataframe_1", "w")
+        ]
+    );
 }

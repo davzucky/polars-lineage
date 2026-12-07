@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use crate::ir::{ExprId, ExprNode, JoinKind, JoinValidation, NodeId, PlanNode};
+use crate::ir::{ExprId, ExprNode, JoinKind, JoinOrder, JoinValidation, NodeId, PlanNode};
 use crate::model::TransformationSubtype::Join;
 use crate::LineageError;
 
@@ -22,6 +22,7 @@ impl Analyzer<'_> {
             right_on,
             join_type,
             validation,
+            maintain_order,
             suffix,
             predicate,
             coalesce,
@@ -35,18 +36,27 @@ impl Analyzer<'_> {
         let right = self.get(*input_right);
         let mut left_exprs = self.expressions(id, &left);
         let mut right_exprs = self.expressions(id, &right);
+        let left_only = matches!(join_type, JoinKind::Semi | JoinKind::Anti);
+        let cartesian = *join_type == JoinKind::Cross && predicate.is_none();
         let key_deps = Provenance::merge(
             left_exprs
                 .named(left_on)?
                 .into_iter()
-                .chain(right_exprs.named(right_on)?)
-                .map(|(_, value)| value.into_list_value()),
+                .map(|(_, value)| value.into_list_value())
+                .chain(right_exprs.named(right_on)?.into_iter().map(|(_, value)| {
+                    let mut value = value.into_list_value();
+                    if left_only {
+                        // A shared permutation of the right tuples preserves their set.
+                        // Alignment between distinct key permutations is handled below.
+                        value.row_order = None;
+                    }
+                    value
+                })),
         );
         let key_rows = [
             left_exprs.referenced_rows(left_on.iter().map(|key| key.expr))?,
             right_exprs.referenced_rows(right_on.iter().map(|key| key.expr))?,
         ];
-        let left_only = matches!(join_type, JoinKind::Semi | JoinKind::Anti);
         let right_key_order = if left_only {
             let scopes = right_on
                 .iter()
@@ -294,6 +304,24 @@ impl Analyzer<'_> {
             epochs(&mut value.rows.epochs);
             epochs(&mut value.rows.position_epochs);
         }
+        if *maintain_order != JoinOrder::None {
+            value.rows.ordering = match maintain_order {
+                JoinOrder::Left => left.rows.ordering.clone(),
+                JoinOrder::Right => right.rows.ordering.clone(),
+                JoinOrder::LeftRight | JoinOrder::RightLeft => {
+                    Provenance::merge([left.rows.ordering.clone(), right.rows.ordering.clone()])
+                }
+                JoinOrder::None => unreachable!(),
+            };
+            value.rows.position_epochs.clear();
+            if !value.rows.ordering.is_empty() {
+                value
+                    .rows
+                    .position_epochs
+                    .insert(OrderEpoch::JoinPosition(id), value.rows.ordering.clone());
+            }
+        }
+        value.rows.cartesian_sides.clear();
         let frame = value.rows.frame_scope();
         let preserved_columns = std::mem::take(&mut value.rows.column_rows);
         let mut carry = |input: &NodeLineage, name: &str, output: &str, is_right: bool| {
@@ -306,11 +334,14 @@ impl Analyzer<'_> {
                 .filter(|rows| std::ptr::eq(*rows, &input.rows))
                 .and_then(|_| preserved_columns.get(name))
                 .map_or(&frame, Rc::as_ref);
-            let rows = input_scope.join_scope(id, is_right, preserved_scope);
+            let rows =
+                input_scope.join_scope(id, is_right, cartesian, &input.rows, preserved_scope);
             if let Some(previous) = value.rows.column_rows.get_mut(output) {
                 let scopes = [(previous.as_ref(), true), (&rows, true)];
                 *previous = Rc::new(RowSources::union_scopes(id, &scopes).expect("join scopes"));
-            } else if !rows.epochs.is_empty()
+            } else if cartesian
+                || input.rows.column_rows.contains_key(name)
+                || !rows.epochs.is_empty()
                 || !rows.branch_order.is_empty()
                 || !rows.column_rows.is_empty()
                 || !frame.epochs.is_empty()
@@ -369,7 +400,14 @@ impl Analyzer<'_> {
 }
 
 impl RowSources {
-    fn join_scope(&self, node: NodeId, is_right: bool, output: &Self) -> Self {
+    fn join_scope(
+        &self,
+        node: NodeId,
+        is_right: bool,
+        cartesian: bool,
+        input: &Self,
+        output: &Self,
+    ) -> Self {
         let mut scope = output.frame_scope();
         // Left IDs can stay intact. A shared input might also occur on the right
         // of the join and be matched to different rows there.
@@ -377,7 +415,9 @@ impl RowSources {
             .epochs
             .iter()
             .map(|(epoch, order)| {
-                let epoch = if is_right {
+                let epoch = if cartesian {
+                    OrderEpoch::CartesianSide(node, is_right, Box::new(epoch.clone()))
+                } else if is_right {
                     OrderEpoch::JoinRight(node, Box::new(epoch.clone()))
                 } else {
                     epoch.clone()
@@ -385,6 +425,28 @@ impl RowSources {
                 (epoch, order.clone())
             })
             .collect();
+        if cartesian {
+            scope.cartesian_sides = self.cartesian_sides.clone();
+            scope.cartesian_sides.insert((node, is_right));
+        }
+        scope.presence = Provenance::merge([
+            scope.presence,
+            self.presence
+                .clone()
+                .without_covered_row_counts(&input.presence),
+        ]);
+        scope.multiplicity = Provenance::merge([
+            scope.multiplicity,
+            self.multiplicity
+                .clone()
+                .without_covered_row_counts(&input.multiplicity),
+        ]);
+        scope.ordering = Provenance::merge([
+            scope.ordering,
+            self.ordering
+                .clone()
+                .without_covered_row_counts(&input.ordering),
+        ]);
         scope.branch_order = self.branch_order.clone();
         scope.column_rows = self
             .column_rows
@@ -393,7 +455,7 @@ impl RowSources {
                 let output = output.column_rows.get(name).map_or(output, Rc::as_ref);
                 (
                     name.clone(),
-                    Rc::new(rows.join_scope(node, is_right, output)),
+                    Rc::new(rows.join_scope(node, is_right, cartesian, input, output)),
                 )
             })
             .collect();

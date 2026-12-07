@@ -45,6 +45,7 @@ impl<'py> Walker<'_, 'py> {
         self.insert_expr(
             output_name,
             ExprNode::Function {
+                options: None,
                 name,
                 args,
                 height: FunctionHeight::Elementwise,
@@ -281,6 +282,8 @@ impl<'py> Walker<'_, 'py> {
                         id,
                         ExprNode::Inferred {
                             expr: root + offset,
+                            null_inputs: matches!(marker, Some(".list.eval(" | ".list.agg("))
+                                .then_some(referenced_columns),
                         },
                     );
                     continue;
@@ -332,6 +335,7 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
             right: attr(expr, "right")?,
         },
         "Cast" => ExprNode::Cast {
+            options: Some(attr(expr, "options")?),
             expr: attr(expr, "expr")?,
             dtype: string(&expr.getattr("dtype")?)?,
         },
@@ -404,6 +408,7 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                 },
                 ("ListFunction.Diff", _) if item::<String>(&data, 2)? == "drop" => {
                     ExprNode::Function {
+                        options: Some(data.repr()?.extract()?),
                         name: "ListFunction.Diff(drop)".into(),
                         args,
                         height: FunctionHeight::Elementwise,
@@ -420,6 +425,7 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                 },
                 ("arg_max", _) if data.is_instance_of::<PyTuple>() && data.len()? > 1 => {
                     ExprNode::Function {
+                        options: None,
                         height: FunctionHeight::Preserving,
                         name: "arg_sort".into(),
                         args,
@@ -458,11 +464,20 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                     | "BooleanFunction.HasNulls",
                     _,
                 ) => ExprNode::Agg { name, args },
-                _ => ExprNode::Function {
-                    height: function_height(&name, &data)?,
-                    name,
-                    args,
-                },
+                _ => {
+                    // The structural sort key also needs parameters like rounding precision.
+                    let options = if data.is_instance_of::<PyTuple>() && data.len()? > 1 {
+                        Some(data.repr()?.extract()?)
+                    } else {
+                        None
+                    };
+                    ExprNode::Function {
+                        height: function_height(&name, &data)?,
+                        name,
+                        args,
+                        options,
+                    }
+                }
             }
         }
         "Sort" => ExprNode::Sort {
@@ -608,7 +623,7 @@ pub(super) fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut Exp
     match expr {
         Column(_) | Literal { .. } | Len | Opaque { .. } => {}
         Alias { expr, .. }
-        | Inferred { expr }
+        | Inferred { expr, .. }
         | Cast { expr, .. }
         | StructField { expr, .. }
         | Sort { expr }
@@ -968,6 +983,7 @@ fn recover_builtin(
 
         match (namespace, method, arguments) {
             ("", "cast" | "strict_cast", dtype) => ExprNode::Cast {
+                options: None,
                 expr,
                 dtype: dtype.into(),
             },
@@ -1046,12 +1062,14 @@ fn recover_builtin(
                     _ => "ListFunction.Eval",
                 };
                 ExprNode::Function {
+                    options: None,
                     name: name.into(),
                     args: vec![expr],
                     height: FunctionHeight::Elementwise,
                 }
             }
             ("arr" | "array", "eval", "element().reverse()") => ExprNode::Function {
+                options: None,
                 name: "ArrayFunction.Reverse".into(),
                 args: vec![expr],
                 height: FunctionHeight::Elementwise,
@@ -1068,6 +1086,7 @@ fn recover_builtin(
                     }
                 }
                 ExprNode::Function {
+                    options: None,
                     name: format!("{namespace}.{method}"),
                     args,
                     height: FunctionHeight::Elementwise,

@@ -84,6 +84,22 @@ pub enum JoinValidation {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JoinOrder {
+    #[default]
+    None,
+    Left,
+    Right,
+    LeftRight,
+    RightLeft,
+}
+
+impl JoinOrder {
+    fn is_default(&self) -> bool {
+        *self == Self::None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MapFunctionKind {
     Unpivot {
@@ -178,6 +194,8 @@ pub enum PlanNode {
         join_type: JoinKind,
         #[serde(default)]
         validation: JoinValidation,
+        #[serde(default, skip_serializing_if = "JoinOrder::is_default")]
+        maintain_order: JoinOrder,
         suffix: String,
         predicate: Option<NamedExpr>,
         coalesce: Option<bool>,
@@ -322,6 +340,8 @@ pub enum ExprNode {
     Cast {
         expr: ExprId,
         dtype: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<u8>,
     },
     Agg {
         name: String,
@@ -354,6 +374,8 @@ pub enum ExprNode {
         args: Vec<ExprId>,
         #[serde(default)]
         height: FunctionHeight,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<String>,
     },
     ConcatList {
         args: Vec<ExprId>,
@@ -403,6 +425,8 @@ pub enum ExprNode {
     Len,
     Inferred {
         expr: ExprId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        null_inputs: Option<Vec<String>>,
     },
     Opaque {
         description: String,

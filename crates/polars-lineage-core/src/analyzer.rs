@@ -5,13 +5,14 @@ mod join;
 mod map;
 mod provenance;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::error::LineageError;
 use crate::ir::{
-    DatasetSpec, ExprId, FieldSchema, GroupKind, JobSpec, MapFunctionKind, NamedExpr, NodeId,
-    OutputOverrides, PlanGraph, PlanNode,
+    DatasetSpec, ExprId, ExprNode, FieldSchema, GroupKind, JobSpec, MapFunctionKind, NamedExpr,
+    NodeId, OutputOverrides, PlanGraph, PlanNode,
 };
 use crate::model::{
     Confidence, DatasetId, DatasetInfo, InputFieldDep, LineageResult, OutputFieldLineage,
@@ -19,7 +20,7 @@ use crate::model::{
 };
 use crate::uri::{parse_dataset_uri, parse_polars_path};
 
-use self::expr::{column, Expressions};
+use self::expr::{column, Expressions, SortInterner};
 use self::provenance::{normalize, Columns, Provenance};
 use TransformationSubtype::{
     Filter as FilterEffect, GroupBy as GroupEffect, Identity, Sort as SortEffect,
@@ -31,6 +32,14 @@ struct NodeLineage {
     columns: Columns,
     dataset_lineage: Vec<InputFieldDep>,
     rows: RowSources,
+    sort_domain: SortDomain,
+}
+
+#[derive(Clone, Default)]
+struct SortDomain {
+    base: NodeId,
+    // Height-preserving projections keep the base but can replace a sort key.
+    bindings: BTreeMap<String, NodeId>,
 }
 
 // A transition is shared by columns that cross the same permutation. A union
@@ -39,8 +48,22 @@ struct NodeLineage {
 enum OrderEpoch {
     FrameSort(NodeId),
     ExprSort(NodeId, ExprId, bool),
+    StableExprSort(usize),
+    JoinPosition(NodeId),
+    CartesianSide(NodeId, bool, Box<Self>),
     JoinRight(NodeId, Box<Self>),
     UnionArms(NodeId, Vec<usize>, Box<Self>),
+}
+
+impl OrderEpoch {
+    fn relevant_to(&self, rows: &RowSources) -> bool {
+        match self {
+            Self::CartesianSide(node, right, epoch) => {
+                !rows.is_opposite_cartesian_side(*node, *right) && epoch.relevant_to(rows)
+            }
+            _ => true,
+        }
+    }
 }
 
 type OrderEpochs = BTreeMap<OrderEpoch, Provenance>;
@@ -54,6 +77,8 @@ struct RowSources {
     epochs: OrderEpochs,
     // New row indices and series literals start at the frame's current position.
     position_epochs: OrderEpochs,
+    // The inputs of a Cartesian product repeat independently of each other.
+    cartesian_sides: BTreeSet<(NodeId, bool)>,
     // Orders established before a horizontal concat determine which rows meet.
     branch_order: BTreeMap<(NodeId, Option<usize>), Provenance>,
     // Each column can keep its operand's rows and the scopes of its struct members.
@@ -131,6 +156,18 @@ impl RowSources {
         }
     }
 
+    fn is_opposite_cartesian_side(&self, node: NodeId, right: bool) -> bool {
+        self.cartesian_sides.contains(&(node, !right))
+            && !self.cartesian_sides.contains(&(node, right))
+    }
+
+    fn clear_cartesian_sides(&mut self) {
+        self.cartesian_sides.clear();
+        for scope in self.column_rows.values_mut() {
+            Rc::make_mut(scope).clear_cartesian_sides();
+        }
+    }
+
     fn frame_scope(&self) -> Self {
         Self {
             presence: self.presence.clone(),
@@ -138,6 +175,7 @@ impl RowSources {
             ordering: self.ordering.clone(),
             epochs: self.epochs.clone(),
             position_epochs: self.position_epochs.clone(),
+            cartesian_sides: self.cartesian_sides.clone(),
             branch_order: self.branch_order.clone(),
             ..Self::default()
         }
@@ -180,37 +218,55 @@ impl RowSources {
     }
 
     fn paired_order<'a>(rows: impl IntoIterator<Item = &'a Self>) -> Option<Provenance> {
-        let mut branches = BTreeMap::<NodeId, BTreeMap<Option<usize>, Vec<&Provenance>>>::new();
+        let mut branches = BTreeMap::<NodeId, BTreeMap<Option<usize>, Vec<_>>>::new();
+        let rows: Vec<_> = rows.into_iter().collect();
         let mut epochs = BTreeMap::<_, (&Provenance, usize)>::new();
-        let mut count = 0;
-        for rows in rows {
-            count += 1;
-            for (&(node, index), order) in &rows.branch_order {
+        for &scope in &rows {
+            for (&(node, index), order) in &scope.branch_order {
                 branches
                     .entry(node)
                     .or_default()
                     .entry(index)
                     .or_default()
-                    .push(order);
+                    .push((scope, order));
             }
-            for (epoch, order) in &rows.epochs {
+            for (epoch, order) in &scope.epochs {
                 epochs
                     .entry(epoch)
                     .and_modify(|(_, seen)| *seen += 1)
                     .or_insert((order, 1));
             }
         }
-        let orders: Vec<_> = branches
-            .into_values()
-            .filter(|branches| branches.len() > 1)
-            .flat_map(|branches| branches.into_values().flatten())
-            .chain(
-                epochs
-                    .into_values()
-                    .filter_map(|(order, seen)| (seen < count).then_some(order)),
-            )
-            .cloned()
-            .collect();
+        let mut orders = Vec::new();
+        for branches in branches.into_values().filter(|branches| branches.len() > 1) {
+            for (&index, scopes) in &branches {
+                for &(scope, order) in scopes {
+                    let competes =
+                        branches
+                            .iter()
+                            .filter(|&(&other, _)| other != index)
+                            .any(|(_, others)| {
+                                others.iter().any(|(other, _)| {
+                                    !scope.cartesian_sides.iter().any(|&(node, right)| {
+                                        scope.is_opposite_cartesian_side(node, !right)
+                                            && other.is_opposite_cartesian_side(node, right)
+                                    })
+                                })
+                            });
+                    if competes {
+                        orders.push(order.clone());
+                    }
+                }
+            }
+        }
+        orders.extend(epochs.into_iter().filter_map(|(epoch, (order, seen))| {
+            let mismatch = seen < rows.len()
+                && (!matches!(epoch, OrderEpoch::CartesianSide(..))
+                    || rows
+                        .iter()
+                        .any(|rows| !rows.epochs.contains_key(epoch) && epoch.relevant_to(rows)));
+            mismatch.then(|| order.clone())
+        }));
         (!orders.is_empty()).then(|| Provenance::merge(orders))
     }
 
@@ -255,6 +311,10 @@ impl RowSources {
             position_epochs: rows
                 .iter()
                 .flat_map(|rows| rows.position_epochs.clone())
+                .collect(),
+            cartesian_sides: rows
+                .iter()
+                .flat_map(|rows| rows.cartesian_sides.iter().copied())
                 .collect(),
             branch_order,
             ..Self::default()
@@ -364,6 +424,7 @@ struct Analyzer<'a> {
     inputs: BTreeMap<DatasetId, Vec<FieldSchema>>,
     sinks: BTreeSet<DatasetId>,
     tagged_destinations: BTreeSet<DatasetId>,
+    sort_interner: RefCell<SortInterner>,
 }
 
 /// Evaluate a canonical plan. Only reachable nodes and expressions are inspected.
@@ -382,6 +443,7 @@ pub fn analyze_with_output(
         inputs: BTreeMap::new(),
         sinks: BTreeSet::new(),
         tagged_destinations: BTreeSet::new(),
+        sort_interner: RefCell::default(),
     };
     let root = analyzer.evaluate(plan.root)?;
     let node = plan
@@ -750,6 +812,10 @@ impl Analyzer<'_> {
                 } else {
                     NodeLineage {
                         dataset_lineage: upstream.dataset_lineage.clone(),
+                        sort_domain: SortDomain {
+                            base: id,
+                            ..SortDomain::default()
+                        },
                         ..NodeLineage::default()
                     }
                 };
@@ -760,9 +826,19 @@ impl Analyzer<'_> {
                         .dataset_lineage
                         .extend(height.effects.all().dependencies());
                     value.rows = height.rows(&upstream.rows);
+                    if height.preserves_input_height() {
+                        value.sort_domain = upstream.sort_domain.clone();
+                    }
                 }
                 if !matches!(node, Reduce { .. }) {
                     for expr in exprs {
+                        if !matches!(self.plan.exprs.get(&expr.expr), Some(ExprNode::Column(name)) if name == &expr.output_name)
+                        {
+                            value
+                                .sort_domain
+                                .bindings
+                                .insert(expr.output_name.clone(), id);
+                        }
                         if let Some(rows) = expressions.projected_rows(expr.expr)? {
                             value
                                 .rows
@@ -834,8 +910,14 @@ impl Analyzer<'_> {
                 let drop_multiplicity = expressions.evaluated_elementwise()?;
                 let mut rows = upstream.rows.clone();
                 rows.activate(key_rows, &upstream.columns);
-                let mut expressions =
-                    Expressions::new(&self.plan.exprs, &upstream.columns, &rows, id);
+                let mut expressions = Expressions::new(
+                    &self.plan.exprs,
+                    &upstream.columns,
+                    &rows,
+                    id,
+                    &upstream.sort_domain,
+                    &self.sort_interner,
+                );
                 expressions.set_nonempty_group(*kind != GroupKind::Rolling);
                 let aggs = expressions.named(aggs)?;
                 let key_deps = Provenance::merge(
@@ -847,6 +929,7 @@ impl Analyzer<'_> {
                     columns: key_values.into_iter().chain(aggs).collect(),
                     dataset_lineage: upstream.dataset_lineage.clone(),
                     rows,
+                    ..NodeLineage::default()
                 };
                 value.rows.column_rows.clear();
                 if *kind == GroupKind::Rolling {
@@ -927,6 +1010,7 @@ impl Analyzer<'_> {
                     columns,
                     dataset_lineage: upstream.dataset_lineage.clone(),
                     rows,
+                    ..NodeLineage::default()
                 };
                 if let MapFunctionKind::Explode {
                     columns,
@@ -1008,6 +1092,40 @@ impl Analyzer<'_> {
                 schema.iter().map(|f| f.name.as_str()),
             )?;
         }
+        match node {
+            Select { .. } if value.sort_domain.base != id => {}
+            HStack { .. }
+            | SimpleProjection { .. }
+            | Sort { .. }
+            | Join { .. }
+            | Cache { .. }
+            | Sink { .. } => {}
+            MapFunction {
+                function:
+                    MapFunctionKind::Unnest { .. }
+                    | MapFunctionKind::Rename { .. }
+                    | MapFunctionKind::RowIndex { .. }
+                    | MapFunctionKind::Rechunk
+                    | MapFunctionKind::Hint,
+                ..
+            } => {}
+            // Once an operator can select individual pairs, the remaining rows
+            // are no longer guaranteed to be the complete Cartesian product.
+            _ => value.rows.clear_cartesian_sides(),
+        }
+        if !matches!(
+            node,
+            HStack { .. } | Select { .. } | SimpleProjection { .. }
+        ) {
+            value.sort_domain = SortDomain {
+                base: id,
+                ..SortDomain::default()
+            };
+        }
+        value
+            .sort_domain
+            .bindings
+            .retain(|name, _| value.columns.contains_key(name));
         normalize(&mut value.dataset_lineage);
         value
             .rows
@@ -1017,7 +1135,14 @@ impl Analyzer<'_> {
     }
 
     fn expressions<'a>(&'a self, id: NodeId, input: &'a NodeLineage) -> Expressions<'a> {
-        Expressions::new(&self.plan.exprs, &input.columns, &input.rows, id)
+        Expressions::new(
+            &self.plan.exprs,
+            &input.columns,
+            &input.rows,
+            id,
+            &input.sort_domain,
+            &self.sort_interner,
+        )
     }
 
     fn scan_filter(

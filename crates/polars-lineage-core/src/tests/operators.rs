@@ -244,6 +244,7 @@ fn group_by_keeps_direct_keys_and_aggregations_and_indirect_grouping() {
             col("b"),
             col("c"),
             ExprNode::Cast {
+                options: None,
                 expr: 1,
                 dtype: "Int32".into(),
             },
@@ -635,6 +636,7 @@ fn unnest_with_child_schema_infers_fields_when_member_provenance_was_lost() {
                 fields: vec![named("a", 0), named("b", 1)],
             },
             ExprNode::Cast {
+                options: None,
                 expr: 2,
                 dtype: "Struct".into(),
             },
@@ -797,6 +799,7 @@ fn union_keeps_identity_when_another_branch_masks_the_same_source() {
         [
             col("ssn"),
             ExprNode::Function {
+                options: None,
                 name: "hash".into(),
                 args: vec![0],
                 height: FunctionHeight::Elementwise,
@@ -838,11 +841,13 @@ fn cast_preserves_each_masking_state_after_a_union() {
         [
             col("id"),
             ExprNode::Function {
+                options: None,
                 name: "hash".into(),
                 args: vec![0],
                 height: FunctionHeight::Elementwise,
             },
             ExprNode::Cast {
+                options: None,
                 expr: 0,
                 dtype: "String".into(),
             },
@@ -890,6 +895,7 @@ fn control_paths_keep_masking_through_a_later_dataset_effect() {
             col("a"),
             col("b"),
             ExprNode::Function {
+                options: None,
                 name: "hash".into(),
                 args: vec![1],
                 height: FunctionHeight::Elementwise,
@@ -956,11 +962,13 @@ fn materialized_dynamic_boundaries_resolve_to_the_grouping_index() {
             col("time"),
             col("value"),
             ExprNode::Function {
+                options: None,
                 name: "lower boundary".into(),
                 args: vec![0],
                 height: FunctionHeight::Elementwise,
             },
             ExprNode::Function {
+                options: None,
                 name: "upper boundary".into(),
                 args: vec![0],
                 height: FunctionHeight::Elementwise,
@@ -1060,6 +1068,7 @@ fn unpivot_keeps_opaque_struct_fallback_for_later_and_unknown_fields() {
                     fields: vec![named("extra", 1)],
                 },
                 ExprNode::Cast {
+                    options: None,
                     expr: 4,
                     dtype: "Struct({'extra': Int64})".into(),
                 },
@@ -1134,6 +1143,7 @@ fn horizontal_padding_exposes_height_dependencies_to_null_checks() {
                 name: "x".into(),
             },
             ExprNode::Function {
+                options: None,
                 name: "BooleanFunction.IsNull".into(),
                 args: vec![4],
                 height: FunctionHeight::Elementwise,
@@ -1315,11 +1325,13 @@ fn strict_concat_reduces_each_column_over_its_own_rows() {
 fn union_of_transformed_origins_compares_raw_paths() {
     for transform in [
         ExprNode::Function {
+            options: None,
             name: "StringFunction.Uppercase".into(),
             args: vec![0],
             height: FunctionHeight::Elementwise,
         },
         ExprNode::Function {
+            options: None,
             name: "StringFunction.Slice".into(),
             args: vec![0, 2, 2],
             height: FunctionHeight::Elementwise,
@@ -1442,6 +1454,7 @@ fn strict_concat_reductions_include_rows_used_by_cross_branch_filter() {
                     scalar: true,
                 },
                 ExprNode::Function {
+                    options: None,
                     name: "BooleanFunction.IsNull".into(),
                     args: vec![5],
                     height: FunctionHeight::Elementwise,
@@ -1451,6 +1464,7 @@ fn strict_concat_reductions_include_rows_used_by_cross_branch_filter() {
                     args: vec![2],
                 },
                 ExprNode::Function {
+                    options: None,
                     name: "BooleanFunction.IsNull".into(),
                     args: vec![7],
                     height: FunctionHeight::Elementwise,
@@ -1771,6 +1785,7 @@ fn strict_concat_sorts_only_activate_key_rows_for_order_or_height() {
                 stable: None,
             },
             ExprNode::Function {
+                options: None,
                 name: "unique".into(),
                 args: vec![5],
                 height: FunctionHeight::Changing,
@@ -1846,6 +1861,7 @@ fn union_keeps_origins_of_consumed_structs() {
         schema: schema(&["json", "hash", "cast"]),
     };
     let function = |name: &str| ExprNode::Function {
+        options: None,
         name: name.into(),
         args: vec![1],
         height: FunctionHeight::Elementwise,
@@ -1871,6 +1887,7 @@ fn union_keeps_origins_of_consumed_structs() {
             function("StructFunction.JsonEncode"),
             function("hash"),
             ExprNode::Cast {
+                options: None,
                 expr: 1,
                 dtype: "String".into(),
             },
@@ -1958,6 +1975,7 @@ fn strict_concat_struct_extraction_keeps_height_from_filtered_sibling() {
                 name: "k".into(),
             },
             ExprNode::Cast {
+                options: None,
                 expr: 9,
                 dtype: "Int64".into(),
             },
@@ -2138,6 +2156,7 @@ fn frame_sort_keys_affect_distinct_and_positional_pairing_but_not_list_length() 
             agg("sum", 8),
             agg("implode", 2),
             ExprNode::Function {
+                options: None,
                 name: "ListFunction.Length".into(),
                 args: vec![10],
                 height: FunctionHeight::Elementwise,
@@ -2203,6 +2222,7 @@ fn strict_concat_group_and_join_keys_report_invalid_expressions() {
                 right_on: vec![named("x", 0)],
                 join_type: JoinKind::Inner,
                 validation: JoinValidation::Unknown,
+                maintain_order: JoinOrder::None,
                 suffix: "_right".into(),
                 predicate: None,
                 coalesce: Some(true),
@@ -2239,6 +2259,7 @@ fn branch_alignment_survives_union_horizontal_extend_and_joins() {
         right_on: vec![named("y", 2)],
         join_type,
         validation: JoinValidation::default(),
+        maintain_order: JoinOrder::None,
         suffix: "_right".into(),
         predicate: None,
         coalesce: None,
@@ -2323,6 +2344,7 @@ fn sorted_frame_position_epochs_and_join_window_list_order() {
         right,
     };
     let list = |name: &str| ExprNode::Function {
+        options: None,
         name: format!("ListFunction.{name}"),
         args: vec![10],
         height: FunctionHeight::Elementwise,
@@ -2571,6 +2593,7 @@ fn joins_and_successive_sorts_preserve_positional_alignment() {
             right_on,
             join_type,
             validation: JoinValidation::ManyToMany,
+            maintain_order: JoinOrder::None,
             suffix: "_right".into(),
             predicate: None,
             coalesce: None,
@@ -2776,6 +2799,7 @@ fn nested_list_positions_and_window_order_use_their_sort_keys() {
                 rolling: false,
             };
             let list_func = |name, args| ExprNode::Function {
+                options: None,
                 name: format!("ListFunction.{name}"),
                 args,
                 height: FunctionHeight::Elementwise,

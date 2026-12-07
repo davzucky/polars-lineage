@@ -553,6 +553,7 @@ impl<'py> Walker<'_, 'py> {
             input_right,
             join_type: JoinKind::Cross,
             suffix,
+            maintain_order,
             predicate: None,
             ..
         } = &self.nodes[&input]
@@ -574,6 +575,7 @@ impl<'py> Walker<'_, 'py> {
                     input_right: *input_right,
                     join_type: JoinKind::Cross,
                     validation: JoinValidation::default(),
+                    maintain_order: *maintain_order,
                     left_on: Vec::new(),
                     right_on: Vec::new(),
                     suffix: suffix.clone(),
@@ -630,6 +632,13 @@ impl<'py> Walker<'_, 'py> {
             _ => JoinKind::Other(name),
         };
         let suffix: String = item(&options, 3)?;
+        let maintain_order = match item::<String>(&options, 5)?.as_str() {
+            "left" => JoinOrder::Left,
+            "right" => JoinOrder::Right,
+            "left_right" => JoinOrder::LeftRight,
+            "right_left" => JoinOrder::RightLeft,
+            _ => JoinOrder::None,
+        };
         let validation = if matches!(join_type, JoinKind::Left | JoinKind::Right) {
             self.join_validation(id)?
         } else {
@@ -650,6 +659,7 @@ impl<'py> Walker<'_, 'py> {
             right_on,
             join_type,
             validation,
+            maintain_order,
             suffix,
             predicate: self.optional_expr(node, "predicate", &scope)?,
             coalesce: item(&options, 4)?,

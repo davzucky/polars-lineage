@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -6,7 +7,7 @@ use crate::model::TransformationSubtype::{Filter as FilterEffect, *};
 use crate::LineageError;
 
 use super::provenance::{Columns, Provenance};
-use super::{postorder, OrderEpoch, RowSources};
+use super::{postorder, OrderEpoch, RowSources, SortDomain};
 
 #[derive(Default)]
 pub(super) struct ProjectionHeight {
@@ -32,7 +33,7 @@ impl ProjectionHeight {
             && self.effects.multiplicity.is_empty()
     }
 
-    fn preserves_input_height(&self) -> bool {
+    pub(super) fn preserves_input_height(&self) -> bool {
         self.inherits_input
             && !self.may_drop_rows
             && !self.has_series_literal
@@ -102,12 +103,35 @@ struct SortRows {
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct StablePermutation {
-    grouped: bool,
+struct SortScope {
     epochs: Vec<OrderEpoch>,
     branches: Vec<(NodeId, Option<usize>)>,
-    keys: Vec<ExprId>,
+    cartesian_sides: Vec<(NodeId, bool)>,
+}
+
+impl From<&RowSources> for SortScope {
+    fn from(rows: &RowSources) -> Self {
+        Self {
+            epochs: rows.epochs.keys().cloned().collect(),
+            branches: rows.branch_order.keys().copied().collect(),
+            cartesian_sides: rows.cartesian_sides.iter().copied().collect(),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct StablePermutation {
+    base: NodeId,
+    group_node: Option<NodeId>,
+    receiver: SortScope,
+    keys: Vec<(usize, Option<SortScope>)>,
     options: StableSortOptions,
+}
+
+#[derive(Default)]
+pub(super) struct SortInterner {
+    permutations: BTreeMap<StablePermutation, usize>,
+    shapes: BTreeMap<(Option<NodeId>, ExprNode), usize>,
 }
 
 /// Expressions are scoped to a node's inputs. A shared expression ID can
@@ -123,9 +147,9 @@ pub(super) struct Expressions<'a> {
     distinct_rows: BTreeMap<ScopedExpr, (Provenance, bool)>,
     memo: BTreeMap<ScopedExpr, Rc<Provenance>>,
     sort_rows: BTreeMap<ScopedExpr, SortRows>,
-    stable_permutations: BTreeMap<StablePermutation, ExprId>,
-    canonical_keys: BTreeMap<ExprId, Option<ExprId>>,
-    key_shapes: BTreeMap<ExprNode, ExprId>,
+    sort_domain: &'a SortDomain,
+    sort_interner: &'a RefCell<SortInterner>,
+    canonical_keys: BTreeMap<ExprId, Option<usize>>,
 }
 
 impl<'a> Expressions<'a> {
@@ -134,6 +158,8 @@ impl<'a> Expressions<'a> {
         columns: &'a Columns,
         row_sources: &'a RowSources,
         node: NodeId,
+        sort_domain: &'a SortDomain,
+        sort_interner: &'a RefCell<SortInterner>,
     ) -> Self {
         Self {
             arena,
@@ -146,9 +172,9 @@ impl<'a> Expressions<'a> {
             distinct_rows: BTreeMap::new(),
             memo: BTreeMap::new(),
             sort_rows: BTreeMap::new(),
-            stable_permutations: BTreeMap::new(),
+            sort_domain,
+            sort_interner,
             canonical_keys: BTreeMap::new(),
-            key_shapes: BTreeMap::new(),
         }
     }
 
@@ -220,7 +246,7 @@ impl<'a> Expressions<'a> {
             }
             match self.expression(id)? {
                 ExprNode::Alias { expr, .. }
-                | ExprNode::Inferred { expr }
+                | ExprNode::Inferred { expr, .. }
                 | ExprNode::Cast { expr, .. } => id = *expr,
                 ExprNode::Column(name) => {
                     break (self.row_sources.column_rows.get(name).cloned(), None)
@@ -298,6 +324,7 @@ impl<'a> Expressions<'a> {
                 .flatten(),
         ) {
             rows.epochs = alignment.epochs;
+            rows.cartesian_sides = alignment.cartesian_sides;
             rows.branch_order = alignment.branch_order;
         }
         let mut members = Vec::new();
@@ -425,10 +452,8 @@ impl<'a> Expressions<'a> {
                     ..
                 } => {
                     height.uses_frame_rows = true;
-                    height.order_sensitive = true;
                     if *explode_mapping {
-                        let mut partition =
-                            self.window_keys(partition_by, "window partition", true)?;
+                        let mut partition = self.window_partitions(partition_by)?;
                         partition.inferred |= join_mapping;
                         presence.push(partition);
                         let inner = &self.window_heights[&(id, self.nonempty_group)];
@@ -442,10 +467,13 @@ impl<'a> Expressions<'a> {
                         presence.push(inner.effects.all());
                         value_controls.push(inner.value_controls.clone());
                         if inner.order_sensitive {
-                            presence.push(self.window_keys(order_by, "window ordering", true)?);
+                            presence.push(self.window_order(order_by, true)?);
                         }
+                        height.order_sensitive |= inner.order_sensitive
+                            || !self.permutation_equivariant(partition_by.iter().copied())?;
                     } else {
                         height.inherits_input = true;
+                        height.order_sensitive = true;
                     }
                     height.may_drop_rows |= explode_mapping;
                 }
@@ -530,6 +558,7 @@ impl<'a> Expressions<'a> {
                     name,
                     args,
                     height: behavior,
+                    ..
                 } => {
                     let uses_rows = *behavior != FunctionHeight::Generating
                         || matches!(name.as_str(), "argwhere" | "arg_where");
@@ -729,33 +758,51 @@ impl<'a> Expressions<'a> {
         Ok(self.canonical_keys[&id])
     }
 
-    fn canonical_key_shape(&mut self, id: ExprId) -> Result<Option<ExprId>, LineageError> {
+    fn canonical_key_shape(&self, id: ExprId) -> Result<Option<usize>, LineageError> {
         use ExprNode::*;
+
         let mut node = self.expression(id)?.clone();
-        let children: &mut [&mut ExprId] = match &mut node {
-            Column(_)
-            | Literal {
+        let mut binding = None;
+        let children: Vec<&mut ExprId> = match &mut node {
+            Column(name) => {
+                binding = Some(
+                    self.sort_domain
+                        .bindings
+                        .get(name)
+                        .copied()
+                        .unwrap_or(self.sort_domain.base),
+                );
+                vec![]
+            }
+            Literal {
                 is_series: false, ..
-            } => &mut [],
+            } => vec![],
             Alias { expr, .. } => return Ok(self.canonical_keys[expr]),
-            BinaryExpr { left, right, .. } => &mut [left, right],
+            Cast { expr, .. } | StructField { expr, .. } => vec![expr],
+            BinaryExpr { left, right, .. } => vec![left, right],
             Ternary {
                 predicate,
                 truthy,
                 falsy,
-            } => &mut [predicate, truthy, falsy],
-            StructField { expr, .. } => &mut [expr],
-            // Some visitor nodes omit options that affect key values.
+            } => vec![predicate, truthy, falsy],
+            Function {
+                args,
+                height: FunctionHeight::Elementwise,
+                ..
+            } => args.iter_mut().collect(),
             _ => return Ok(None),
         };
         for child in children {
-            let Some(key) = self.canonical_keys[*child] else {
+            let Some(key) = self.canonical_keys[child] else {
                 return Ok(None);
             };
-            **child = key;
+            *child = key;
         }
-        let next = self.key_shapes.len();
-        Ok(Some(*self.key_shapes.entry(node).or_insert(next)))
+        let mut interner = self.sort_interner.borrow_mut();
+        let next = interner.shapes.len();
+        Ok(Some(
+            *interner.shapes.entry((binding, node)).or_insert(next),
+        ))
     }
 
     fn stable_sort_epoch(
@@ -764,22 +811,27 @@ impl<'a> Expressions<'a> {
         by: &[ExprId],
         options: &StableSortOptions,
         scope: &RowSources,
-    ) -> Result<ExprId, LineageError> {
+    ) -> Result<OrderEpoch, LineageError> {
         let mut keys = Vec::with_capacity(by.len());
         for &key in by {
-            let Some(key) = self.canonical_sort_key(key)? else {
-                return Ok(id);
+            let Some(shape) = self.canonical_sort_key(key)? else {
+                return Ok(OrderEpoch::ExprSort(self.node, id, self.nonempty_group));
             };
-            keys.push(key);
+            let key_scope = self.alignment_scope(key)?;
+            keys.push((shape, key_scope.as_ref().map(SortScope::from)));
         }
         let permutation = StablePermutation {
-            grouped: self.nonempty_group,
-            epochs: scope.epochs.keys().cloned().collect(),
-            branches: scope.branch_order.keys().copied().collect(),
+            base: self.sort_domain.base,
+            group_node: self.nonempty_group.then_some(self.node),
+            receiver: scope.into(),
             keys,
             options: options.clone(),
         };
-        Ok(*self.stable_permutations.entry(permutation).or_insert(id))
+        let mut interner = self.sort_interner.borrow_mut();
+        let next = interner.permutations.len();
+        Ok(OrderEpoch::StableExprSort(
+            *interner.permutations.entry(permutation).or_insert(next),
+        ))
     }
 
     fn paired_control(
@@ -837,20 +889,27 @@ impl<'a> Expressions<'a> {
         })
     }
 
-    fn window_keys(
-        &self,
-        keys: &[ExprId],
-        description: &str,
-        include_rows: bool,
-    ) -> Result<Provenance, LineageError> {
+    fn window_partitions(&self, keys: &[ExprId]) -> Result<Provenance, LineageError> {
         let mut deps = self.many(keys);
-        if include_rows {
+        if let Some(rows) = self.referenced_rows(keys.iter().copied())? {
+            let controls = rows.all().without_covered_row_counts(&deps);
+            deps = deps.with_control(&controls);
+        }
+        Ok(deps.indirect(Window, "window partition"))
+    }
+
+    fn window_order(&self, keys: &[ExprId], observed: bool) -> Result<Provenance, LineageError> {
+        let mut deps = self.many(keys);
+        if observed {
             if let Some(rows) = self.referenced_rows(keys.iter().copied())? {
-                let rows = rows.all().without_covered_row_counts(&deps);
-                deps = deps.with_control(&rows);
+                let controls = Provenance::merge(
+                    std::iter::once(rows.all().without_covered_row_counts(&deps))
+                        .chain(rows.branch_order.into_values()),
+                );
+                deps = deps.with_control(&controls);
             }
         }
-        Ok(deps.indirect(Window, description))
+        Ok(deps.indirect(Window, "window ordering"))
     }
 
     fn get(&self, id: ExprId) -> Provenance {
@@ -993,6 +1052,14 @@ impl<'a> Expressions<'a> {
         Ok(values.with_control(&rows))
     }
 
+    fn opaque_inputs(&self, inputs: &[String]) -> Result<Provenance, LineageError> {
+        inputs
+            .iter()
+            .map(|name| column(self.columns, self.node, name).map(Provenance::output_value))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Provenance::merge)
+    }
+
     fn expression(&self, id: ExprId) -> Result<&'a ExprNode, LineageError> {
         self.arena
             .get(&id)
@@ -1006,7 +1073,7 @@ impl<'a> Expressions<'a> {
         Ok(match expr {
             Column(_) | Literal { .. } | Len | Opaque { .. } => vec![],
             Alias { expr, .. }
-            | Inferred { expr }
+            | Inferred { expr, .. }
             | Cast { expr, .. }
             | StructField { expr, .. }
             | Sort { expr }
@@ -1059,10 +1126,22 @@ impl<'a> Expressions<'a> {
             ExprNode::Alias { expr, .. } => {
                 return Ok(Rc::clone(&self.memo[&(*expr, self.nonempty_group)]));
             }
-            ExprNode::Inferred { expr } => {
-                let mut inferred = self.get(*expr);
-                inferred.inferred = true;
-                inferred
+            ExprNode::Inferred { expr, null_inputs } => {
+                let mut value = self.get(*expr);
+                if let Some(inputs) = null_inputs {
+                    // Polars also exposes built-ins such as list.reverse as list.eval.
+                    // Keep a proof of non-nullability for recognized null-preserving operations.
+                    let preserves_nulls = matches!(
+                        self.expression(*expr)?,
+                        ExprNode::Function { name, .. } if list_transform_preserves_outer_nulls(name)
+                    );
+                    if !value.outer_non_null || !preserves_nulls {
+                        value.outer_non_null = false;
+                        value.outer_nulls = Some(Rc::new(self.opaque_inputs(inputs)?));
+                    }
+                }
+                value.inferred = true;
+                value
             }
             ExprNode::BinaryExpr { left, op, right } => {
                 let values = self.many(&[*left, *right]);
@@ -1076,7 +1155,7 @@ impl<'a> Expressions<'a> {
                 };
                 values.direct(Transformation, op, false)
             }
-            ExprNode::Cast { expr, dtype } => {
+            ExprNode::Cast { expr, dtype, .. } => {
                 let mut value = self.get(*expr).with_value_nullability();
                 value.outer_non_null = false;
                 let description = format!("cast to {dtype}");
@@ -1111,7 +1190,9 @@ impl<'a> Expressions<'a> {
                 )));
                 value
             }
-            ExprNode::Function { name, args, height } => match (name.as_str(), args.as_slice()) {
+            ExprNode::Function {
+                name, args, height, ..
+            } => match (name.as_str(), args.as_slice()) {
                 ("ListFunction.Length" | "ArrayFunction.Length", [expr]) => {
                     let receiver = self.get(*expr);
                     let mut length =
@@ -1178,15 +1259,30 @@ impl<'a> Expressions<'a> {
                 }
                 _ => {
                     let mut first = args.first().map(|&id| self.get(id)).unwrap_or_default();
-                    let list_order = if list_ignores_element_order(name) {
-                        first.list_order.clear();
+                    let list_order = if first.list_order.is_empty() {
                         Vec::new()
-                    } else if list_preserves_element_order_dependency(name) {
-                        std::mem::take(&mut first.list_order)
-                    } else if name == "ListFunction.Get" && !first.list_order.is_empty() {
-                        let nested = first.list_order.split_off(1);
+                    } else if list_ignores_element_order(name) {
+                        first.list_order.remove(0);
+                        let nested =
+                            if matches!(name.as_str(), "ListFunction.Sort" | "ListFunction.Unique")
+                            {
+                                std::iter::once(Rc::new(Provenance::default()))
+                                    .chain(first.list_order.iter().cloned())
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
                         first = first.observe_list_order();
                         nested
+                    } else if list_preserves_element_order_dependency(name) {
+                        std::mem::take(&mut first.list_order)
+                    } else if matches!(
+                        name.as_str(),
+                        "ListFunction.Get" | "ListFunction.First" | "ListFunction.Last"
+                    ) {
+                        let outer = first.list_order.remove(0);
+                        first.with_value_control(outer.as_ref().clone());
+                        std::mem::take(&mut first.list_order)
                     } else {
                         first = first.observe_list_order();
                         Vec::new()
@@ -1274,7 +1370,9 @@ impl<'a> Expressions<'a> {
             {
                 let operand = self.get(args[0]);
                 if operand.outer_non_null {
-                    Provenance::default().with_non_null_outer()
+                    let mut value = Provenance::default().with_non_null_outer();
+                    value.inferred = operand.inferred;
+                    value
                 } else {
                     let values =
                         operand
@@ -1423,7 +1521,7 @@ impl<'a> Expressions<'a> {
                 if *rolling {
                     value.outer_non_null = false;
                 }
-                let partition = self.window_keys(partition_by, "window partition", true)?;
+                let partition = self.window_partitions(partition_by)?;
                 let height = &self.window_heights[&(id, self.nonempty_group)];
                 let inferred_mapping = *join_mapping && *explode_mapping;
                 let produces_list =
@@ -1435,8 +1533,11 @@ impl<'a> Expressions<'a> {
                         && !rolling
                         && height.preserves_input_height()
                         && !self.permutation_equivariant([*function])?);
-                let ordered_values = !order_by.is_empty() && (produces_list || body_uses_order);
-                let ordering = self.window_keys(order_by, "window ordering", ordered_values)?;
+                let ordered_values = !order_by.is_empty()
+                    && (produces_list
+                        || body_uses_order
+                        || (*explode_mapping && !height.is_fixed()));
+                let ordering = self.window_order(order_by, ordered_values)?;
                 let alignment = self.paired_control(
                     std::iter::once(*function)
                         .chain(partition_by.iter().copied())
@@ -1512,7 +1613,12 @@ impl<'a> Expressions<'a> {
                             .into_iter()
                             .chain(body_uses_order.then_some(ordering)),
                     );
-                    value.with_non_null_outer().with_control(&content)
+                    // The display fallback can represent a window that returns the
+                    // original nullable list instead of wrapping it in a new list.
+                    if !inferred_mapping {
+                        value = value.with_non_null_outer();
+                    }
+                    value.with_control(&content)
                 } else {
                     value.with_control(&Provenance::merge([partition, ordering, alignment]))
                 };
@@ -1562,12 +1668,9 @@ impl<'a> Expressions<'a> {
                         {
                             self.stable_sort_epoch(id, by, options, &scope)?
                         }
-                        _ => id,
+                        _ => OrderEpoch::ExprSort(self.node, id, self.nonempty_group),
                     };
-                    scope.epochs.insert(
-                        OrderEpoch::ExprSort(self.node, epoch, self.nonempty_group),
-                        order.clone(),
-                    );
+                    scope.epochs.insert(epoch, order.clone());
                     scope.add_ordering(order.clone());
                     rows = Some(Rc::new(scope));
                     if !by.is_empty() {
@@ -1645,14 +1748,13 @@ impl<'a> Expressions<'a> {
                 description,
                 referenced_columns,
             } => {
-                let parts = referenced_columns
-                    .iter()
-                    .map(|name| column(self.columns, self.node, name).cloned())
-                    .collect::<Result<Vec<_>, _>>()?;
-                let mut value = Provenance::merge(
-                    parts.into_iter().map(Provenance::into_list_value),
-                )
-                .direct(Transformation, &format!("inferred: {description}"), false);
+                let mut value = self.opaque_inputs(referenced_columns)?.direct(
+                    Transformation,
+                    &format!("inferred: {description}"),
+                    false,
+                );
+                value.outer_non_null = false;
+                value.outer_nulls = Some(Rc::new(value.value_paths()));
                 value.inferred = true;
                 value
             }
