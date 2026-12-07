@@ -58,7 +58,8 @@ impl SortDomain {
 enum OrderEpoch {
     FrameSort(NodeId),
     ExprPermutation(NodeId, ExprId, bool),
-    IndependentSeries(NodeId, ExprId, bool),
+    IndependentSeries,
+    GeneratedSeries(NodeId, ExprId, bool),
     StableExprSort(usize),
     Reversed(ReverseDomain, Rc<expr::SortScope>),
     ExplodedWindow(Rc<ExplodedWindowPermutation>),
@@ -71,12 +72,12 @@ enum OrderEpoch {
 }
 
 impl OrderEpoch {
-    fn is_independent_series(&self) -> bool {
+    fn is_generated_series(&self) -> bool {
         match self {
-            Self::IndependentSeries(..) => true,
+            Self::GeneratedSeries(..) => true,
             Self::CartesianSide(_, _, epoch)
             | Self::JoinRight(_, epoch)
-            | Self::UnionArms(_, _, epoch) => epoch.is_independent_series(),
+            | Self::UnionArms(_, _, epoch) => epoch.is_generated_series(),
             _ => false,
         }
     }
@@ -308,14 +309,6 @@ impl RowSources {
             }
         }
         let mut orders = Vec::new();
-        // A globally sorted series has its own sequence. Pairing it against
-        // frame-relative values can observe how those values were ordered.
-        if epochs
-            .iter()
-            .any(|(epoch, (_, seen))| *seen < rows.len() && epoch.is_independent_series())
-        {
-            orders.extend(rows.iter().map(|scope| scope.ordering.clone()));
-        }
         for branches in branches.into_values().filter(|branches| branches.len() > 1) {
             for (&index, scopes) in &branches {
                 for &(scope, order) in scopes {
@@ -911,6 +904,7 @@ impl Analyzer<'_> {
                         ..NodeLineage::default()
                     }
                 };
+                let mut sibling_height = None;
                 if matches!(node, Select { .. }) {
                     let height =
                         expressions.projection_height(exprs.iter().map(|expr| expr.expr))?;
@@ -918,6 +912,14 @@ impl Analyzer<'_> {
                         .dataset_lineage
                         .extend(height.effects.all().dependencies());
                     value.rows = height.rows(&upstream.rows);
+                    let presence = Provenance::merge([
+                        height.effects.presence.clone(),
+                        height.value_controls.clone(),
+                    ]);
+                    let multiplicity = height.effects.multiplicity.clone();
+                    if !presence.is_empty() || !multiplicity.is_empty() {
+                        sibling_height = Some((presence, multiplicity));
+                    }
                     if !height.effects.ordering.is_empty() {
                         value.rows.record_position_order(id);
                     }
@@ -935,7 +937,7 @@ impl Analyzer<'_> {
                             }
                         }
                     }
-                    if anchors_frame {
+                    if anchors_frame && sibling_height.is_none() {
                         value.sort_domain = upstream.sort_domain.clone();
                     } else {
                         value.rows.reverse_domain = ReverseDomain::Frame(id);
@@ -959,7 +961,17 @@ impl Analyzer<'_> {
                                 .bindings
                                 .insert(expr.output_name.clone(), binding);
                         }
-                        if let Some(rows) = expressions.projected_rows(expr.expr)? {
+                        if let Some(mut rows) = expressions.projected_rows(expr.expr)? {
+                            // A singleton operand can broadcast to a sibling's length.
+                            if let Some((presence, multiplicity)) = &sibling_height {
+                                if expressions
+                                    .projection_height([expr.expr])?
+                                    .preserves_input_height()
+                                {
+                                    rows.add_presence(presence.clone());
+                                    rows.add_multiplicity(multiplicity.clone());
+                                }
+                            }
                             value
                                 .rows
                                 .column_rows
@@ -1012,8 +1024,11 @@ impl Analyzer<'_> {
                 value
                     .rows
                     .position_epochs
-                    .insert(OrderEpoch::FrameSort(id), position_order);
+                    .insert(OrderEpoch::FramePosition(id), position_order);
                 value.rows.sort_order(&order, &key_scopes);
+                // A frame sort shifts existing operands together. A series
+                // generated later starts from the new positions instead.
+                value.rows.add_epoch(&OrderEpoch::FrameSort(id), &order);
                 value
             }
             PlanNode::GroupBy {
@@ -1031,6 +1046,10 @@ impl Analyzer<'_> {
                 let key_alignment = expressions
                     .paired_control(keys.iter().map(|key| key.expr), false)?
                     .indirect(GroupEffect, "group by key alignment");
+                let key_scopes = keys
+                    .iter()
+                    .map(|key| expressions.alignment_scope(key.expr))
+                    .collect::<Result<Vec<_>, _>>()?;
                 let drop_multiplicity = expressions.evaluated_elementwise()?;
                 let key_order = key_rows.as_ref().map(|rows| rows.ordering.clone());
                 let mut rows = upstream.rows.clone();
@@ -1049,14 +1068,30 @@ impl Analyzer<'_> {
                     &self.sort_interner,
                 );
                 expressions.set_nonempty_group(*kind != GroupKind::Rolling);
-                let aggs = expressions.named(aggs)?;
                 let key_deps = Provenance::merge(
                     key_values
                         .iter()
                         .map(|(_, value)| value.clone().into_list_value().without_row_order()),
                 );
+                let mut agg_values = expressions.named(aggs)?;
+                if *kind == GroupKind::Keys && key_scopes.iter().any(Option::is_some) {
+                    for (agg, (_, value)) in aggs.iter().zip(&mut agg_values) {
+                        let inputs = expressions.positional_group_inputs(agg.expr)?;
+                        if !inputs.is_empty() {
+                            let alignment = RowSources::paired_order(
+                                inputs.iter().chain(key_scopes.iter().flatten()),
+                            );
+                            value.with_value_control(
+                                Provenance::merge(
+                                    std::iter::once(key_deps.clone()).chain(alignment),
+                                )
+                                .indirect(GroupEffect, "group by positional input"),
+                            );
+                        }
+                    }
+                }
                 let mut value = NodeLineage {
-                    columns: key_values.into_iter().chain(aggs).collect(),
+                    columns: key_values.into_iter().chain(agg_values).collect(),
                     dataset_lineage: upstream.dataset_lineage.clone(),
                     rows,
                     ..NodeLineage::default()
@@ -1184,7 +1219,10 @@ impl Analyzer<'_> {
                         multiplicity: value.rows.multiplicity.clone(),
                         ..value.rows.positional_scope()
                     };
-                    rows.add_epoch(&OrderEpoch::FramePosition(id), &Provenance::default());
+                    rows.add_epoch(
+                        &OrderEpoch::GeneratedSeries(id, 0, false),
+                        &Provenance::default(),
+                    );
                     value.rows.column_rows.insert(name.clone(), Rc::new(rows));
                 } else if matches!(function, MapFunctionKind::Other { .. }) {
                     value.rows.column_rows.clear();

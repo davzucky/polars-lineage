@@ -5013,3 +5013,414 @@ fn scattered_windows_and_series_selections_preserve_pairing_dependencies() {
         ]
     );
 }
+
+#[test]
+fn positional_group_reductions_track_partition_membership() {
+    let columns = ["g", "w"];
+    let sum = |expr| ExprNode::Agg {
+        name: "sum".into(),
+        args: vec![expr],
+    };
+    let mut graph = plan(
+        [
+            memory(0, &columns),
+            PlanNode::Sort {
+                input: 0,
+                by: vec![named("w", 1)],
+                schema: schema(&columns),
+            },
+            PlanNode::HStack {
+                input: 1,
+                exprs: vec![named("z", 2)],
+                schema: schema(&["g", "w", "z"]),
+            },
+            PlanNode::Select {
+                input: 2,
+                exprs: vec![named("out", 5)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("g"),
+            col("w"),
+            ExprNode::Literal {
+                value: "[2, 4, 8]".into(),
+                dtype: "Int64".into(),
+                is_series: true,
+                non_null: true,
+            },
+            col("z"),
+            sum(3),
+            ExprNode::Window {
+                function: 4,
+                partition_by: vec![0],
+                order_by: vec![],
+                order_options: None,
+                explode_mapping: false,
+                join_mapping: false,
+                rolling: false,
+            },
+            literal(),
+            ExprNode::Len,
+            ExprNode::Function {
+                name: "RangeFunction.IntRange".into(),
+                args: vec![7],
+                height: FunctionHeight::Generating,
+                options: Some("1".into()),
+            },
+        ],
+    );
+    let window = graph.nodes[&3].clone();
+    for (arg, expected) in [
+        (3, &["g", "w"][..]),
+        (6, &[][..]),
+        (8, &["*", "g", "w"][..]),
+    ] {
+        graph.exprs.insert(4, sum(arg));
+        graph.nodes.insert(3, window.clone());
+        assert_output_fields(&graph, expected);
+        graph.nodes.insert(
+            3,
+            PlanNode::GroupBy {
+                input: 2,
+                kind: GroupKind::Keys,
+                maintain_order: true,
+                keys: vec![named("g", 0)],
+                aggs: vec![named("out", 4)],
+                schema: schema(&["g", "out"]),
+            },
+        );
+        assert_output_fields(&graph, expected);
+    }
+}
+
+#[test]
+fn scoped_projected_column_counts_sibling_expansion() {
+    let graph = plan(
+        [
+            memory(0, &["x", "n"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("v", 1), named("r", 5)],
+                schema: schema(&["v", "r"]),
+            },
+            PlanNode::Select {
+                input: 1,
+                exprs: vec![named("out", 7), named("witness", 9)],
+                schema: schema(&["out", "witness"]),
+            },
+        ],
+        [
+            col("x"),
+            ExprNode::Function {
+                name: "reverse".into(),
+                args: vec![0],
+                height: FunctionHeight::Preserving,
+                options: None,
+            },
+            col("n"),
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![2],
+            },
+            literal(),
+            ExprNode::Function {
+                name: "repeat".into(),
+                args: vec![4, 3],
+                height: FunctionHeight::Generating,
+                options: None,
+            },
+            col("v"),
+            ExprNode::Agg {
+                name: "len".into(),
+                args: vec![6],
+            },
+            col("r"),
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![8],
+            },
+        ],
+    );
+    assert_output_fields(&graph, &["*", "n"]);
+}
+
+#[test]
+fn frame_sorts_preserve_existing_pairs_and_create_new_positions() {
+    let cols = ["x", "y", "k", "w"];
+    let extended = schema(&["x", "y", "k", "w", "s"]);
+    let product = |right| ExprNode::BinaryExpr {
+        left: 5,
+        op: "Operator.Multiply".into(),
+        right,
+    };
+    let mut graph = plan(
+        [
+            memory(0, &cols),
+            PlanNode::Sort {
+                input: 0,
+                by: vec![named("k", 2)],
+                schema: schema(&cols),
+            },
+            PlanNode::HStack {
+                input: 0,
+                exprs: vec![named("s", 4)],
+                schema: extended.clone(),
+            },
+            PlanNode::Sort {
+                input: 2,
+                by: vec![named("w", 3)],
+                schema: extended,
+            },
+            PlanNode::Select {
+                input: 3,
+                exprs: vec![named("out", 9)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("k"),
+            col("w"),
+            ExprNode::Sort { expr: 0 },
+            col("s"),
+            ExprNode::Len,
+            ExprNode::Function {
+                name: "RangeFunction.IntRange".into(),
+                args: vec![6],
+                height: FunctionHeight::Generating,
+                options: Some("1".into()),
+            },
+            product(1),
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![8],
+            },
+        ],
+    );
+    assert_output_fields(&graph, &["x", "y"]);
+    let PlanNode::HStack { input, .. } = graph.nodes.get_mut(&2).unwrap() else {
+        unreachable!()
+    };
+    *input = 1;
+    assert_output_fields(&graph, &["k", "x", "y"]);
+    let PlanNode::HStack { input, .. } = graph.nodes.get_mut(&2).unwrap() else {
+        unreachable!()
+    };
+    *input = 0;
+    graph.exprs.insert(8, product(7));
+    assert_output_fields(&graph, &["*", "w", "x"]);
+}
+
+#[test]
+fn window_mapping_preserves_or_observes_body_permutations() {
+    let cols = ["x", "y", "g", "w"];
+    let window = |function, key, ordered: bool, explode_mapping, join_mapping| ExprNode::Window {
+        function,
+        partition_by: vec![key],
+        order_by: if ordered { vec![3] } else { vec![] },
+        order_options: ordered.then_some(WindowOrderOptions::default()),
+        explode_mapping,
+        join_mapping,
+        rolling: false,
+    };
+    let sort_by = |expr| ExprNode::SortBy {
+        expr,
+        by: vec![3],
+        stable: Some(StableSortOptions {
+            descending: vec![false],
+            nulls_last: vec![false],
+        }),
+    };
+    let function = |name: &str, expr| ExprNode::Function {
+        name: name.into(),
+        args: vec![expr],
+        height: FunctionHeight::Preserving,
+        options: None,
+    };
+    let product = |left, right| ExprNode::BinaryExpr {
+        left,
+        op: "Operator.Multiply".into(),
+        right,
+    };
+    let sum = |expr| ExprNode::Agg {
+        name: "sum".into(),
+        args: vec![expr],
+    };
+    let mut graph = plan(
+        [
+            memory(0, &cols),
+            PlanNode::Sort {
+                input: 0,
+                by: vec![named("w", 3)],
+                schema: schema(&cols),
+            },
+            PlanNode::HStack {
+                input: 1,
+                exprs: vec![named("rx", 21)],
+                schema: schema(&["x", "y", "g", "w", "rx"]),
+            },
+            PlanNode::Select {
+                input: 1,
+                exprs: vec![named("out", 20)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("g"),
+            col("w"),
+            sort_by(0),
+            sort_by(1),
+            window(4, 2, false, false, false),
+            window(5, 2, false, false, false),
+            ExprNode::Sort { expr: 0 },
+            ExprNode::Sort { expr: 1 },
+            literal(),
+            ExprNode::BinaryExpr {
+                left: 8,
+                op: "Operator.Plus".into(),
+                right: 10,
+            },
+            window(11, 2, false, false, false),
+            window(9, 2, false, false, false),
+            function("BooleanFunction.IsUnique", 1),
+            function("BooleanFunction.IsFirstDistinct", 1),
+            window(14, 2, true, false, false),
+            window(15, 2, true, false, false),
+            window(14, 2, true, false, true),
+            product(6, 7),
+            sum(19),
+            function("reverse", 0),
+            col("rx"),
+            function("reverse", 22),
+            product(23, 0),
+            sum(24),
+            ExprNode::Len,
+            sum(0),
+            window(14, 2, true, true, false),
+            ExprNode::Function {
+                name: "ListFunction.First".into(),
+                args: vec![18],
+                height: FunctionHeight::Elementwise,
+                options: None,
+            },
+        ],
+    );
+    for (left, right, expected) in [
+        (6, 7, &["g", "x", "y"][..]),
+        (1, 6, &["g", "w", "x", "y"][..]),
+        (12, 13, &["g", "x", "y"][..]),
+        (0, 16, &["g", "x", "y"][..]),
+        (0, 17, &["g", "w", "x", "y"][..]),
+    ] {
+        graph.exprs.insert(19, product(left, right));
+        assert_output_fields(&graph, expected);
+    }
+    for output in [28, 29] {
+        graph.exprs.insert(
+            20,
+            ExprNode::Alias {
+                expr: output,
+                name: "out".into(),
+            },
+        );
+        let result = analyze(&graph).unwrap();
+        assert!(deps(&result, "out").iter().any(|dep| dep.field == "w"));
+    }
+    let PlanNode::Select { input, .. } = graph.nodes.get_mut(&3).unwrap() else {
+        unreachable!()
+    };
+    *input = 2;
+    for (key, expected) in [(10, &["x"][..]), (26, &["*", "x"][..]), (27, &["x"][..])] {
+        graph.exprs.insert(20, window(25, key, false, false, false));
+        assert_output_fields(&graph, expected);
+    }
+}
+
+#[test]
+fn literal_list_bodies_distinguish_broadcasts_from_fixed_outer_height() {
+    let mut columns = schema(&["x"]);
+    columns[0].dtype = "List(Int64)".into();
+    let list_agg = |input, function| ExprNode::ListAgg { input, function };
+    let range = |end| ExprNode::Function {
+        name: "RangeFunction.IntRange".into(),
+        args: vec![1, end],
+        height: FunctionHeight::Generating,
+        options: None,
+    };
+    let mut graph = plan(
+        [
+            PlanNode::DataFrameScan {
+                scan_id: 0,
+                schema: columns,
+                projection: None,
+                selection: None,
+            },
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("v", 10)],
+                schema: schema(&["v"]),
+            },
+            PlanNode::Select {
+                input: 1,
+                exprs: vec![named("out", 8)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            literal(),
+            ExprNode::Window {
+                function: 1,
+                partition_by: vec![1],
+                order_by: vec![],
+                order_options: None,
+                explode_mapping: false,
+                join_mapping: false,
+                rolling: false,
+            },
+            ExprNode::Literal {
+                value: "[1, 2]".into(),
+                dtype: "List(Int64)".into(),
+                is_series: false,
+                non_null: true,
+            },
+            ExprNode::Element,
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![4],
+            },
+            list_agg(3, 5),
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![6],
+            },
+            ExprNode::Len,
+            range(1),
+            list_agg(0, 2),
+            range(8),
+        ],
+    );
+    for (body, expected) in [
+        (2, &["*"][..]),
+        (7, &["*"][..]),
+        (6, &["*", "x"][..]),
+        (9, &["*"][..]),
+        (11, &["*", "x"][..]),
+    ] {
+        graph.exprs.insert(10, list_agg(0, body));
+        assert_output_fields(&graph, expected);
+    }
+}
+
+fn assert_output_fields(graph: &PlanGraph, expected: &[&str]) {
+    let result = analyze(graph).unwrap();
+    let fields: Vec<_> = deps(&result, "out")
+        .iter()
+        .map(|dep| dep.field.as_str())
+        .collect();
+    assert_eq!(fields, expected);
+}

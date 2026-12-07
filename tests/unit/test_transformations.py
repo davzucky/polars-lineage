@@ -6826,3 +6826,160 @@ def test_frame_height_select_keeps_singleton_expansion_dependencies(validate_eve
         query = projected.select(out=pl.len())
         assert query.collect(optimizations=pl.QueryOptFlags.none()).item() == n
         assert _round20_refs(query, validate_event) == {"A.*", "A.x"}
+
+
+@pytest.mark.parametrize(
+    ("groups", "w", "expected"),
+    [
+        ([0, 0, 1], [0, 1, 2], [6, 6, 8]),
+        ([0, 1, 0], [0, 1, 2], [10, 4, 10]),
+        ([0, 0, 1], [2, 0, 1], [10, 4, 10]),
+    ],
+)
+def test_grouped_reduction_over_positional_values(
+    groups: list[int], w: list[int], expected: list[int], validate_event: Any
+) -> None:
+    frame = _round20_source("A", g=groups, w=w).sort("w")
+    projected = frame.with_columns(z=pl.lit(pl.Series([2, 4, 8])))
+    window = projected.select(out=pl.col("z").sum().over("g"))
+    grouped = projected.group_by("g", maintain_order=True).agg(out=pl.col("z").sum())
+    assert window.collect(optimizations=pl.QueryOptFlags.none())["out"].to_list() == expected
+    assert grouped.collect()["out"].to_list() == list(dict.fromkeys(expected))
+    for query in (window, grouped):
+        assert _round20_refs(query, validate_event) == {"A.g", "A.w"}
+    for query in (
+        frame.select(out=pl.int_range(pl.len()).sum().over("g")),
+        frame.with_row_index("z").group_by("g").agg(out=pl.col("z").sum()),
+    ):
+        assert _round20_refs(query, validate_event) == {"A.*", "A.g", "A.w"}
+    for query in (
+        frame.select(out=pl.lit(2).sum().over("g")),
+        frame.group_by("g").agg(out=pl.lit(2).sum()),
+    ):
+        assert _round20_refs(query, validate_event) == set()
+
+
+def test_projected_column_length_tracks_sibling_expansion(validate_event: Any) -> None:
+    for n in (2, 3):
+        frame = _round20_source("A", x=[3], n=[n])
+        projected = frame.select(v=pl.col("x").reverse(), r=pl.repeat(0, pl.col("n").sum()))
+        query = projected.select(out=pl.col("v").len(), witness=pl.col("r").sum())
+        assert query.collect().row(0) == (n, 0)
+        assert _round20_refs(query, validate_event) == {"A.*", "A.n"}
+
+
+@pytest.mark.parametrize("w", [[0, 1, 2, 3], [3, 2, 0, 1]])
+def test_shared_frame_sort_preserves_prior_column_pairing(
+    w: list[int], validate_event: Any
+) -> None:
+    x, y, s = map(pl.col, ("x", "y", "s"))
+    frame = _round20_source("A", x=[1, 2, 5, 10], y=[3, 1, 7, 2], k=[3, 2, 0, 1], w=w)
+    staged = frame.with_columns(s=x.sort()).sort("w")
+    common = staged.select(out=(s * y).sum())
+    assert common.collect().item() == 60
+    assert _round20_refs(common, validate_event) == {"A.x", "A.y"}
+
+    earlier = frame.sort("k").with_columns(s=x.sort()).sort("w").select(out=(s * y).sum())
+    assert earlier.collect().item() == 46
+    assert _round20_refs(earlier, validate_event) == {"A.k", "A.x", "A.y"}
+    new_positions = staged.select(out=(s * pl.int_range(pl.len())).sum())
+    assert _round20_refs(new_positions, validate_event) == {"A.*", "A.w", "A.x"}
+
+
+@pytest.mark.parametrize("w", [[0, 1, 2, 3], [3, 2, 0, 1]])
+def test_window_scatter_pairing_uses_analyzed_permutation(
+    w: list[int], validate_event: Any
+) -> None:
+    x, y = map(pl.col, ("x", "y"))
+    source = _round20_source("A", x=[1, 2, 5, 10], y=[3, 1, 7, 2], g=[0, 0, 1, 1], w=w)
+    sx = x.sort_by("w", maintain_order=True).over("g")
+    sy = y.sort_by("w", maintain_order=True).over("g")
+    for query, value in [
+        (source.select(out=(sx * sy).sum()), 60),
+        (source.sort("w").select(out=((x.sort() + 1).over("g") * y.sort().over("g")).sum()), 100),
+    ]:
+        assert query.collect().item() == value
+        assert _round20_refs(query, validate_event) == {"A.g", "A.x", "A.y"}
+    unpaired = source.select(out=(y * x.sort_by("w").over("g")).sum())
+    assert _round20_refs(unpaired, validate_event) == {"A.g", "A.w", "A.x", "A.y"}
+
+
+@pytest.mark.parametrize(
+    ("w", "first_distinct"),
+    [([0, 1, 2, 3], 16), ([3, 2, 0, 1], 17), ([3, 2, 1, 0], 17)],
+)
+def test_ordered_group_to_rows_undoes_order_for_equivariant_bodies(
+    w: list[int], first_distinct: int, validate_event: Any
+) -> None:
+    x, y = map(pl.col, ("x", "y"))
+    frame = _round20_source("A", x=[1, 2, 5, 10], y=[2, 2, 1, 2], g=[0, 0, 1, 1], w=w)
+    for body, total, refs in [
+        (y.is_unique(), 15, {"A.g", "A.x", "A.y"}),
+        (y.is_duplicated(), 3, {"A.g", "A.x", "A.y"}),
+        (y + 1, 49, {"A.g", "A.x", "A.y"}),
+        (y.is_first_distinct(), first_distinct, {"A.g", "A.w", "A.x", "A.y"}),
+    ]:
+        query = frame.select(out=(x * body.over("g", order_by="w")).sum())
+        assert query.collect().item() == total
+        assert _round20_refs(query, validate_event) == refs
+
+
+@pytest.mark.parametrize(
+    ("w", "ordered"),
+    [([0, 1, 2], [False, False, True]), ([2, 1, 0], [True, False, False])],
+)
+def test_ordered_join_and_explode_windows_keep_equivariant_body_order(
+    w: list[int], ordered: list[bool], validate_event: Any
+) -> None:
+    frame = _round20_source("A", y=[2, 2, 1], g=[0, 0, 0], w=w)
+    mask = pl.col("y").is_unique()
+    joined = frame.select(out=mask.over("g", order_by="w", mapping_strategy="join").list.first())
+    exploded = frame.select(out=mask.over("g", order_by="w", mapping_strategy="explode"))
+    assert joined.collect()["out"].to_list() == [ordered[0]] * 3
+    assert exploded.collect()["out"].to_list() == ordered
+    assert _round20_refs(joined, validate_event) == {"A.*", "A.g", "A.w", "A.y"}
+    assert _round20_refs(exploded, validate_event) == {"A.g", "A.w", "A.y"}
+
+
+@pytest.mark.parametrize(
+    ("key", "refs"),
+    [
+        (pl.len(), {"A.*", "A.x"}),
+        (pl.col("x").sum(), {"A.x"}),
+        (pl.lit(0), {"A.x"}),
+        (pl.lit(0).first(), {"A.x"}),
+    ],
+    ids=["len", "sum", "literal", "first"],
+)
+def test_scalar_window_partition_preserves_reverse_alignment(
+    key: pl.Expr, refs: set[str], validate_event: Any
+) -> None:
+    x = pl.col("x")
+    for w in ([0, 1, 2, 3], [3, 2, 0, 1]):
+        frame = _round20_source("A", x=[1, 2, 5, 10], w=w).sort("w").with_columns(rx=x.reverse())
+        query = frame.select(out=(pl.col("rx").reverse() * x).sum().over(key))
+        assert query.collect()["out"].to_list() == [130] * 4
+        assert _round20_refs(query, validate_event) == refs
+
+
+@pytest.mark.parametrize(
+    ("body", "expected", "refs"),
+    [
+        (pl.lit(1).over(pl.lit(0)), [2, 2, 2], {"A.*"}),
+        (pl.lit([1, 2]).list.agg(pl.element().sum()).sum(), [2, 2, 2], {"A.*"}),
+        (pl.lit([1, 2]).list.agg(pl.element().sum()), [3, 6, 1], {"A.*", "A.x"}),
+        (pl.int_range(0, 2), [2, 2, 2], {"A.*"}),
+        (pl.int_range(0, pl.len()), [2, 2, 2], {"A.*", "A.x"}),
+    ],
+    ids=["window", "nested-reduction", "nested-broadcast", "fixed-range", "element-range"],
+)
+def test_list_aggregation_height_with_literal_and_generated_bodies(
+    body: pl.Expr, expected: list[int], refs: set[str], validate_event: Any
+) -> None:
+    for lists, size in zip(
+        ([[1, 2], [3]], [[1, 2, 3], [4, 5, 6]], [[], None]), expected, strict=True
+    ):
+        frame = _round20_source("A", x=pl.Series(lists, dtype=pl.List(pl.Int64)))
+        query = frame.select(v=pl.col("x").list.agg(body)).select(out=pl.len())
+        assert query.collect(optimizations=pl.QueryOptFlags.none()).item() == size
+        assert _round20_refs(query, validate_event) == refs

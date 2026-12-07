@@ -118,6 +118,7 @@ struct WindowBody {
     has_known_permutation: bool,
     row_local: bool,
     alignment: Option<RowSources>,
+    positional_inputs: Vec<RowSources>,
     scatter_order: Option<ScatterOrder>,
 }
 
@@ -187,8 +188,9 @@ pub(super) struct ExplodedWindowPermutation {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum ScatterOrder {
-    Reversed(SortScope),
+    Reversed(Rc<SortScope>),
     Positional,
+    StableSort(usize),
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -735,14 +737,34 @@ impl<'a> Expressions<'a> {
                     is_series: true, ..
                 }
                 | Function {
-                    height:
-                        FunctionHeight::Preserving
-                        | FunctionHeight::Changing
-                        | FunctionHeight::Generating,
+                    height: FunctionHeight::Preserving | FunctionHeight::Changing,
                     ..
                 } => {
                     anchored = true;
                     false
+                }
+                Function {
+                    name,
+                    args,
+                    height: FunctionHeight::Generating,
+                    ..
+                } if name != "RangeFunction.IntRange" || self.frame_independent(args, false)? => {
+                    anchored = true;
+                    false
+                }
+                Window {
+                    function,
+                    partition_by,
+                    order_by,
+                    rolling: false,
+                    ..
+                } if order_by.is_empty()
+                    && self.frame_scalar_partition(partition_by)?
+                    && self.frame_independent(&[*function], false)? =>
+                {
+                    anchored = true;
+                    // Window descendants were evaluated in their own scope.
+                    continue;
                 }
                 Column(_) => return Ok(false),
                 _ if Self::is_elementwise(expr) => true,
@@ -798,16 +820,19 @@ impl<'a> Expressions<'a> {
         let ordered_rows = ordered
             .then(|| self.ordered_body_rows(function, &height))
             .transpose()?;
+        let alignment = self.projected_rows(function)?;
+        let scatter_order = if !ordered && height.preserves_input_height() {
+            self.scatter_order(alignment.as_ref())
+        } else {
+            None
+        };
         Ok(WindowBody {
             uses_order: height.order_sensitive || self.uses_row_order(function)?,
             has_known_permutation: self.window_body_has_known_permutation(function)?,
             row_local: self.window_body_is_row_local(function)?,
-            alignment: self.projected_rows(function)?,
-            scatter_order: if !ordered && height.preserves_input_height() {
-                self.scatter_order(function)?
-            } else {
-                None
-            },
+            alignment,
+            positional_inputs: self.positional_group_inputs(function)?,
+            scatter_order,
             ordered_rows,
             height,
             value: self.get(function),
@@ -1156,7 +1181,8 @@ impl<'a> Expressions<'a> {
                     _ => {}
                 }
             }
-            if !Self::is_elementwise(expr)
+            if !(Self::is_elementwise(expr)
+                || matches!(expr, ExprNode::Function { name, .. } if is_equivariant_uniqueness(name)))
                 || matches!(
                     expr,
                     ExprNode::Literal {
@@ -1491,14 +1517,14 @@ impl<'a> Expressions<'a> {
         Ok(matches!(end, ExprNode::Len))
     }
 
-    fn constant_partition(&self, keys: &[ExprId]) -> Result<bool, LineageError> {
+    fn frame_scalar_partition(&self, keys: &[ExprId]) -> Result<bool, LineageError> {
         for &key in keys {
             let height = self.projection_height([key])?;
             if !height.is_fixed() || height.has_series_literal {
                 return Ok(false);
             }
         }
-        self.frame_independent(keys, false)
+        Ok(true)
     }
 
     fn list_ignores_element_order(&self, name: &str, args: &[ExprId]) -> bool {
@@ -1562,22 +1588,60 @@ impl<'a> Expressions<'a> {
         Ok(true)
     }
 
-    fn scatter_order(&self, function: ExprId) -> Result<Option<ScatterOrder>, LineageError> {
-        let body = self.unaliased(function)?;
-        if self.is_canonical_self_sort(body) {
-            return Ok(Some(ScatterOrder::Positional));
-        }
-        if let ExprNode::Function { name, args, .. } = body {
-            if let [receiver] = args.as_slice() {
-                if name == "reverse" && self.window_body_is_row_local(*receiver)? {
-                    let scope = self.alignment_scope(*receiver)?;
-                    return Ok(scope
-                        .as_ref()
-                        .map(|rows| ScatterOrder::Reversed(rows.into())));
+    fn scatter_order(&self, rows: Option<&RowSources>) -> Option<ScatterOrder> {
+        let mut local_epochs = rows?
+            .epochs
+            .keys()
+            .filter(|epoch| !self.row_sources.epochs.contains_key(*epoch));
+        let order = match local_epochs.next()? {
+            OrderEpoch::IndependentSeries => ScatterOrder::Positional,
+            OrderEpoch::StableExprSort(sort) => ScatterOrder::StableSort(*sort),
+            OrderEpoch::Reversed(domain, scope) if *domain == self.row_sources.reverse_domain => {
+                // A reversal may act on a staged permutation. The base scope
+                // is part of its signature, including those earlier epochs.
+                return Some(ScatterOrder::Reversed(Rc::clone(scope)));
+            }
+            _ => return None,
+        };
+        local_epochs.next().is_none().then_some(order)
+    }
+
+    pub(super) fn positional_group_inputs(
+        &self,
+        root: ExprId,
+    ) -> Result<Vec<RowSources>, LineageError> {
+        let mut pending = vec![(root, false)];
+        let mut visited = BTreeSet::new();
+        let mut inputs = Vec::new();
+        while let Some((id, reduced)) = pending.pop() {
+            if !visited.insert((id, reduced)) {
+                continue;
+            }
+            match self.expression(id)? {
+                ExprNode::Column(_) | ExprNode::StructField { .. } => {
+                    if let (Some(rows), _) = self.inherited_scope(id)? {
+                        if rows.epochs.keys().any(OrderEpoch::is_generated_series) {
+                            inputs.push(rows.as_ref().clone());
+                        }
+                        continue;
+                    }
+                    pending.extend(self.children(id)?.into_iter().map(|child| (child, reduced)));
                 }
+                ExprNode::Agg { args, .. } => pending.extend(args.iter().map(|&arg| (arg, true))),
+                ExprNode::Function {
+                    height: FunctionHeight::Generating,
+                    ..
+                } if reduced => {
+                    if let Some(rows) = self.permutation_rows.get(&(id, self.nonempty_group)) {
+                        inputs.push(rows.as_ref().clone());
+                    }
+                }
+                ExprNode::ListAgg { input, .. } => pending.push((*input, reduced)),
+                ExprNode::Window { .. } => {}
+                _ => pending.extend(self.children(id)?.into_iter().map(|child| (child, reduced))),
             }
         }
-        Ok(None)
+        Ok(inputs)
     }
 
     pub fn has_positional_operand(&self, id: ExprId) -> Result<bool, LineageError> {
@@ -1880,10 +1944,20 @@ impl<'a> Expressions<'a> {
             unreachable!()
         };
         let mut rows = self.row_sources.as_ref().clone();
-        if !order_by.is_empty() || !self.constant_partition(partition_by)? {
+        if !order_by.is_empty() || !self.frame_scalar_partition(partition_by)? {
             rows.reverse_domain = ReverseDomain::Expression(self.node, id);
         }
-        if !self.has_ordered_window_scope(id)? {
+        let group_to_rows = matches!(
+            self.expression(id)?,
+            ExprNode::Window {
+                explode_mapping: false,
+                join_mapping: false,
+                ..
+            }
+        );
+        if !self.has_ordered_window_scope(id)?
+            || (group_to_rows && self.permutation_equivariant([function])?)
+        {
             return Ok(rows);
         }
         let alignment = self.paired_control(
@@ -2627,6 +2701,7 @@ impl<'a> Expressions<'a> {
                     has_known_permutation,
                     row_local,
                     alignment: body_rows,
+                    positional_inputs,
                     scatter_order,
                 } = body.expect("window body evaluated before its mapping");
                 if *rolling {
@@ -2649,6 +2724,9 @@ impl<'a> Expressions<'a> {
                         && height.preserves_input_height()
                         && !self.permutation_equivariant([*function])?);
                 let one_row_per_group = height.is_fixed() && !height.has_series_literal;
+                let scalar_partition = self.frame_scalar_partition(partition_by)?;
+                let scatters_in_input_order =
+                    !*rolling && !*explode_mapping && !*join_mapping && row_local;
                 let body_permutation = *explode_mapping
                     && !join_mapping
                     && !body_uses_order
@@ -2657,32 +2735,47 @@ impl<'a> Expressions<'a> {
                 // A scoped body reports ordering only where its operations observe it.
                 // List and explode mappings expose their output permutations separately.
                 let ordering = if *rolling
-                    || (!body_permutation
+                    || (!scatters_in_input_order
+                        && !body_permutation
                         && (inferred_mapping || (!one_row_per_group && !produces_list)))
                 {
                     self.window_order(order_by, true)?
                 } else {
                     Provenance::default()
                 };
-                let alignment = self.paired_control(
-                    std::iter::once(*function)
-                        .chain(partition_by.iter().copied())
-                        .chain(order_by.iter().copied().filter(|_| !ordering.is_empty())),
-                    true,
-                )?;
+                let mut alignment = Provenance::default();
+                if !scalar_partition || !ordering.is_empty() {
+                    alignment = self.paired_control(
+                        std::iter::once(*function)
+                            .chain(partition_by.iter().copied())
+                            .chain(order_by.iter().copied().filter(|_| !ordering.is_empty())),
+                        true,
+                    )?;
+                }
+                if !scalar_partition && !positional_inputs.is_empty() {
+                    let keys = partition_by
+                        .iter()
+                        .map(|&key| self.alignment_scope(key))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if let Some(order) = RowSources::paired_order(
+                        positional_inputs.iter().chain(keys.iter().flatten()),
+                    ) {
+                        alignment = alignment.with_control(&order);
+                    }
+                }
                 self.window_heights
                     .insert((id, self.nonempty_group), height);
                 let height = &self.window_heights[&(id, self.nonempty_group)];
                 if !rolling {
                     let keys = self.referenced_rows(partition_by.iter().copied())?;
                     let scatters_positions = !*join_mapping && !one_row_per_group && !row_local;
-                    if !explode_mapping
-                        && !join_mapping
-                        && row_local
-                        && !one_row_per_group
-                        && order_by.is_empty()
-                    {
-                        if let Some(rows) = body_rows {
+                    if scatters_in_input_order && !one_row_per_group {
+                        if let Some(mut rows) = body_rows {
+                            rows.epochs.remove(&OrderEpoch::ScopedInput(
+                                self.node,
+                                id,
+                                self.nonempty_group,
+                            ));
                             self.window_rows
                                 .insert((id, self.nonempty_group), Rc::new(rows));
                         }
@@ -2766,6 +2859,8 @@ impl<'a> Expressions<'a> {
                     && value.outer_non_null
                     && height.is_fixed()
                     && !height.has_series_literal
+                    && alignment.is_empty()
+                    && positional_inputs.is_empty()
                 {
                     return Ok(Rc::new(value));
                 }
@@ -2894,10 +2989,9 @@ impl<'a> Expressions<'a> {
                         // Equal scalar values have the same representation.
                         // The sorted sequence is independent of the receiver's order.
                         scope.epochs.clear();
-                        scope.epochs.insert(
-                            OrderEpoch::IndependentSeries(self.node, id, self.nonempty_group),
-                            order.clone(),
-                        );
+                        scope
+                            .epochs
+                            .insert(OrderEpoch::IndependentSeries, order.clone());
                         scope.ordering = order.clone();
                         values.clear_row_order();
                     } else {
@@ -3137,7 +3231,10 @@ impl<'a> Expressions<'a> {
                 multiplicity: height.multiplicity,
                 ..self.row_sources.positional_scope()
             };
-            rows.epochs.insert(epoch, Provenance::default());
+            rows.epochs.insert(
+                OrderEpoch::GeneratedSeries(self.node, id, self.nonempty_group),
+                Provenance::default(),
+            );
             self.permutation_rows
                 .insert((id, self.nonempty_group), Rc::new(rows));
             return Ok(());

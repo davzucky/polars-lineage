@@ -1370,6 +1370,15 @@ fn recover_builtin(
             is_series: true,
             non_null: false,
         }
+    } else if display.starts_with('[')
+        && serde_json::from_str::<Vec<serde_json::Value>>(display).is_ok()
+    {
+        ExprNode::Literal {
+            value: display.into(),
+            dtype: "List(Unknown)".into(),
+            is_series: false,
+            non_null: true,
+        }
     } else if is_display_scalar(display) {
         ExprNode::Literal {
             value: display.into(),
@@ -1435,6 +1444,21 @@ fn recover_builtin(
         };
 
         match (namespace, method, arguments) {
+            ("", "int_range", arguments) => {
+                let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                let [end] = parts.as_slice() else {
+                    return None;
+                };
+                if !rest.is_empty() {
+                    return None;
+                }
+                ExprNode::Function {
+                    name: "RangeFunction.IntRange".into(),
+                    args: vec![expr, recover_builtin(end, scope, nodes, depth + 1, false)?],
+                    height: FunctionHeight::Generating,
+                    options: None,
+                }
+            }
             ("", "cast" | "strict_cast", dtype) => ExprNode::Cast {
                 options: None,
                 expr,
