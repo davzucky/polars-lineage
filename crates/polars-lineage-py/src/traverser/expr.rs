@@ -634,7 +634,7 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                 } else {
                     known_len
                 },
-                non_null,
+                non_null: Some(non_null),
                 value: string(&value)?,
                 // Lists carry their width even when they are scalar literals.
                 dtype: if is_series || scalar_option(&value) || value.cast::<PyList>().is_ok() {
@@ -1464,7 +1464,7 @@ fn recover_builtin(
             dtype: String::new(),
             is_series: true,
             known_len: None,
-            non_null: false,
+            non_null: Some(false),
         }
     } else if let Ok(items) = serde_json::from_str::<Vec<Value>>(display) {
         ExprNode::Literal {
@@ -1472,7 +1472,7 @@ fn recover_builtin(
             dtype: "List(Unknown)".into(),
             is_series: false,
             known_len: Some(items.len()),
-            non_null: true,
+            non_null: Some(true),
         }
     } else if is_display_scalar(display) {
         ExprNode::Literal {
@@ -1480,7 +1480,7 @@ fn recover_builtin(
             dtype: displayed_literal_dtype(display).into(),
             is_series: false,
             known_len: None,
-            non_null: display.rsplit(": ").next() != Some("null"),
+            non_null: Some(display.rsplit(": ").next() != Some("null")),
         }
     } else {
         let mut nesting = 0usize;

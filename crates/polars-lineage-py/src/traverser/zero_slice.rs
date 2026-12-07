@@ -3,13 +3,12 @@
 use std::collections::BTreeMap;
 
 use pyo3::prelude::*;
-use serde_json::Value;
 
 use super::{
     attr, item,
     join_validation::{charge_dictionaries, charge_literal},
     kind,
-    plan_json::PlanWriter,
+    plan_json::{PlanWriter, ShapeNode},
     ExprId, NodeId, Walker,
 };
 
@@ -27,30 +26,35 @@ impl Walker<'_, '_> {
             return Ok(BTreeMap::new());
         }
         let py = self.nt.py();
+        // Folded slices hide their input from the visitor. The binary DSL
+        // keeps shared plans in tables, so its size and expanded work can be
+        // checked before the JSON serializer expands the hidden input.
+        let binary = Py::new(py, PlanWriter::for_shape_preflight(DSL_BYTE_BUDGET))?;
+        match self.serialize_plan("serialize_binary", binary.bind(py)) {
+            Ok(()) if binary.borrow(py).binary_fits_budget() => {}
+            // The binary table is incomplete when pickling is blocked. The
+            // bounded JSON stream can still recover siblings before the callback.
+            Err(error) if skips_pickling(&error) => {}
+            _ => return Ok(BTreeMap::new()),
+        }
         let writer = Py::new(py, PlanWriter::for_plan_shape(DSL_BYTE_BUDGET))?;
         let partial = match self.serialize_plan("serialize_json", writer.bind(py)) {
             Ok(()) => false,
-            Err(error)
-                if error
-                    .to_string()
-                    .contains("plan metadata recovery skips Python pickling") =>
-            {
-                true
-            }
+            Err(error) if skips_pickling(&error) => true,
             Err(_) => return Ok(BTreeMap::new()),
         };
         let writer = writer.borrow(py);
         let Some(dsl) = (if partial {
             writer.shape_prefix()
         } else {
-            writer.buffered_json()
+            writer.plan_shape()
         }) else {
             return Ok(BTreeMap::new());
         };
         let mut scans = BTreeMap::new();
-        let mut stack = vec![(self.root, Some(&dsl))];
+        let mut stack = vec![(self.root, Some(dsl.root()))];
         while let Some((id, dsl)) = stack.pop() {
-            let shape = dsl.and_then(plan_shape);
+            let shape = dsl.and_then(ShapeNode::variant);
             if let Some(("IR", body)) = shape {
                 stack.push((id, body.get("dsl")));
                 continue;
@@ -65,7 +69,11 @@ impl Walker<'_, '_> {
             let ir = kind(&node)?;
             let zero = shape.is_some_and(|(name, body)| {
                 (name == "Slice" && zero_slice(body))
-                    || (name == "SQL" && body["query"].as_str().is_some_and(sql_limit_zero))
+                    || (name == "SQL"
+                        && body
+                            .get("query")
+                            .and_then(ShapeNode::as_str)
+                            .is_some_and(sql_limit_zero))
             });
             if ir == "DataFrameScan" {
                 let origin = if zero {
@@ -89,7 +97,13 @@ impl Walker<'_, '_> {
                 stack.extend(ir_inputs.into_iter().map(|id| (id, None)));
                 continue;
             };
-            if name == "Join" && ir == "Filter" && !body["condition"]["NonEqui"].is_null() {
+            if name == "Join"
+                && ir == "Filter"
+                && body
+                    .get("condition")
+                    .and_then(|v| v.get("NonEqui"))
+                    .is_some_and(|v| !v.is_null())
+            {
                 let input: NodeId = attr(&node, "input")?;
                 self.nt.call_method1("set_node", (input,))?;
                 let join = self.nt.call_method0("view_current_node")?;
@@ -110,11 +124,15 @@ impl Walker<'_, '_> {
                 );
             let dsl_inputs = if consistent && !zero {
                 match name {
-                    "Join" | "MergeSorted" => vec![&body["input_left"], &body["input_right"]],
-                    "Union" | "HConcat" | "ExtContext" => {
-                        body["inputs"].as_array().into_iter().flatten().collect()
-                    }
-                    _ => body.get("input").into_iter().collect(),
+                    "Join" | "MergeSorted" => vec![body.get("input_left"), body.get("input_right")],
+                    "Union" | "HConcat" | "ExtContext" => body
+                        .get("inputs")
+                        .and_then(ShapeNode::items)
+                        .into_iter()
+                        .flatten()
+                        .map(Some)
+                        .collect(),
+                    _ => body.get("input").map(Some).into_iter().collect(),
                 }
             } else {
                 Vec::new()
@@ -124,10 +142,7 @@ impl Walker<'_, '_> {
                     && matches!(name, "Union" | "HConcat")
                     && dsl_inputs.len() < ir_inputs.len())
             {
-                let shapes = dsl_inputs
-                    .into_iter()
-                    .map(Some)
-                    .chain(std::iter::repeat(None));
+                let shapes = dsl_inputs.into_iter().chain(std::iter::repeat(None));
                 stack.extend(ir_inputs.into_iter().zip(shapes));
             } else {
                 // An unresolved branch must not invalidate positionally matched siblings.
@@ -224,19 +239,22 @@ impl Walker<'_, '_> {
     }
 }
 
-fn plan_shape(value: &Value) -> Option<(&str, &Value)> {
-    let fields = value.as_object()?;
-    let (name, body) = fields.iter().next()?;
-    (fields.len() == 1).then_some((name.as_str(), body))
+fn skips_pickling(error: &PyErr) -> bool {
+    error
+        .to_string()
+        .contains("plan metadata recovery skips Python pickling")
 }
 
-fn zero_slice(body: &Value) -> bool {
+fn zero_slice(body: ShapeNode<'_>) -> bool {
     // Polars 2.1 used flat length and offset fields. Polars 2.2
     // distinguishes positive and negative offsets in a tagged slice.
-    body["len"].as_u64() == Some(0)
-        || ["Positive", "Negative"]
-            .iter()
-            .any(|kind| body["slice"][kind]["len"].as_u64() == Some(0))
+    let zero = |node: ShapeNode<'_>| node.get("len").and_then(ShapeNode::as_u64) == Some(0);
+    zero(body)
+        || body.get("slice").is_some_and(|slice| {
+            ["Positive", "Negative"]
+                .iter()
+                .any(|kind| slice.get(kind).is_some_and(zero))
+        })
 }
 
 // Inspect only a top-level LIMIT clause on a simple SELECT. Quote contents
@@ -289,24 +307,26 @@ fn sql_limit_zero(query: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::plan_json::PlanShape;
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn empty_slice_requires_a_native_slice_length() {
-        assert!(zero_slice(&json!({"offset": 7, "len": 0})));
-        assert!(zero_slice(
-            &json!({"slice": {"Positive": {"offset": 9, "len": 0}}})
-        ));
-        assert!(zero_slice(
-            &json!({"slice": {"Negative": {"offset_from_end": 0, "len": 0}}})
-        ));
-        assert!(!zero_slice(
-            &json!({"slice": {"Positive": {"offset": 0, "len": 1}}})
-        ));
-        assert!(!zero_slice(
-            &json!({"slice": {"Positive": {"offset": 0, "len": "0"}}})
-        ));
+        for (json, expected) in [
+            (r#"{"offset":7,"len":0}"#, true),
+            (r#"{"slice":{"Positive":{"offset":9,"len":0}}}"#, true),
+            (
+                r#"{"slice":{"Negative":{"offset_from_end":0,"len":0}}}"#,
+                true,
+            ),
+            (r#"{"slice":{"Positive":{"offset":0,"len":1}}}"#, false),
+            (r#"{"slice":{"Positive":{"offset":0,"len":"0"}}}"#, false),
+        ] {
+            assert_eq!(
+                zero_slice(PlanShape::parse(json.as_bytes()).unwrap().root()),
+                expected
+            );
+        }
     }
 
     #[test]

@@ -1909,3 +1909,111 @@ fn only_the_preserved_outer_side_keeps_its_distinct_values() {
         }
     }
 }
+
+#[test]
+fn outer_join_distinct_reductions_follow_preserved_rows_through_projection() {
+    for (kind, name, dataset, other) in [
+        (JoinKind::Left, "x", "dataframe_0", "dataframe_1"),
+        (JoinKind::Right, "y", "dataframe_1", "dataframe_0"),
+        (JoinKind::Full, "x", "dataframe_0", "dataframe_1"),
+    ] {
+        let function = |name: &str, arg| ExprNode::Function {
+            name: name.into(),
+            args: vec![arg],
+            height: FunctionHeight::Preserving,
+            options: None,
+        };
+        let agg = |name: &str, arg| ExprNode::Agg {
+            name: name.into(),
+            args: vec![arg],
+        };
+        for (permutation, preserves) in [
+            (function("reverse", 1), true),
+            (
+                ExprNode::Sort {
+                    expr: 1,
+                    descending: false,
+                    nulls_last: Some(false),
+                },
+                true,
+            ),
+            (
+                ExprNode::SortBy {
+                    expr: 1,
+                    by: vec![0],
+                    stable: None,
+                },
+                true,
+            ),
+            (
+                ExprNode::Cast {
+                    expr: 1,
+                    dtype: "Int128".into(),
+                    options: Some(0),
+                },
+                true,
+            ),
+            (
+                ExprNode::Cast {
+                    expr: 1,
+                    dtype: "Int8".into(),
+                    options: Some(2),
+                },
+                false,
+            ),
+        ] {
+            let output = ["unique", "sum_flags", "max", "sum", "count", "any"];
+            let result = analyze(&plan(
+                [
+                    memory(0, &["id", "x"]),
+                    memory(1, &["id", "y"]),
+                    join(kind.clone(), Some(false), &["id", "x", "id_r", "y"]),
+                    PlanNode::Select {
+                        input: 2,
+                        exprs: vec![named("v", 2)],
+                        schema: schema(&["v"]),
+                    },
+                    PlanNode::Select {
+                        input: 3,
+                        exprs: output
+                            .iter()
+                            .zip(5..)
+                            .map(|(name, id)| named(name, id))
+                            .collect(),
+                        schema: schema(&output),
+                    },
+                ],
+                [
+                    col("id"),
+                    col(name),
+                    permutation,
+                    col("v"),
+                    function("BooleanFunction.IsFirstDistinct", 3),
+                    agg("n_unique", 3),
+                    agg("sum", 4),
+                    agg("max", 3),
+                    agg("sum", 3),
+                    agg("count", 3),
+                    agg("BooleanFunction.Any", 4),
+                ],
+            ))
+            .unwrap();
+            for field in output {
+                let actual = refs(deps(&result, field));
+                match (field, &kind, preserves) {
+                    ("any", JoinKind::Left | JoinKind::Right, _) => {
+                        assert_eq!(actual, [(dataset, "*")])
+                    }
+                    ("unique" | "sum_flags" | "max", JoinKind::Left | JoinKind::Right, true) => {
+                        assert_eq!(actual, [(dataset, name)], "{kind:?} {field}")
+                    }
+                    _ => {
+                        for key in [(dataset, "id"), (other, "id"), (other, "*")] {
+                            assert!(actual.contains(&key), "{kind:?} {field}: {actual:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

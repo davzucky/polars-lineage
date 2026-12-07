@@ -15,7 +15,7 @@ crate-type = ["cdylib"]
 [dependencies]
 polars-lineage-core = { path = "../polars-lineage-core" }
 pyo3 = { version = "0.28", features = ["abi3-py311"] }
-serde_json = { workspace = true, features = ["unbounded_depth"] }
+serde_json.workspace = true
 chrono.workspace = true
 url.workspace = true
 uuid.workspace = true

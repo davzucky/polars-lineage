@@ -294,44 +294,158 @@ fn local_uri_paths_match_raw_dataset_names() {
 
 #[test]
 fn legacy_boolean_literal_filters_preserve_true_rows() {
-    for (literal, live) in [("True", true), ("False", false), ("null", false)] {
-        for explicit in [None, Some(literal != "null")] {
-            let field = json!([{"name":"x","dtype":"Int64"}]);
-            let mut document = json!({
-                "root": 2,
-                "nodes": {
-                    "0": {"DataFrameScan": {"scan_id":0,"schema":field,"projection":null,"selection":null}},
-                    "1": {"Filter": {"input":0,"predicate":{"expr":0,"output_name":"p"},"schema":field}},
-                    "2": {"Select": {"input":1,"exprs":[{"expr":2,"output_name":"out"}],
-                        "schema":[{"name":"out","dtype":"Int64"}]}}
-                },
-                "exprs": {
-                    "0": {"Literal": {"value": literal, "dtype":"Boolean"}},
-                    "1": {"Column":"x"},
-                    "2": {"Agg":{"name":"sum","args":[1]}}
-                },
-                "source_tags":{}, "destination":null, "job":null
-            });
-            if let Some(non_null) = explicit {
-                document["exprs"]["0"]["Literal"]["non_null"] = json!(non_null);
-            }
-            let plan: PlanGraph = serde_json::from_value(document).unwrap();
-            let result = analyze(&plan).unwrap();
-            let canonical: serde_json::Value = serde_json::from_str(&to_json(&result)).unwrap();
-            let event = to_run_event(&result, &Default::default());
-            let deps = canonical["fields"]["out"]["input_fields"]
-                .as_array()
-                .unwrap();
-            let ol_deps = event["outputs"][0]["facets"]["columnLineage"]["fields"]["out"]
-                ["inputFields"]
-                .as_array()
-                .unwrap();
-            assert_eq!(deps.len(), usize::from(live), "{literal}, {explicit:?}");
-            assert_eq!(ol_deps.len(), deps.len());
-            if live {
-                assert_eq!(deps[0]["field"], "x");
-                assert_eq!(ol_deps[0]["field"], "x");
-            }
+    for (literal, explicit, live) in [
+        ("True", None, true),
+        ("False", None, false),
+        ("null", None, true),
+        ("null", Some(false), false),
+        ("True", Some(true), true),
+        ("False", Some(true), false),
+    ] {
+        let field = json!([{"name":"x","dtype":"Int64"}]);
+        let mut document = json!({
+            "root": 2,
+            "nodes": {
+                "0": {"DataFrameScan": {"scan_id":0,"schema":field,"projection":null,"selection":null}},
+                "1": {"Filter": {"input":0,"predicate":{"expr":0,"output_name":"p"},"schema":field}},
+                "2": {"Select": {"input":1,"exprs":[{"expr":2,"output_name":"out"}],
+                    "schema":[{"name":"out","dtype":"Int64"}]}}
+            },
+            "exprs": {
+                "0": {"Literal": {"value": literal, "dtype":"Boolean"}},
+                "1": {"Column":"x"},
+                "2": {"Agg":{"name":"sum","args":[1]}}
+            },
+            "source_tags":{}, "destination":null, "job":null
+        });
+        if let Some(non_null) = explicit {
+            document["exprs"]["0"]["Literal"]["non_null"] = json!(non_null);
+        }
+        let plan: PlanGraph = serde_json::from_value(document).unwrap();
+        let result = analyze(&plan).unwrap();
+        let canonical: serde_json::Value = serde_json::from_str(&to_json(&result)).unwrap();
+        let event = to_run_event(&result, &Default::default());
+        let deps = canonical["fields"]["out"]["input_fields"]
+            .as_array()
+            .unwrap();
+        let ol_deps = event["outputs"][0]["facets"]["columnLineage"]["fields"]["out"]
+            ["inputFields"]
+            .as_array()
+            .unwrap();
+        assert_eq!(deps.len(), usize::from(live), "{literal}, {explicit:?}");
+        assert_eq!(ol_deps.len(), deps.len());
+        if live {
+            assert_eq!(deps[0]["field"], "x");
+            assert_eq!(ol_deps[0]["field"], "x");
         }
     }
+}
+
+#[test]
+fn legacy_typed_null_spellings_keep_broadcast_height() {
+    for (literal, dtype, explicit, height_dependent) in [
+        ("None", "String", None, true),
+        ("null", "String", None, true),
+        ("None", "Null", None, true),
+        ("None", "String", Some(true), false),
+        ("None", "String", Some(false), true),
+        ("null", "Boolean", None, true),
+        ("True", "Boolean", None, false),
+        ("False", "Boolean", None, false),
+    ] {
+        let mut literal = json!({"value":literal, "dtype":dtype});
+        if let Some(explicit) = explicit {
+            literal["non_null"] = json!(explicit);
+        }
+        let graph = super::plan(
+            [
+                super::memory(0, &["x"]),
+                PlanNode::HStack {
+                    input: 0,
+                    exprs: vec![super::named("lit", 0)],
+                    schema: vec![
+                        super::schema(&["x"]).remove(0),
+                        FieldSchema {
+                            name: "lit".into(),
+                            dtype: dtype.into(),
+                            children: vec![],
+                        },
+                    ],
+                },
+                PlanNode::Select {
+                    input: 1,
+                    exprs: vec![super::named("out", 2)],
+                    schema: super::schema(&["out"]),
+                },
+            ],
+            [
+                serde_json::from_value(json!({"Literal": literal})).unwrap(),
+                ExprNode::Column("lit".into()),
+                ExprNode::Agg {
+                    name: "null_count".into(),
+                    args: vec![1],
+                },
+            ],
+        );
+        // An ambiguous literal must stay ambiguous across a round trip.
+        let graph = serde_json::from_value(serde_json::to_value(&graph).unwrap()).unwrap();
+        let result = analyze(&graph).unwrap();
+        let canonical: serde_json::Value = serde_json::from_str(&to_json(&result)).unwrap();
+        let event = to_run_event(&result, &Default::default());
+        let fields = &canonical["fields"]["out"]["input_fields"];
+        let ol_fields =
+            &event["outputs"][0]["facets"]["columnLineage"]["fields"]["out"]["inputFields"];
+        let count = usize::from(height_dependent);
+        assert_eq!(fields.as_array().unwrap().len(), count, "{literal}");
+        assert_eq!(ol_fields.as_array().unwrap().len(), count, "{literal}");
+        if height_dependent {
+            assert_eq!(fields[0]["dataset"]["name"], "dataframe_0");
+            assert_eq!(fields[0]["field"], "*");
+            assert_eq!(ol_fields[0]["name"], "dataframe_0");
+            assert_eq!(ol_fields[0]["field"], "*");
+        }
+    }
+}
+
+#[test]
+fn inferred_struct_member_preserves_container_confidence() {
+    let graph = super::plan(
+        [
+            PlanNode::DataFrameScan {
+                scan_id: 0,
+                schema: vec![FieldSchema {
+                    name: "s".into(),
+                    dtype: "Struct({'x': Int64})".into(),
+                    children: super::schema(&["x"]),
+                }],
+                projection: None,
+                selection: None,
+            },
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![super::named("out", 2)],
+                schema: super::schema(&["out"]),
+            },
+        ],
+        [
+            ExprNode::Column("s".into()),
+            ExprNode::Inferred {
+                expr: 0,
+                null_inputs: None,
+            },
+            ExprNode::StructField {
+                expr: 1,
+                name: "x".into(),
+            },
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    let canonical: serde_json::Value = serde_json::from_str(&to_json(&result)).unwrap();
+    let event = to_run_event(&result, &Default::default());
+    assert_eq!(canonical["fields"]["out"]["confidence"], "inferred");
+    assert_eq!(canonical["fields"]["out"]["input_fields"][0]["field"], "s");
+    assert_eq!(
+        event["outputs"][0]["facets"]["columnLineage"]["fields"]["out"]["inputFields"][0]["field"],
+        "s"
+    );
 }

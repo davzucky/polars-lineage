@@ -707,6 +707,7 @@ impl Provenance {
                 self.exposed_nullability.clone(),
             );
         }
+        value.inferred |= self.inferred;
         value.outer_non_null &= self.outer_non_null;
         value
     }

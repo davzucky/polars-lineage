@@ -33,7 +33,7 @@ fn series(len: usize) -> ExprNode {
         dtype: "Int64".into(),
         is_series: true,
         known_len: Some(len),
-        non_null: true,
+        non_null: Some(true),
     }
 }
 
@@ -117,7 +117,7 @@ fn fixed_projections_preserve_membership_for_value_dependent_counts() {
                 dtype: "Int64".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
         ],
     );
@@ -1161,7 +1161,7 @@ fn zero_width_explode_and_zero_length_slice_ignore_unknown_input_height() {
                 dtype: "List(Int64)".into(),
                 is_series: false,
                 known_len: Some(0),
-                non_null: true,
+                non_null: Some(true),
             },
             ExprNode::Len,
             ExprNode::Literal {
@@ -1169,7 +1169,7 @@ fn zero_width_explode_and_zero_length_slice_ignore_unknown_input_height() {
                 dtype: "Int64".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             ExprNode::Slice {
                 input: 1,
@@ -1688,7 +1688,7 @@ fn padding_pairs_observe_alignment_and_zero_padding_survives_projection() {
                 dtype: "Int64".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             col("v"),
             agg("sum", 28),
@@ -1991,7 +1991,7 @@ fn sorted_padding_and_zero_masks_survive_materialization() {
         dtype: "Int64".into(),
         is_series: false,
         known_len: None,
-        non_null: true,
+        non_null: Some(true),
     };
     let mut graph = plan(
         [
@@ -2657,7 +2657,7 @@ fn padded_mask_wrappers_and_tied_extrema_observe_horizontal_height() {
                 dtype: "Int64".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             function("shift", vec![0, 3], FunctionHeight::Preserving),
             function("fill_null", vec![5, 4], FunctionHeight::Elementwise),
@@ -2842,7 +2842,7 @@ fn materialized_padding_supplies_null_free_masks_and_constant_reductions() {
     {
         *value = "None".into();
         *dtype = "Null".into();
-        *non_null = false;
+        *non_null = Some(false);
     }
     let output = analyze(&plan(
         [
@@ -3061,7 +3061,7 @@ fn false_filter_discards_payload_and_height_but_keeps_join_keys() {
                 dtype: "Boolean".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             ExprNode::Alias {
                 expr: 1,
@@ -3249,7 +3249,7 @@ fn union_counts_separate_null_and_non_null_membership() {
             dtype: "Int64".into(),
             is_series: false,
             known_len: None,
-            non_null: false,
+            non_null: Some(false),
         },
     );
     graph.nodes.insert(1, select(0, &[("j", 1), ("keep", 0)]));
@@ -3272,7 +3272,7 @@ fn preserving_trailing_padding_requires_the_original_null_mask() {
         dtype: "Int64".into(),
         is_series: false,
         known_len: None,
-        non_null: true,
+        non_null: Some(true),
     };
     let result = analyze(&plan(
         [
@@ -3335,7 +3335,7 @@ fn preserving_trailing_padding_requires_the_original_null_mask() {
                 dtype: "Null".into(),
                 is_series: false,
                 known_len: None,
-                non_null: false,
+                non_null: Some(false),
             },
             function("coalesce", vec![3, 10], Elementwise),
             function("fill_null", vec![3, 10], Elementwise),
@@ -3401,7 +3401,7 @@ fn grouped_range_extrema_observe_ties_after_padding() {
                 dtype: "Int64".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             ExprNode::Len,
             ExprNode::Function {
@@ -3566,7 +3566,7 @@ fn non_null_float_arithmetic_can_make_nan_without_making_nulls() {
                 dtype: "Float64".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             binary("Minus", 2, 3),
             binary("Modulus", 4, 4),
@@ -3604,7 +3604,7 @@ fn null_rejecting_filters_drop_padding_but_null_accepting_filters_keep_it() {
         dtype: "Boolean".into(),
         is_series: false,
         known_len: None,
-        non_null: false,
+        non_null: Some(false),
     };
     let mut graph = plan(
         [
@@ -3626,7 +3626,7 @@ fn null_rejecting_filters_drop_padding_but_null_accepting_filters_keep_it() {
                 dtype: "Int64".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             literal(),
             ExprNode::Function {
@@ -3649,7 +3649,7 @@ fn null_rejecting_filters_drop_padding_but_null_accepting_filters_keep_it() {
                 dtype: "Null".into(),
                 is_series: false,
                 known_len: None,
-                non_null: false,
+                non_null: Some(false),
             },
             binary("EqValidity", 4, 12),
             null,
@@ -3663,9 +3663,11 @@ fn null_rejecting_filters_drop_padding_but_null_accepting_filters_keep_it() {
             function("BooleanFunction.Not", vec![9], Elementwise),
             function("BooleanFunction.IsNotNull", vec![4], Elementwise),
             function("BooleanFunction.Not", vec![23], Elementwise),
+            binary("Xor", 5, 15),
+            binary("Xor", 9, 9),
         ],
     );
-    for predicate in [5, 14, 16, 17, 18, 19, 20] {
+    for predicate in [5, 14, 16, 17, 18, 19, 20, 22, 25, 26] {
         graph.nodes.insert(5, filter(4, predicate, &["r", "keep"]));
         let result = analyze(&graph).unwrap();
         for field in ["len", "count", "nulls"] {
@@ -3676,7 +3678,7 @@ fn null_rejecting_filters_drop_padding_but_null_accepting_filters_keep_it() {
             );
         }
     }
-    for predicate in [9, 11, 13, 21, 22, 24] {
+    for predicate in [9, 11, 13, 21, 24] {
         graph.nodes.insert(5, filter(4, predicate, &["r", "keep"]));
         let result = analyze(&graph).unwrap();
         assert_eq!(
@@ -3825,12 +3827,33 @@ fn distinct_window_endpoints_depend_on_how_flags_are_scattered() {
             unreachable!()
         };
         order_by.push(1);
+        let mut exploded = ordered.clone();
+        let ExprNode::Window {
+            explode_mapping, ..
+        } = &mut exploded
+        else {
+            unreachable!()
+        };
+        *explode_mapping = true;
+        let mut partitioned = window(4, vec![2]);
+        let ExprNode::Window { order_by, .. } = &mut partitioned else {
+            unreachable!()
+        };
+        order_by.push(1);
         let result = analyze(&plan(
             [
                 memory(0, &["x", "y", "g"]),
                 select(
                     0,
-                    &[("ordered", 8), ("partitioned", 9), ("one_partition", 10)],
+                    &[
+                        ("ordered", 8),
+                        ("partitioned", 9),
+                        ("one_partition", 10),
+                        ("exploded", 12),
+                        ("part_any", 14),
+                        ("part_max", 15),
+                        ("part_sum", 16),
+                    ],
                 ),
             ],
             [
@@ -3845,6 +3868,12 @@ fn distinct_window_endpoints_depend_on_how_flags_are_scattered() {
                 agg(end, 5),
                 agg(end, 6),
                 agg(end, 7),
+                exploded,
+                agg(end, 11),
+                partitioned,
+                agg("BooleanFunction.Any", 13),
+                agg("max", 13),
+                agg("sum", 13),
             ],
         ))
         .unwrap();
@@ -3856,7 +3885,17 @@ fn distinct_window_endpoints_depend_on_how_flags_are_scattered() {
             refs(deps(&result, "partitioned")),
             [("dataframe_0", "g"), ("dataframe_0", "x")]
         );
-        assert_eq!(refs(deps(&result, "one_partition")), [("dataframe_0", "*")]);
+        for field in ["one_partition", "exploded", "part_any", "part_max"] {
+            assert_eq!(
+                refs(deps(&result, field)),
+                [("dataframe_0", "*")],
+                "{field}"
+            );
+        }
+        assert_eq!(
+            refs(deps(&result, "part_sum")),
+            [("dataframe_0", "g"), ("dataframe_0", "x")]
+        );
     }
 }
 
@@ -3877,38 +3916,43 @@ fn explode_changes_distinct_mask_multiplicity_and_height() {
         ("BooleanFunction.IsFirstDistinct", "mean"),
         ("BooleanFunction.IsFirstDistinct", "max"),
     ];
-    for (mask, reducer) in reducers {
-        let result = analyze(&plan(
-            [
-                scan.clone(),
-                PlanNode::MapFunction {
-                    input: 0,
-                    function: MapFunctionKind::Explode {
-                        columns: vec!["items".into()],
-                        preserves_rows: true,
-                        options: Some((true, true)),
+    for options in [(true, true), (false, true), (true, false)] {
+        for (mask, reducer) in reducers {
+            let result = analyze(&plan(
+                [
+                    scan.clone(),
+                    PlanNode::MapFunction {
+                        input: 0,
+                        function: MapFunctionKind::Explode {
+                            columns: vec!["items".into()],
+                            preserves_rows: options.0 && options.1,
+                            options: Some(options),
+                        },
+                        schema: super::schema(&["x", "items"]),
                     },
-                    schema: super::schema(&["x", "items"]),
-                },
-                select(1, &[("out", 2)]),
-            ],
-            [
-                col("x"),
-                function(mask, vec![0], FunctionHeight::Preserving),
-                agg(reducer, 1),
-            ],
-        ))
-        .unwrap();
-        let expected = if reducer == "max" && mask == "BooleanFunction.IsFirstDistinct" {
-            vec![("dataframe_0", "*"), ("dataframe_0", "items")]
-        } else {
-            vec![
-                ("dataframe_0", "*"),
-                ("dataframe_0", "items"),
-                ("dataframe_0", "x"),
-            ]
-        };
-        assert_eq!(refs(deps(&result, "out")), expected, "{reducer} of {mask}");
+                    select(1, &[("out", 2)]),
+                ],
+                [
+                    col("x"),
+                    function(mask, vec![0], FunctionHeight::Preserving),
+                    agg(reducer, 1),
+                ],
+            ))
+            .unwrap();
+            let mut expected = vec![("dataframe_0", "*")];
+            let only_emptiness = reducer == "max" && mask == "BooleanFunction.IsFirstDistinct";
+            if !only_emptiness || options != (true, true) {
+                expected.push(("dataframe_0", "items"));
+            }
+            if !only_emptiness {
+                expected.push(("dataframe_0", "x"));
+            }
+            assert_eq!(
+                refs(deps(&result, "out")),
+                expected,
+                "{reducer} of {mask} with {options:?}"
+            );
+        }
     }
 }
 
@@ -3977,7 +4021,10 @@ fn filtering_a_window_observes_null_positions_without_filled_payloads() {
     let mut graph = plan(
         [
             memory(0, &["x", "g", "y", "keep"]),
-            select(0, &[("out", 11)]),
+            select(
+                0,
+                &[("count", 11), ("null", 12), ("valid", 13), ("gather", 16)],
+            ),
         ],
         [
             col("x"),
@@ -3995,6 +4042,28 @@ fn filtering_a_window_observes_null_positions_without_filled_payloads() {
             shifted,
             ExprNode::Filter { input: 9, by: 3 },
             agg("count", 10),
+            function(
+                "BooleanFunction.IsNull",
+                vec![10],
+                FunctionHeight::Elementwise,
+            ),
+            function(
+                "BooleanFunction.IsNotNull",
+                vec![10],
+                FunctionHeight::Elementwise,
+            ),
+            serde_json::from_value(serde_json::json!({"Literal": {"value":"0", "dtype":"Int64"}}))
+                .unwrap(),
+            ExprNode::Gather {
+                expr: 10,
+                idx: 14,
+                scalar: false,
+            },
+            function(
+                "BooleanFunction.IsNull",
+                vec![15],
+                FunctionHeight::Elementwise,
+            ),
         ],
     );
     for fill in [true, false] {
@@ -4006,10 +4075,20 @@ fn filtering_a_window_observes_null_positions_without_filled_payloads() {
             },
         );
         let result = analyze(&graph).unwrap();
-        let actual = refs(deps(&result, "out"));
-        for field in ["*", "g", "keep", "y"] {
-            assert!(actual.contains(&("dataframe_0", field)), "{actual:?}");
+        for output in ["count", "null", "valid", "gather"] {
+            let actual = refs(deps(&result, output));
+            let fields: &[_] = if fill || output == "count" {
+                &["*", "g", "keep", "y"]
+            } else {
+                &["g", "keep", "y"]
+            };
+            for &field in fields {
+                assert!(
+                    actual.contains(&("dataframe_0", field)),
+                    "{output}: {actual:?}"
+                );
+            }
+            assert_eq!(actual.contains(&("dataframe_0", "x")), !fill, "{output}");
         }
-        assert_eq!(actual.contains(&("dataframe_0", "x")), !fill);
     }
 }

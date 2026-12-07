@@ -349,6 +349,8 @@ impl Analyzer<'_> {
             // Key matches depend on membership even when each input has a fixed size.
             value.rows.height = None;
         }
+        // Other join types can remove rows from either input.
+        value.rows.emptiness_deps = None;
         if left_only {
             // Right-side duplicates cannot change whether a key exists.
             value.rows.multiplicity = left.rows.multiplicity.clone();
@@ -431,6 +433,14 @@ impl Analyzer<'_> {
                     }
                 }
             }
+        }
+        if let Some(preserved) = match join_type {
+            JoinKind::Left | JoinKind::AsOf => Some(&left),
+            JoinKind::Right => Some(&right),
+            _ => None,
+        } {
+            value.rows.set_emptiness(preserved.rows.emptiness());
+            value.nonempty = preserved.has_rows();
         }
         // A join changes which rows survive or repeat. Keep the input alignment
         // of each carried column while using the joined rows for its height.

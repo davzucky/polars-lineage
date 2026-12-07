@@ -222,7 +222,7 @@ def test_compound_predicates_on_padding(extend: bool, validate_event: Any) -> No
         ((R < 1) | (R < 2), 2, set()),
         ((R < 1) | R.is_null(), 1 + extend, padding),
         (~(R >= 2), 2, set()),
-        (~R.is_null(), 3, padding),
+        (~R.is_null(), 3, set()),
         (~R.is_not_null(), int(extend), padding),
         (R.is_between(0, 1), 2, set()),
     ]:

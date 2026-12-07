@@ -214,6 +214,8 @@ struct RowSources {
     // A projection can fix the count while filters or duplication still
     // determine which source rows provide the values.
     height: Option<(Provenance, Provenance)>,
+    // Some operators change the count without changing whether any row exists.
+    emptiness_deps: Option<Provenance>,
     ordering: Provenance,
     // Horizontal padding can change how a streaming reduction breaks ties.
     padding_layout: Provenance,
@@ -247,6 +249,17 @@ impl RowSources {
         Provenance::merge([presence.clone(), multiplicity.clone()])
     }
 
+    fn emptiness(&self) -> Provenance {
+        self.emptiness_deps.clone().unwrap_or_else(|| self.height())
+    }
+
+    fn set_emptiness(&mut self, deps: Provenance) {
+        for rows in self.column_rows.values_mut() {
+            Rc::make_mut(rows).set_emptiness(deps.clone());
+        }
+        self.emptiness_deps = Some(deps);
+    }
+
     fn add_presence(&mut self, value: Provenance) {
         for rows in self.column_rows.values_mut() {
             Rc::make_mut(rows).add_presence(value.clone());
@@ -265,6 +278,7 @@ impl RowSources {
     }
 
     fn include_multiplicity_in_presence(&mut self) {
+        self.emptiness_deps = None;
         if let Some((presence, multiplicity)) = &mut self.height {
             *presence = Provenance::merge([std::mem::take(presence), std::mem::take(multiplicity)]);
         }
@@ -364,6 +378,7 @@ impl RowSources {
     }
 
     fn set_height(&mut self, presence: Provenance, multiplicity: Provenance) {
+        self.emptiness_deps = None;
         for rows in self.column_rows.values_mut() {
             Rc::make_mut(rows).set_height(presence.clone(), multiplicity.clone());
         }
@@ -380,6 +395,7 @@ impl RowSources {
     }
 
     fn share_height(&mut self, frame: &Self) {
+        self.emptiness_deps.clone_from(&frame.emptiness_deps);
         let (presence, multiplicity) = frame.height_parts();
         self.height = Some((presence.clone(), multiplicity.clone()));
         for rows in self.column_rows.values_mut() {
@@ -404,6 +420,7 @@ impl RowSources {
             presence: self.presence.clone(),
             multiplicity: self.multiplicity.clone(),
             height: self.height.clone(),
+            emptiness_deps: self.emptiness_deps.clone(),
             ordering: self.ordering.clone(),
             padding_layout: self.padding_layout.clone(),
             materialized_padding: self.materialized_padding,
@@ -450,6 +467,9 @@ impl RowSources {
     }
 
     fn include_presence(&mut self, value: Provenance) {
+        if !value.is_empty() {
+            self.emptiness_deps = None;
+        }
         if let Some((presence, _)) = &mut self.height {
             *presence = Provenance::merge([std::mem::take(presence), value.clone()]);
         }
@@ -535,6 +555,18 @@ impl RowSources {
         Some(scope)
     }
 
+    fn aligned_padding(&self, columns: &Columns, a: &str, b: &str) -> bool {
+        let (left, right) = (&columns[a], &columns[b]);
+        left.shares_null_padding(right)
+            && matches!(
+                left.padding_position,
+                provenance::NullPadPosition::Trailing | provenance::NullPadPosition::Leading
+            )
+            && left.padding_position == right.padding_position
+            && expr::SortScope::from(self.column_scope(a, self))
+                == expr::SortScope::from(self.column_scope(b, self))
+    }
+
     fn column_scope<'a>(&'a self, name: &str, frame: &'a Self) -> &'a Self {
         self.column_rows.get(name).map_or(frame, Rc::as_ref)
     }
@@ -595,6 +627,7 @@ impl RowSources {
             presence: Provenance::merge(rows.iter().map(|rows| rows.presence.clone())),
             multiplicity: Provenance::merge(rows.iter().map(|rows| rows.multiplicity.clone())),
             height: Self::combine_heights(rows.iter().copied()),
+            emptiness_deps: Self::combine_emptiness(rows.iter().copied()),
             ordering: Provenance::merge(rows.iter().map(|rows| rows.ordering.clone())),
             padding_layout: Provenance::merge(rows.iter().map(|rows| rows.padding_layout.clone())),
             materialized_padding: rows.iter().any(|rows| rows.materialized_padding),
@@ -617,6 +650,12 @@ impl RowSources {
             branch_order,
             ..Self::default()
         })
+    }
+
+    fn combine_emptiness<'a>(rows: impl Iterator<Item = &'a Self> + Clone) -> Option<Provenance> {
+        rows.clone()
+            .any(|rows| rows.emptiness_deps.is_some())
+            .then(|| Provenance::merge(rows.map(Self::emptiness)))
     }
 
     fn combine_heights<'a>(
@@ -712,6 +751,7 @@ impl NodeLineage {
             presence: Provenance::merge(inputs.iter().map(|s| s.rows.presence.clone())),
             multiplicity: Provenance::merge(inputs.iter().map(|s| s.rows.multiplicity.clone())),
             height: RowSources::combine_heights(inputs.iter().map(|s| &s.rows)),
+            emptiness_deps: RowSources::combine_emptiness(inputs.iter().map(|s| &s.rows)),
             ordering: Provenance::merge(inputs.iter().map(|s| s.rows.ordering.clone())),
             padding_layout: Provenance::merge(inputs.iter().map(|s| s.rows.padding_layout.clone())),
             ..RowSources::default()
@@ -1833,6 +1873,12 @@ impl Analyzer<'_> {
                             value.rows.add_presence(cardinality);
                         }
                     }
+                    if *preserves_rows {
+                        value.rows.set_emptiness(upstream.rows.emptiness());
+                        value.nonempty = upstream.has_rows();
+                    } else {
+                        value.rows.emptiness_deps = None;
+                    }
                     let frame = value.rows.frame_scope();
                     let mut list_orders = BTreeMap::new();
                     for name in columns {
@@ -1996,7 +2042,11 @@ impl Analyzer<'_> {
                         | MapFunctionKind::Rename { .. }
                         | MapFunctionKind::RowIndex { .. }
                         | MapFunctionKind::Unnest { .. }
-                        | MapFunctionKind::Rechunk,
+                        | MapFunctionKind::Rechunk
+                        | MapFunctionKind::Explode {
+                            preserves_rows: true,
+                            ..
+                        },
                     ..
                 }
         ) {
@@ -2190,9 +2240,11 @@ impl Analyzer<'_> {
             }
             return Ok(());
         }
-        let rejected_null = expressions
-            .null_rejecting_column(predicate.expr)?
-            .map(|(name, pure_null_check)| (name.to_owned(), pure_null_check));
+        let rejected_null = expressions.null_rejecting_column(predicate.expr)?.map(
+            |(name, pure_null_check, rejects_null)| {
+                (name.to_owned(), pure_null_check, rejects_null)
+            },
+        );
         let deps = predicate_value.clone().observe_row_order();
         let count_deps = predicate_value
             .clone()
@@ -2233,7 +2285,7 @@ impl Analyzer<'_> {
         let (presence, multiplicity) = value.rows.height_parts();
         let (height, multiplicity) = match rejected_null
             .as_ref()
-            .map(|(name, pure)| (name.as_str(), *pure))
+            .map(|(name, pure, _)| (name.as_str(), *pure))
         {
             Some((name, pure_null_check)) if value.columns[name].has_null_padding() => {
                 // Only real rows of this operand can satisfy the predicate.
@@ -2251,8 +2303,13 @@ impl Analyzer<'_> {
                         // Other operands can still see their own padding in the
                         // rows that survive this column's null check.
                         let mut real_rows = value.clone();
-                        let column = real_rows.columns.get_mut(name).expect("filter column");
-                        *column = std::mem::take(column).without_null_padding();
+                        for (other, column) in &mut real_rows.columns {
+                            if other == name
+                                || value.rows.aligned_padding(&value.columns, name, other)
+                            {
+                                *column = std::mem::take(column).without_null_padding();
+                            }
+                        }
                         self.expressions(id, &real_rows).value(predicate.expr)?
                     } else {
                         predicate_value
@@ -2316,14 +2373,15 @@ impl Analyzer<'_> {
         }
         value.add_row_dependencies(deps, subtype, description);
         value.rows.set_height(height, multiplicity);
-        if let Some((name, _)) = rejected_null {
+        if let Some((name, _, rejects_null)) = rejected_null {
             let column = value
                 .columns
                 .get_mut(&name)
                 .ok_or_else(|| missing(id, &name))?;
-            *column = std::mem::take(column)
-                .without_null_padding()
-                .with_non_null_outer();
+            *column = std::mem::take(column).without_null_padding();
+            if rejects_null {
+                *column = std::mem::take(column).with_non_null_outer();
+            }
         }
         Ok(())
     }

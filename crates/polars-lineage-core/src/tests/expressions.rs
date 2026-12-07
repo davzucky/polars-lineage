@@ -1583,7 +1583,7 @@ fn nested_list_comparisons_observe_only_inner_order() {
                 dtype: "List(Int64)".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             function("ListFunction.Get", vec![8, 6]),
             function("ListFunction.CountMatches", vec![5, 9]),
@@ -1804,7 +1804,7 @@ fn stable_sort_keys_keep_identity_only_when_the_ir_captures_it() {
         dtype: "Int64".into(),
         is_series: false,
         known_len: None,
-        non_null: true,
+        non_null: Some(true),
     };
     graph.exprs.insert(13, bound("5".into()));
     graph.exprs.insert(14, bound("10".into()));
@@ -1995,7 +1995,7 @@ fn list_set_union_preserves_outer_order_from_either_operand() {
                 dtype: "List(Int64)".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             function("ListFunction.SetOperation", vec![3, 4]),
             function("ListFunction.SetOperation", vec![4, 3]),
@@ -2572,7 +2572,7 @@ fn ordered_exploded_window_sum_distinguishes_float_and_exact_inputs() {
                 dtype: "Int64".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             ExprNode::BinaryExpr {
                 left: 3,
@@ -2911,7 +2911,7 @@ fn window_reductions_observe_operand_dtype() {
                 dtype: "Float64".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             binary("Operator.Plus", 3),
             binary("Operator.Plus", 4),
@@ -3121,7 +3121,7 @@ fn float_literal_reductions_do_not_observe_frame_sort() {
                 dtype: "Float64".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             sum(2),
             ExprNode::BinaryExpr {
@@ -3140,7 +3140,7 @@ fn float_literal_reductions_do_not_observe_frame_sort() {
                 dtype: "Float64".into(),
                 is_series: true,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             sum(8),
         ],
@@ -4251,7 +4251,7 @@ fn unique_literal_series_keeps_alignment_without_reading_frame_order() {
             dtype: "Int64".into(),
             is_series: true,
             known_len: Some(3),
-            non_null: true,
+            non_null: Some(true),
         },
         ExprNode::Function {
             name: "unique_stable".into(),
@@ -4471,7 +4471,7 @@ fn materialized_reverse_respects_row_and_partition_boundaries() {
                 dtype: "Int64".into(),
                 is_series: true,
                 known_len: Some(3),
-                non_null: true,
+                non_null: Some(true),
             },
             reverse(10),
             col("rx"),
@@ -4514,7 +4514,7 @@ fn materialized_reverse_respects_row_and_partition_boundaries() {
                 dtype: "Int64".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             ExprNode::Function {
                 name: "RangeFunction.IntRange".into(),
@@ -4678,7 +4678,7 @@ fn list_aggregation_height_distinguishes_anchored_and_broadcast_bodies() {
                 dtype: "Null".into(),
                 is_series: false,
                 known_len: None,
-                non_null: false,
+                non_null: Some(false),
             },
             ExprNode::Cast {
                 expr: 12,
@@ -4694,7 +4694,7 @@ fn list_aggregation_height_distinguishes_anchored_and_broadcast_bodies() {
                 dtype: "List(Int64)".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             ExprNode::ListAgg {
                 input: 15,
@@ -4710,7 +4710,7 @@ fn list_aggregation_height_distinguishes_anchored_and_broadcast_bodies() {
                 dtype: "Int64".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             ExprNode::Agg {
                 name: "sum".into(),
@@ -4743,7 +4743,7 @@ fn list_aggregation_height_distinguishes_anchored_and_broadcast_bodies() {
                 dtype: "Boolean".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
         ],
     );
@@ -4830,7 +4830,7 @@ fn nonlocal_series_keep_alignment_through_projections() {
                 dtype: "Int64".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             ExprNode::Function {
                 name: "RangeFunction.IntRange".into(),
@@ -5042,7 +5042,7 @@ fn scattered_windows_and_series_selections_preserve_pairing_dependencies() {
                 dtype: "Int64".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
         ],
     );
@@ -5137,7 +5137,7 @@ fn positional_group_reductions_track_partition_membership() {
                 dtype: "Int64".into(),
                 is_series: true,
                 known_len: Some(3),
-                non_null: true,
+                non_null: Some(true),
             },
             col("z"),
             sum(3),
@@ -5231,7 +5231,7 @@ fn scoped_projected_column_counts_sibling_expansion() {
                 dtype: "Int64".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
         ],
     );
@@ -5517,7 +5517,7 @@ fn literal_list_bodies_distinguish_broadcasts_from_fixed_outer_height() {
                 dtype: "List(Int64)".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
             ExprNode::Element,
             ExprNode::Agg {
@@ -5657,7 +5657,7 @@ fn group_reductions_only_observe_order_that_pairs_payloads_with_keys() {
                 dtype: "Int64".into(),
                 is_series: false,
                 known_len: None,
-                non_null: true,
+                non_null: Some(true),
             },
         ],
     );
@@ -5668,7 +5668,7 @@ fn group_reductions_only_observe_order_that_pairs_payloads_with_keys() {
             dtype: "Int64".into(),
             is_series: false,
             known_len: None,
-            non_null: true,
+            non_null: Some(true),
         },
     );
     for (input_node, payload, key, reduction, arg, expected) in [
@@ -5861,7 +5861,7 @@ fn select_height_broadcasts_singletons_and_is_fixed_by_non_singletons() {
         dtype: "Int64".into(),
         is_series: false,
         known_len: None,
-        non_null: true,
+        non_null: Some(true),
     };
     let cols = ["x", "keep", "n", "idx", "m", "l"];
     let mut graph = plan(
@@ -5898,7 +5898,7 @@ fn select_height_broadcasts_singletons_and_is_fixed_by_non_singletons() {
                 dtype: "Int64".into(),
                 is_series: true,
                 known_len: Some(3),
-                non_null: true,
+                non_null: Some(true),
             },
             ExprNode::Agg {
                 name: "sum".into(),
@@ -5921,7 +5921,7 @@ fn select_height_broadcasts_singletons_and_is_fixed_by_non_singletons() {
                 dtype: String::new(),
                 is_series: true,
                 known_len: None,
-                non_null: false,
+                non_null: Some(false),
             },
             ExprNode::Element,
             agg("sum", 16),
@@ -6117,7 +6117,7 @@ fn fixed_height_window_count_still_reads_partition_keys() {
                 dtype: "Int64".into(),
                 is_series: true,
                 known_len: Some(4),
-                non_null: true,
+                non_null: Some(true),
             },
             ExprNode::BinaryExpr {
                 left: 1,

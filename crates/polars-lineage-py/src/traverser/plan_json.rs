@@ -22,21 +22,29 @@ pub(super) struct PlanWriter {
     buffer: Option<Vec<u8>>,
     byte_budget: Option<usize>,
     frame_bytes: Option<FrameBytes>,
+    shape: bool,
 }
 
 #[pymethods]
 impl PlanWriter {
     fn write(&mut self, data: &[u8]) -> PyResult<usize> {
-        if self.byte_budget.is_some() {
-            self.write_shape(data)?;
-            return Ok(data.len());
-        }
         self.bytes_seen = self.bytes_seen.saturating_add(data.len());
-        if self.bytes_seen > self.budget() {
+        // The shape writer omits frame arrays. Each byte in a JSON byte array
+        // takes up to four characters and is still charged to the stream limit.
+        let stream_budget = if self.shape {
+            self.budget().saturating_mul(4)
+        } else {
+            self.budget()
+        };
+        if self.bytes_seen > stream_budget {
             self.failed = true;
             return Err(PyValueError::new_err(
                 "Polars plan exceeds the serialization byte budget",
             ));
+        }
+        if self.shape {
+            self.write_shape(data)?;
+            return Ok(data.len());
         }
         if let Some(buffer) = &mut self.buffer {
             buffer.extend_from_slice(data);
@@ -67,6 +75,15 @@ impl PlanWriter {
     }
 
     pub(super) fn for_plan_shape(byte_budget: usize) -> Self {
+        Self {
+            buffer: Some(Vec::new()),
+            byte_budget: Some(byte_budget),
+            shape: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn for_shape_preflight(byte_budget: usize) -> Self {
         Self {
             buffer: Some(Vec::new()),
             byte_budget: Some(byte_budget),
@@ -114,10 +131,10 @@ impl PlanWriter {
 
     pub(super) fn binary_fits_budget(&self) -> bool {
         let binary = self.buffer.as_deref().unwrap_or_default();
-        BinaryPlan::fits(binary, self.budget())
+        BinaryPlan::fits(binary, self.budget(), self.byte_budget.is_some())
     }
 
-    pub(super) fn shape_prefix(&self) -> Option<serde_json::Value> {
+    pub(super) fn shape_prefix(&self) -> Option<PlanShape> {
         let buffer = self.buffer.as_deref()?;
         // Polars flushes its buffered writer when callback serialization
         // aborts. Close the completed prefix at the first unfinished field.
@@ -156,16 +173,15 @@ impl PlanWriter {
         }
         let mut prefix = buffer[..end].to_vec();
         prefix.extend(ends.into_iter().rev());
-        bounded_json(&prefix)
+        PlanShape::parse(&prefix)
     }
 
     pub(super) fn buffered_json(&self) -> Option<serde_json::Value> {
-        let buffer = self.buffer.as_deref()?;
-        if self.byte_budget.is_some() {
-            bounded_json(buffer)
-        } else {
-            serde_json::from_slice(buffer).ok()
-        }
+        serde_json::from_slice(self.buffer.as_deref()?).ok()
+    }
+
+    pub(super) fn plan_shape(&self) -> Option<PlanShape> {
+        PlanShape::parse(self.buffer.as_deref()?)
     }
 
     pub(super) fn for_ipc() -> Self {
@@ -194,57 +210,185 @@ impl PlanWriter {
     }
 }
 
-// A single DSL operator consumes several levels of JSON nesting.
-fn bounded_json(bytes: &[u8]) -> Option<serde_json::Value> {
-    const MAX_DEPTH: usize = 384;
-    let mut depth = 0usize;
-    let mut quoted = false;
-    let mut escaped = false;
-    for &byte in bytes {
-        if quoted {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                quoted = false;
-            }
-            continue;
-        }
-        match byte {
-            b'"' => quoted = true,
-            b'{' | b'[' => {
-                depth += 1;
-                if depth > MAX_DEPTH {
-                    return None;
-                }
-            }
-            b'}' | b']' => depth = depth.checked_sub(1)?,
-            _ => {}
-        }
+// Child indices keep parsing and dropping deeply nested DSL independent of
+// the call stack. The writer bounds the total bytes before parsing.
+pub(super) struct PlanShape(Vec<ShapeValue>);
+
+enum ShapeValue {
+    Object(std::collections::BTreeMap<String, usize>),
+    Array(Vec<usize>),
+    Scalar(serde_json::Value),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ShapeNode<'a>(&'a PlanShape, usize);
+
+impl<'a> ShapeNode<'a> {
+    pub(super) fn get(self, name: &str) -> Option<Self> {
+        let ShapeValue::Object(fields) = &self.0 .0[self.1] else {
+            return None;
+        };
+        Some(Self(self.0, *fields.get(name)?))
     }
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    deserializer.disable_recursion_limit();
-    let mut values = deserializer.into_iter();
-    let value = values.next()?.ok()?;
-    values.next().is_none().then_some(value)
+
+    pub(super) fn variant(self) -> Option<(&'a str, Self)> {
+        let ShapeValue::Object(fields) = &self.0 .0[self.1] else {
+            return None;
+        };
+        let (name, &body) = fields.iter().next()?;
+        (fields.len() == 1).then_some((name, Self(self.0, body)))
+    }
+
+    pub(super) fn items(self) -> Option<impl Iterator<Item = Self> + 'a> {
+        let ShapeValue::Array(items) = &self.0 .0[self.1] else {
+            return None;
+        };
+        Some(items.iter().map(move |&id| Self(self.0, id)))
+    }
+
+    pub(super) fn as_u64(self) -> Option<u64> {
+        let ShapeValue::Scalar(value) = &self.0 .0[self.1] else {
+            return None;
+        };
+        value.as_u64()
+    }
+
+    pub(super) fn as_str(self) -> Option<&'a str> {
+        let ShapeValue::Scalar(value) = &self.0 .0[self.1] else {
+            return None;
+        };
+        value.as_str()
+    }
+
+    pub(super) fn is_null(self) -> bool {
+        matches!(
+            &self.0 .0[self.1],
+            ShapeValue::Scalar(serde_json::Value::Null)
+        )
+    }
+}
+
+impl PlanShape {
+    pub(super) fn root(&self) -> ShapeNode<'_> {
+        ShapeNode(self, 0)
+    }
+
+    pub(super) fn parse(mut bytes: &[u8]) -> Option<Self> {
+        enum State {
+            Value,
+            Key(usize, bool),
+            Item(usize, bool),
+            Next(usize, u8),
+        }
+        use State::*;
+
+        let mut nodes = Vec::new();
+        let mut stack = vec![Value];
+        while let Some(state) = stack.pop() {
+            bytes = trim_start(bytes);
+            let (&first, rest) = bytes.split_first()?;
+            let id = nodes.len();
+            match state {
+                Value => {
+                    let value = match first {
+                        b'{' => {
+                            stack.push(Key(id, true));
+                            bytes = rest;
+                            ShapeValue::Object(Default::default())
+                        }
+                        b'[' => {
+                            stack.push(Item(id, true));
+                            bytes = rest;
+                            ShapeValue::Array(Vec::new())
+                        }
+                        b'"' => ShapeValue::Scalar(read_string(&mut bytes)?.into()),
+                        b'-' | b'0'..=b'9' | b't' | b'f' | b'n' => {
+                            let end = bytes
+                                .iter()
+                                .position(|&b| {
+                                    json_whitespace(b) || matches!(b, b',' | b']' | b'}')
+                                })
+                                .unwrap_or(bytes.len());
+                            let (token, rest) = bytes.split_at(end);
+                            bytes = rest;
+                            ShapeValue::Scalar(serde_json::from_slice(token).ok()?)
+                        }
+                        _ => return None,
+                    };
+                    nodes.push(value);
+                }
+                Key(_, true) if first == b'}' => bytes = rest,
+                Item(_, true) if first == b']' => bytes = rest,
+                Key(parent, _) => {
+                    if first != b'"' {
+                        return None;
+                    }
+                    let key = read_string(&mut bytes)?;
+                    bytes = trim_start(bytes).strip_prefix(b":")?;
+                    let ShapeValue::Object(fields) = &mut nodes[parent] else {
+                        unreachable!()
+                    };
+                    if fields.insert(key, id).is_some() {
+                        return None;
+                    }
+                    stack.extend([Next(parent, b'}'), Value]);
+                }
+                Item(parent, _) => {
+                    let ShapeValue::Array(items) = &mut nodes[parent] else {
+                        unreachable!()
+                    };
+                    items.push(id);
+                    stack.extend([Next(parent, b']'), Value]);
+                }
+                Next(_, end) if first == end => bytes = rest,
+                Next(parent, end) if first == b',' => {
+                    bytes = rest;
+                    stack.push(if end == b'}' {
+                        Key(parent, false)
+                    } else {
+                        Item(parent, false)
+                    });
+                }
+                Next(..) => return None,
+            }
+        }
+        trim_start(bytes).is_empty().then_some(Self(nodes))
+    }
+}
+
+fn json_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\n' | b'\r' | b'\t')
+}
+
+fn trim_start(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|&byte| !json_whitespace(byte))
+        .unwrap_or(bytes.len());
+    &bytes[start..]
+}
+
+fn read_string(bytes: &mut &[u8]) -> Option<String> {
+    let mut strings = serde_json::Deserializer::from_slice(bytes).into_iter::<String>();
+    let value = strings.next()?.ok()?;
+    *bytes = &bytes[strings.byte_offset()..];
+    Some(value)
 }
 
 // Polars 2.1/2.2 store the binary DSL as MessagePack tables. JSON expands
 // each plan and frame reference in place, including repeated cache references.
 struct BinaryPlan<'a> {
     remaining: &'a [u8],
-    budget: usize,
     frames: Vec<usize>,
     plans: Vec<usize>,
 }
 
 impl<'a> BinaryPlan<'a> {
-    fn fits(binary: &'a [u8], budget: usize) -> bool {
-        Self::estimate(binary, budget).is_some_and(|size| size <= budget)
+    fn fits(binary: &'a [u8], budget: usize, shape: bool) -> bool {
+        Self::estimate(binary, budget, shape).is_some_and(|size| size <= budget)
     }
 
-    fn new(binary: &'a [u8], budget: usize) -> Option<(Self, usize)> {
+    fn new(binary: &'a [u8]) -> Option<(Self, usize)> {
         let remaining = binary.strip_prefix(b"DSL_VERSION\x18\x00\x00\x00")?;
         let (version, remaining) = remaining.split_at_checked(64)?;
         if !version.iter().all(u8::is_ascii_hexdigit) {
@@ -252,7 +396,6 @@ impl<'a> BinaryPlan<'a> {
         }
         let mut plan = Self {
             remaining,
-            budget,
             frames: Vec::new(),
             plans: Vec::new(),
         };
@@ -262,17 +405,24 @@ impl<'a> BinaryPlan<'a> {
         Some((plan, root))
     }
 
-    fn estimate(binary: &'a [u8], budget: usize) -> Option<usize> {
-        let (mut plan, root) = Self::new(binary, budget)?;
+    fn estimate(binary: &'a [u8], budget: usize, shape: bool) -> Option<usize> {
+        let (mut plan, root) = Self::new(binary)?;
         let frames = plan.container_len(false)?;
         for _ in 0..frames {
-            let size = plan.slot_size()?;
-            plan.frames.push(size);
+            let before = plan.remaining.len();
+            let size = plan.slot_size(if shape { usize::MAX } else { budget })?;
+            // The shape writer skips this payload, but it still takes work per
+            // occurrence. Charge the compact bytes, including repeated frames.
+            plan.frames.push(if shape {
+                before - plan.remaining.len()
+            } else {
+                size
+            });
         }
         plan.read(b"\xa9dsl_plans")?;
         let plans = plan.container_len(false)?;
         for _ in 0..plans {
-            let size = plan.slot_size()?;
+            let size = plan.slot_size(budget)?;
             plan.plans.push(size);
         }
         if !plan.remaining.is_empty() {
@@ -350,16 +500,16 @@ impl<'a> BinaryPlan<'a> {
         self.take(len)
     }
 
-    fn slot_size(&mut self) -> Option<usize> {
+    fn slot_size(&mut self, limit: usize) -> Option<usize> {
         self.read(b"\x82\xa5value")?;
-        let size = self.value_size()?;
+        let size = self.value_size(limit)?;
         self.read(b"\xa7version")?;
         let marker = self.byte()?;
         self.unsigned(marker)?;
         Some(size)
     }
 
-    fn value_size(&mut self) -> Option<usize> {
+    fn value_size(&mut self, limit: usize) -> Option<usize> {
         // Each entry tracks unconsumed elements or key-value pairs.
         let mut pending = vec![(1usize, false)];
         let mut size = 0usize;
@@ -429,7 +579,7 @@ impl<'a> BinaryPlan<'a> {
                     _ => return None,
                 }
             }
-            if size > self.budget {
+            if size > limit {
                 return None;
             }
         }
@@ -919,19 +1069,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plan_shape_reads_nested_operators_with_a_bounded_stack() {
-        let mut writer = PlanWriter::for_plan_shape(16 * 1024);
-        for _ in 0..180 {
+    fn plan_shape_reads_and_drops_deeply_nested_operators() {
+        let mut writer = PlanWriter::for_plan_shape(512 * 1024);
+        for _ in 0..20_000 {
             writer.write(br#"{"input":"#).unwrap();
         }
         writer.write(br#"{"label":"[not a \"node\"]"}"#).unwrap();
-        writer.write(&[b'}'; 180]).unwrap();
-        assert!(writer.buffered_json().is_some());
+        writer.write(&[b'}'; 20_000]).unwrap();
+        let shape = writer.plan_shape().unwrap();
+        let mut node = shape.root();
+        for _ in 0..20_000 {
+            node = node.get("input").unwrap();
+        }
+        assert_eq!(
+            node.get("label").and_then(ShapeNode::as_str),
+            Some("[not a \"node\"]")
+        );
+    }
 
-        let mut writer = PlanWriter::for_plan_shape(16 * 1024);
-        writer.write(&[b'['; 385]).unwrap();
-        writer.write(&[b']'; 385]).unwrap();
-        assert!(writer.buffered_json().is_none());
+    #[test]
+    fn plan_shape_rejects_invalid_json() {
+        for json in [
+            "[[]",
+            "[[],]",
+            "{}",
+            "{\"a\":1,}",
+            "0 1",
+            "false0",
+            "[01]",
+            "{\"a\":1 \"b\":2}",
+        ] {
+            assert_eq!(
+                PlanShape::parse(json.as_bytes()).is_some(),
+                json == "{}",
+                "{json}"
+            );
+        }
     }
 
     #[test]
@@ -943,12 +1116,86 @@ mod tests {
             writer.write(byte).unwrap();
         }
         let shape = writer.shape_prefix().unwrap();
-        assert_eq!(shape["Union"]["inputs"][0]["Slice"]["len"], 0);
-        assert_eq!(
-            shape["Union"]["inputs"][0]["Slice"]["input"]["DataFrameScan"]["df"],
-            serde_json::json!([])
-        );
-        assert!(shape["Union"]["inputs"][1]["PipeWithSchema"]["callback"].is_null());
+        let mut inputs = shape
+            .root()
+            .get("Union")
+            .unwrap()
+            .get("inputs")
+            .unwrap()
+            .items()
+            .unwrap();
+        let slice = inputs.next().unwrap().get("Slice").unwrap();
+        assert_eq!(slice.get("len").unwrap().as_u64(), Some(0));
+        let df = slice
+            .get("input")
+            .unwrap()
+            .get("DataFrameScan")
+            .unwrap()
+            .get("df")
+            .unwrap();
+        assert_eq!(df.items().unwrap().count(), 0);
+        assert!(inputs
+            .next()
+            .unwrap()
+            .get("PipeWithSchema")
+            .unwrap()
+            .get("callback")
+            .is_none());
+    }
+
+    #[test]
+    fn folded_shape_budget_counts_shared_plans_and_scan_buffers() {
+        fn reference(index: u8) -> Vec<u8> {
+            [b"\x82\xa3idx".as_slice(), &[index], b"\xa7version\x01"].concat()
+        }
+
+        fn slot(value: &[u8]) -> Vec<u8> {
+            [b"\x82\xa5value", value, b"\xa7version\x01"].concat()
+        }
+
+        fn plan(root: u8) -> Vec<u8> {
+            [
+                b"DSL_VERSION\x18\x00\x00\x00".as_slice(),
+                &[b'e'; 64],
+                b"\x83\xa4root",
+                &reference(root),
+                b"\xaadataframes\x90\xa9dsl_plans",
+                &[0x90 + root + 1],
+            ]
+            .concat()
+        }
+
+        let budget = 1024;
+        let mut shared = plan(8);
+        shared.extend(slot(b"\x81\xa4Scan\x80"));
+        for id in 0..8 {
+            let child = reference(id);
+            shared.extend(slot(
+                &[
+                    b"\x81\xa5Union\x81\xa6inputs\x92",
+                    child.as_slice(),
+                    child.as_slice(),
+                ]
+                .concat(),
+            ));
+        }
+        let mut writer = PlanWriter::for_shape_preflight(budget);
+        writer.write(&shared).unwrap();
+        assert!(!writer.binary_fits_budget());
+        assert!(BinaryPlan::fits(&shared, 32 * 1024, true));
+
+        let mut scan = plan(0);
+        scan.extend(slot(
+            &[
+                b"\x81\xa4Scan\x81\xa7Buffers\x91\xc5\x01\x90",
+                &[255; 400][..],
+            ]
+            .concat(),
+        ));
+        let mut writer = PlanWriter::for_shape_preflight(budget);
+        writer.write(&scan).unwrap();
+        assert!(!writer.binary_fits_budget());
+        assert!(BinaryPlan::fits(&scan, 2048, true));
     }
 
     #[test]
