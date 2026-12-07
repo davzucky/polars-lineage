@@ -2972,7 +2972,7 @@ def test_list_slice_length_affects_size_but_not_outer_nullability(
 ) -> None:
     frame = pl.LazyFrame({"x": [1, 2, 3], "n": [None, 1, 0], "o": [0, None, 0]})
     if empty:
-        frame = frame.clear()
+        frame = pl.LazyFrame(schema=frame.collect_schema())
     lists = pl.concat_list("x")
     sized = lists.list.slice(0, pl.col("n"))
     offset = lists.list.slice(pl.col("o"), None)

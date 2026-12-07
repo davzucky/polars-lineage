@@ -12,6 +12,7 @@ use super::{
 };
 
 const IPC_BYTE_BUDGET: usize = 1024 * 1024;
+const ZERO_SLICE_BYTE_BUDGET: usize = 32 * 1024 * 1024;
 
 #[pyclass]
 #[derive(Default)]
@@ -20,13 +21,16 @@ pub(super) struct PlanWriter {
     failed: bool,
     bytes_seen: usize,
     buffer: Option<Vec<u8>>,
+    read_plan_shape: bool,
 }
 
 #[pymethods]
 impl PlanWriter {
     fn write(&mut self, data: &[u8]) -> PyResult<usize> {
         self.bytes_seen = self.bytes_seen.saturating_add(data.len());
-        let budget = if self.parser.read_scans {
+        let budget = if self.read_plan_shape {
+            ZERO_SLICE_BYTE_BUDGET
+        } else if self.parser.read_scans {
             IPC_BYTE_BUDGET
         } else {
             SCAN_BYTE_BUDGET
@@ -79,6 +83,45 @@ impl PlanWriter {
         serde_json::from_slice(self.buffer.as_deref()?).ok()
     }
 
+    pub(super) fn for_plan_shape() -> Self {
+        Self {
+            read_plan_shape: true,
+            ..Self::buffered(false)
+        }
+    }
+
+    pub(super) fn plan_shape(&self) -> Option<(usize, Vec<PlanShape<'_>>)> {
+        if self.failed {
+            return None;
+        }
+        let (mut reader, root) = BinaryPlan::new(self.buffer.as_deref()?, usize::MAX)?;
+        let frames = reader.container_len(false)?;
+        for _ in 0..frames {
+            reader.read(b"\x82\xa5value")?;
+            reader.skip_value()?;
+            reader.skip_version()?;
+        }
+        reader.read(b"\xa9dsl_plans")?;
+        let plans = reader.container_len(false)?;
+        let mut slots = Vec::new();
+        let mut shapes = Vec::new();
+        for _ in 0..plans {
+            reader.read(b"\x82\xa5value")?;
+            let shape = if reader.remaining.starts_with(b"\xc0") {
+                reader.byte()?;
+                None
+            } else {
+                Some(reader.read_shape(&slots, &mut shapes, 0)?)
+            };
+            reader.skip_version()?;
+            slots.push(shape);
+        }
+        reader
+            .remaining
+            .is_empty()
+            .then_some((slots.get(root).copied()??, shapes))
+    }
+
     pub(super) fn for_ipc() -> Self {
         Self {
             parser: Parser {
@@ -105,6 +148,14 @@ impl PlanWriter {
     }
 }
 
+#[derive(Default)]
+pub(super) struct PlanShape<'a> {
+    pub kind: &'a [u8],
+    pub inputs: Vec<usize>,
+    pub zero_slice: bool,
+    pub rename: bool,
+}
+
 // Polars 2.1/2.2 store the binary DSL as MessagePack tables. JSON expands
 // each plan and frame reference in place, including repeated cache references.
 struct BinaryPlan<'a> {
@@ -119,7 +170,7 @@ impl<'a> BinaryPlan<'a> {
         Self::estimate(binary, budget).is_some_and(|size| size <= budget)
     }
 
-    fn estimate(binary: &'a [u8], budget: usize) -> Option<usize> {
+    fn new(binary: &'a [u8], budget: usize) -> Option<(Self, usize)> {
         let remaining = binary.strip_prefix(b"DSL_VERSION\x18\x00\x00\x00")?;
         let (version, remaining) = remaining.split_at_checked(64)?;
         if !version.iter().all(u8::is_ascii_hexdigit) {
@@ -134,6 +185,11 @@ impl<'a> BinaryPlan<'a> {
         plan.read(b"\x83\xa4root")?;
         let root = plan.reference()?;
         plan.read(b"\xaadataframes")?;
+        Some((plan, root))
+    }
+
+    fn estimate(binary: &'a [u8], budget: usize) -> Option<usize> {
+        let (mut plan, root) = Self::new(binary, budget)?;
         let frames = plan.container_len(false)?;
         for _ in 0..frames {
             let size = plan.slot_size()?;
@@ -186,10 +242,15 @@ impl<'a> BinaryPlan<'a> {
         self.read(b"\x82\xa3idx")?;
         let marker = self.byte()?;
         let index = usize::try_from(self.unsigned(marker)?).ok()?;
+        self.skip_version()?;
+        Some(index)
+    }
+
+    fn skip_version(&mut self) -> Option<()> {
         self.read(b"\xa7version")?;
         let marker = self.byte()?;
         self.unsigned(marker)?;
-        Some(index)
+        Some(())
     }
 
     fn container_len(&mut self, map: bool) -> Option<usize> {
@@ -224,7 +285,89 @@ impl<'a> BinaryPlan<'a> {
         Some(size)
     }
 
+    fn read_shape(
+        &mut self,
+        slots: &[Option<usize>],
+        shapes: &mut Vec<PlanShape<'a>>,
+        depth: usize,
+    ) -> Option<usize> {
+        // References are resolved by index. The bound only applies to inline nodes.
+        if depth >= 128 {
+            return None;
+        }
+        if self.remaining.starts_with(b"\x82\xa3idx") {
+            return slots.get(self.reference()?).copied()?;
+        }
+        if self.container_len(true)? != 1 {
+            return None;
+        }
+        let marker = self.byte()?;
+        let kind = self.string(marker)?;
+        let mut shape = PlanShape {
+            kind,
+            ..PlanShape::default()
+        };
+        for _ in 0..self.container_len(true)? {
+            let marker = self.byte()?;
+            match self.string(marker)? {
+                b"input" | b"input_left" | b"input_right" | b"dsl" => {
+                    shape
+                        .inputs
+                        .push(self.read_shape(slots, shapes, depth + 1)?);
+                }
+                b"inputs" => {
+                    for _ in 0..self.container_len(false)? {
+                        shape
+                            .inputs
+                            .push(self.read_shape(slots, shapes, depth + 1)?);
+                    }
+                }
+                b"len" if kind == b"Slice" => {
+                    let marker = self.byte()?;
+                    shape.zero_slice = self.unsigned(marker)? == 0;
+                }
+                b"slice" if kind == b"Slice" => {
+                    if self.container_len(true)? != 1 {
+                        return None;
+                    }
+                    let marker = self.byte()?;
+                    if !matches!(self.string(marker)?, b"Positive" | b"Negative") {
+                        return None;
+                    }
+                    for _ in 0..self.container_len(true)? {
+                        let marker = self.byte()?;
+                        if self.string(marker)? == b"len" {
+                            if self.remaining.starts_with(b"\xc0") {
+                                self.byte()?;
+                            } else {
+                                let marker = self.byte()?;
+                                shape.zero_slice = self.unsigned(marker)? == 0;
+                            }
+                        } else {
+                            self.skip_value()?;
+                        }
+                    }
+                }
+                b"function" if kind == b"MapFunction" => {
+                    shape.rename = self.remaining.starts_with(b"\x81\xa6Rename");
+                    self.skip_value()?;
+                }
+                _ => self.skip_value()?,
+            }
+        }
+        shapes.push(shape);
+        Some(shapes.len() - 1)
+    }
+
+    fn skip_value(&mut self) -> Option<()> {
+        self.read_value(false).map(|_| ())
+    }
+
     fn value_size(&mut self) -> Option<usize> {
+        self.read_value(true)
+    }
+
+    fn read_value(&mut self, estimate: bool) -> Option<usize> {
         // Each entry tracks unconsumed elements or key-value pairs.
         let mut pending = vec![(1usize, false)];
         let mut size = 0usize;
@@ -237,12 +380,14 @@ impl<'a> BinaryPlan<'a> {
             let is_frame = if *map {
                 let marker = self.byte()?;
                 let key = self.string(marker)?;
-                size += json_string_size(key) + 1;
+                if estimate {
+                    size += json_string_size(key) + 1;
+                }
                 key == b"df"
             } else {
                 false
             };
-            if self.remaining.starts_with(b"\x82\xa3idx") {
+            if estimate && self.remaining.starts_with(b"\x82\xa3idx") {
                 let index = self.reference()?;
                 let table = if is_frame { &self.frames } else { &self.plans };
                 // Reserve enough for a literal map if this is not a table reference.
@@ -260,17 +405,22 @@ impl<'a> BinaryPlan<'a> {
                         pending.push((count, map));
                     }
                     0xa0..=0xbf | 0xd9..=0xdb => {
-                        size += json_string_size(self.string(marker)?);
+                        let bytes = self.string(marker)?;
+                        if estimate {
+                            size += json_string_size(bytes);
+                        }
                     }
                     0xc4..=0xc6 => {
                         let len = self.integer(1 << (marker - 0xc4))? as usize;
                         let bytes = self.take(len)?;
-                        let digits: usize =
-                            bytes.iter().map(|&byte| decimal_digits(byte.into())).sum();
-                        // UUIDs and 128-bit integers can use a string or number
-                        // in JSON. Other binary payloads use a byte array.
-                        let array = digits + len.saturating_sub(1) + 2;
-                        size += if len == 16 { array.max(40) } else { array };
+                        if estimate {
+                            let digits: usize =
+                                bytes.iter().map(|&byte| decimal_digits(byte.into())).sum();
+                            // UUIDs and 128-bit integers can use a string or number
+                            // in JSON. Other binary payloads use a byte array.
+                            let array = digits + len.saturating_sub(1) + 2;
+                            size += if len == 16 { array.max(40) } else { array };
+                        }
                     }
                     0xca | 0xcb => {
                         self.take(if marker == 0xca { 4 } else { 8 })?;
@@ -781,6 +931,36 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_plan_shape_skips_sibling_literals_and_resolves_shared_scans() {
+        for slice in [
+            &b"\x82\xa5input\x82\xa3idx\x01\xa7version\x01\xa3len\x00"[..],
+            b"\x82\xa5input\x82\xa3idx\x01\xa7version\x01\xa5slice\x81\xa8Negative\x81\xa3len\x00",
+        ] {
+            let mut writer = PlanWriter::for_plan_shape();
+            let mut binary = b"DSL_VERSION\x18\x00\x00\x00".to_vec();
+            binary.extend_from_slice(&[b'a'; 64]);
+            binary.extend_from_slice(b"\x83\xa4root\x82\xa3idx\x02\xa7version\x01");
+            binary.extend_from_slice(b"\xaadataframes\x90\xa9dsl_plans\x93");
+            binary.extend_from_slice(b"\x82\xa5value\xc0\xa7version\x00");
+            binary.extend_from_slice(b"\x82\xa5value\x81\xadDataFrameScan\x80\xa7version\x01");
+            binary.extend_from_slice(b"\x82\xa5value\x81\xa5Union\x82\xa6inputs\x92\x81\xa5Slice");
+            binary.extend_from_slice(slice);
+            binary.extend_from_slice(b"\x82\xa3idx\x01\xa7version\x01\xa4args\xdb");
+            binary.extend_from_slice(&300_000u32.to_be_bytes());
+            binary.resize(binary.len() + 300_000, b'q');
+            binary.extend_from_slice(b"\xa7version\x01");
+            writer.write(&binary).unwrap();
+            let (root, shapes) = writer.plan_shape().unwrap();
+            let [folded, ordinary] = shapes[root].inputs.as_slice() else {
+                panic!("union must have two arms");
+            };
+            assert!(shapes[*folded].zero_slice);
+            assert_eq!(shapes[*ordinary].kind, b"DataFrameScan");
+            assert_eq!(shapes[*folded].inputs, [*ordinary]);
+        }
+    }
 
     #[test]
     fn deep_plan_extracts_join_options_across_writes() {

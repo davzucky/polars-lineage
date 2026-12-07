@@ -7,7 +7,7 @@ use crate::LineageError;
 
 use super::expr::column;
 use super::provenance::{Columns, Provenance};
-use super::RowSources;
+use super::{OrderEpoch, RowSources};
 
 pub(super) fn map_columns(
     id: NodeId,
@@ -59,7 +59,7 @@ pub(super) fn map_columns(
             columns: exploded, ..
         } => {
             for name in exploded {
-                let mut value = lookup(name)?.explode(exploded.len() > 1);
+                let mut value = lookup(name)?.explode();
                 value.is_frame_constant_scalar = false;
                 output.insert(name.clone(), value);
             }
@@ -81,10 +81,30 @@ pub(super) fn map_columns(
                 match field {
                     Some(field) if !field.children.is_empty() => {
                         for child in &field.children {
-                            let scope = rows
-                                .column_rows
-                                .get(unnested_name)
-                                .and_then(|scope| scope.member_scope(&child.name));
+                            let parent = rows.column_rows.get(unnested_name);
+                            let mut scope =
+                                parent.and_then(|scope| scope.member_scope(&child.name));
+                            if parent.is_none_or(|parent| parent.column_rows.is_empty()) {
+                                // A container can have its original shape even when an
+                                // individual member was permuted before packing.
+                                let order = value
+                                    .members
+                                    .as_ref()
+                                    .and_then(|members| members.get(&child.name))
+                                    .and_then(|member| member.row_order.as_deref());
+                                if let Some(order) = order.filter(|order| !order.is_empty()) {
+                                    let scope =
+                                        scope.get_or_insert_with(|| Rc::new(rows.frame_scope()));
+                                    Rc::make_mut(scope).add_epoch(
+                                        &OrderEpoch::StructMember(
+                                            id,
+                                            unnested_name.clone(),
+                                            child.name.clone(),
+                                        ),
+                                        order,
+                                    );
+                                }
+                            }
                             children
                                 .entry(format!("{prefix}{}", child.name))
                                 .or_default()

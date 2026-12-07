@@ -21,13 +21,32 @@ use crate::model::{
 use crate::uri::{parse_dataset_uri, parse_polars_path};
 
 use self::expr::{array_width, column, ExplodedWindowPermutation, Expressions, SortInterner};
-use self::provenance::{normalize, Columns, Provenance};
+use self::provenance::{normalize, Columns, NullPadPosition, Provenance};
 use TransformationSubtype::{
     Filter as FilterEffect, GroupBy as GroupEffect, Identity, Sort as SortEffect,
     Transformation as Transform,
 };
 
-type CollectedHeights = BTreeMap<String, (Option<usize>, Provenance)>;
+type CollectedHeights = BTreeMap<String, CollectedHeight>;
+
+#[derive(Clone)]
+struct CollectedHeight {
+    exact: Option<usize>,
+    rows: RowSources,
+    order: Provenance,
+    element: Provenance,
+}
+
+impl CollectedHeight {
+    fn exploded_rows(&self, grouped: &RowSources) -> RowSources {
+        let mut rows = self.rows.clone();
+        rows.add_ordering(Provenance::merge([
+            self.order.clone(),
+            grouped.ordering.clone(),
+        ]));
+        rows
+    }
+}
 
 #[derive(Clone, Default)]
 struct NodeLineage {
@@ -42,6 +61,10 @@ struct NodeLineage {
 }
 
 // Non-singleton operands determine the length of a successful broadcast.
+fn is_provably_empty(frame: &NodeLineage) -> bool {
+    frame.exact_height == Some(0) && frame.rows.height().is_empty()
+}
+
 fn broadcast_height(heights: impl IntoIterator<Item = Option<usize>>) -> Option<usize> {
     let mut heights = heights.into_iter().peekable();
     let mut all_singletons = heights.peek().is_some();
@@ -110,6 +133,8 @@ enum OrderEpoch {
     FrameSort(NodeId),
     OrderedJoin(NodeId),
     ExprPermutation(NodeId, ExprId, bool),
+    ExplodedColumn(NodeId, usize),
+    StructMember(NodeId, String, String),
     IndependentSeries,
     GeneratedSeries(NodeId, ExprId, bool),
     StableExprSort(usize),
@@ -829,13 +854,14 @@ impl Analyzer<'_> {
                 self.scan_filter(id, &mut value, predicate.as_ref())?;
                 value
             }
-            EmptySliceScan { scan_id, schema } => {
-                let dataset = parse_dataset_uri(None, &format!("dataframe_{scan_id}"), None);
-                let mut value = self.source(vec![dataset], schema, &[]);
-                value.exact_height = Some(0);
-                value.rows = RowSources::default();
-                value
-            }
+            EmptySliceScan { schema, .. } => NodeLineage {
+                columns: schema
+                    .iter()
+                    .map(|field| (field.name.clone(), Provenance::default()))
+                    .collect(),
+                exact_height: Some(0),
+                ..NodeLineage::default()
+            },
             DataFrameScan {
                 scan_id,
                 schema,
@@ -910,7 +936,11 @@ impl Analyzer<'_> {
                 opaque_node(schema, &inputs, description)
             }
             Union { inputs, .. } | HConcat { inputs, .. } => {
-                let branches: Vec<_> = inputs.iter().map(|&input| self.get(input)).collect();
+                let branches: Vec<_> = inputs
+                    .iter()
+                    .map(|&input| self.get(input))
+                    .filter(|branch| !matches!(node, Union { .. }) || !is_provably_empty(branch))
+                    .collect();
                 let mut value = NodeLineage::default();
                 value.inherit(&branches);
                 if !matches!(node, Union { .. }) {
@@ -1017,7 +1047,9 @@ impl Analyzer<'_> {
                             }
                             let source = source.clone();
                             let source = match &padding[index] {
-                                Some(control) => source.with_trailing_padding(control),
+                                Some(control) => {
+                                    source.with_padding(control, NullPadPosition::Trailing)
+                                }
                                 None => source,
                             };
                             let rows = match branch.rows.column_rows.get(&field.name) {
@@ -1294,23 +1326,24 @@ impl Analyzer<'_> {
                         Provenance::merge(by.iter().zip(keys).filter_map(|(key, (_, dep))| {
                             varying.contains(&key.expr).then(|| dep.into_list_value())
                         }));
-                    let partition_order = if varying.len() == 1 {
-                        expressions
-                            .value(varying[0])?
-                            .into_list_value()
-                            .without_row_order()
-                            .indirect(SortEffect, "sort")
-                    } else {
-                        Provenance::default()
-                    };
+                    let partition_order = expressions
+                        .value(varying[0])?
+                        .into_list_value()
+                        .without_row_order()
+                        .indirect(SortEffect, "sort");
+                    let fixed_height =
+                        value.exact_height.is_some() && value.rows.height().is_empty();
                     value.add_dataset_lineage(deps.clone(), SortEffect, "sort");
-                    let order = Provenance::merge(
-                        std::iter::once(deps).chain(
-                            key_rows
-                                .into_iter()
-                                .flat_map(|rows| [rows.all(), rows.ordering]),
-                        ),
-                    )
+                    let order = Provenance::merge(std::iter::once(deps).chain(
+                        key_rows.into_iter().flat_map(|rows| {
+                            let membership = if fixed_height {
+                                rows.all().without_row_counts()
+                            } else {
+                                rows.all()
+                            };
+                            [membership, rows.ordering]
+                        }),
+                    ))
                     .indirect(SortEffect, "sort");
                     // The new positions are reached by sorting the prior sequence.
                     let position_order =
@@ -1327,10 +1360,7 @@ impl Analyzer<'_> {
                                 partitions.iter().all(|key| prefix.contains(key))
                             }) {
                                 column.clear_row_order();
-                                if column.is_window_partition_count
-                                    && partitions.len() == 1
-                                    && varying.len() == 1
-                                {
+                                if column.is_window_partition_count && partitions.len() == 1 {
                                     partition_counts.push((
                                         name.clone(),
                                         value.rows.column_scope(name, &frame).clone(),
@@ -1338,7 +1368,7 @@ impl Analyzer<'_> {
                                 }
                             }
                         }
-                        *column = std::mem::take(column).expose_null_padding();
+                        *column = std::mem::take(column).permute_null_padding();
                     }
                     value.rows.sort_order(&order, &key_scopes);
                     // A frame sort shifts existing operands together. A series
@@ -1422,10 +1452,19 @@ impl Analyzer<'_> {
                 let mut collected_heights = BTreeMap::new();
                 if *kind == GroupKind::Keys {
                     for agg in aggs {
-                        if expressions.collects_every_group_row(agg.expr)? {
+                        if let Some(element) = expressions.group_collected_element(agg.expr)? {
                             collected_heights.insert(
                                 agg.output_name.clone(),
-                                (upstream.exact_height, upstream.rows.height()),
+                                CollectedHeight {
+                                    exact: upstream.exact_height,
+                                    rows: upstream.rows.frame_scope(),
+                                    order: Provenance::merge([
+                                        key_deps.clone(),
+                                        key_alignment.clone(),
+                                    ])
+                                    .indirect(GroupEffect, "group by order"),
+                                    element,
+                                },
                             );
                         }
                     }
@@ -1442,6 +1481,7 @@ impl Analyzer<'_> {
                         .collect(),
                     dataset_lineage: upstream.dataset_lineage.clone(),
                     rows,
+                    exact_height: is_provably_empty(&upstream).then_some(0),
                     ..NodeLineage::default()
                 };
                 value.dataset_lineage.extend(key_alignment.dependencies());
@@ -1572,9 +1612,11 @@ impl Analyzer<'_> {
                     let collected = columns
                         .iter()
                         .find_map(|name| upstream.collected_heights.get(name));
-                    if let Some((exact, height)) = collected {
-                        value.exact_height = *exact;
-                        value.rows.set_height(height.clone(), Provenance::default());
+                    if let Some(collected) = collected {
+                        value.exact_height = collected.exact;
+                        value
+                            .rows
+                            .set_height(collected.rows.height(), Provenance::default());
                     } else if width.is_none() && value.exact_height.is_none() {
                         let mut cardinality =
                             Provenance::merge(exploded.into_iter().map(Provenance::list_length));
@@ -1590,6 +1632,32 @@ impl Analyzer<'_> {
                         } else {
                             value.rows.add_presence(cardinality);
                         }
+                    }
+                    let frame = value.rows.frame_scope();
+                    for (index, name) in columns.iter().enumerate() {
+                        let list = column(&upstream.columns, id, name)?;
+                        let collected = upstream.collected_heights.get(name);
+                        let order = list.list_order.first().filter(|order| !order.is_empty());
+                        if collected.is_none() && order.is_none() {
+                            continue;
+                        }
+                        let existing = value.rows.column_scope(name, &frame);
+                        let mut rows = if let Some(collected) = collected {
+                            let exploded = value
+                                .columns
+                                .get_mut(name)
+                                .ok_or_else(|| missing(id, name))?;
+                            *exploded =
+                                std::mem::take(exploded).with_element_shape(&collected.element);
+                            collected.exploded_rows(existing)
+                        } else {
+                            existing.clone()
+                        };
+                        if let Some(order) = order {
+                            rows.add_epoch(&OrderEpoch::ExplodedColumn(id, index), order);
+                        }
+                        rows.share_height(&frame);
+                        value.rows.column_rows.insert(name.clone(), Rc::new(rows));
                     }
                     if value.exact_height.is_some() {
                         value.rows.clear_height();
@@ -1664,17 +1732,17 @@ impl Analyzer<'_> {
                     value.rows.include_ordering_in_membership();
                     if *offset < 0 {
                         value.rows.add_membership(input_height);
-                        let frame = value.rows.frame_scope();
-                        for (name, column) in &value.columns {
-                            let padding = column.null_padding();
-                            if !padding.is_empty() {
-                                let rows = value
-                                    .rows
-                                    .column_rows
-                                    .entry(name.clone())
-                                    .or_insert_with(|| Rc::new(frame.clone()));
-                                Rc::make_mut(rows).add_membership(padding);
-                            }
+                    }
+                    let frame = value.rows.frame_scope();
+                    for (name, column) in &value.columns {
+                        let padding = column.sliced_padding(Some(i128::from(*offset)));
+                        if !padding.is_empty() {
+                            let rows = value
+                                .rows
+                                .column_rows
+                                .entry(name.clone())
+                                .or_insert_with(|| Rc::new(frame.clone()));
+                            Rc::make_mut(rows).add_membership(padding);
                         }
                     }
                 }
@@ -1758,6 +1826,12 @@ impl Analyzer<'_> {
         value
             .collected_heights
             .retain(|name, _| value.columns.contains_key(name));
+        if matches!(node, Slice { .. }) && is_provably_empty(&value) {
+            value.rows = RowSources::default();
+            for column in value.columns.values_mut() {
+                *column = Provenance::default();
+            }
+        }
         normalize(&mut value.dataset_lineage);
         for field in schema {
             if let (Some(width), Some(column)) = (
@@ -1810,7 +1884,13 @@ impl Analyzer<'_> {
         subtype: TransformationSubtype,
         description: &str,
     ) -> Result<(), LineageError> {
+        if is_provably_empty(value) {
+            return Ok(());
+        }
         let mut expressions = self.expressions(id, value);
+        let non_null = expressions
+            .non_null_column(predicate.expr)?
+            .map(str::to_owned);
         let predicate_value = expressions.value(predicate.expr)?;
         let deps = predicate_value.clone().observe_row_order();
         let count_deps = predicate_value
@@ -1848,12 +1928,32 @@ impl Analyzer<'_> {
             .then_some(*join)
         });
         let (presence, multiplicity) = value.rows.height_parts();
-        let height = Provenance::merge(
-            [presence.clone(), count_deps]
-                .into_iter()
-                .chain(predicate_rows.as_ref().map(RowSources::all)),
-        );
-        let multiplicity = multiplicity.clone();
+        let (height, multiplicity) = match non_null.as_deref() {
+            Some(name) if value.columns[name].has_null_padding() => {
+                // Every padding row fails this predicate. Only the checked
+                // operand's real rows and their null mask can affect the count.
+                let frame = value.rows.frame_scope();
+                let scope = value.rows.column_scope(name, &frame);
+                let nulls = value.columns[name]
+                    .clone()
+                    .without_null_padding()
+                    .outer_null_sources()
+                    .without_row_order()
+                    .indirect(subtype.clone(), description);
+                (
+                    Provenance::merge([scope.all(), nulls]),
+                    Provenance::default(),
+                )
+            }
+            _ => (
+                Provenance::merge([
+                    presence.clone(),
+                    count_deps,
+                    predicate_rows.as_ref().unwrap_or(&value.rows).all(),
+                ]),
+                multiplicity.clone(),
+            ),
+        };
         value.exact_height = None;
         value.collected_heights.clear();
         value.rows.activate(predicate_rows, &value.columns);
@@ -1871,6 +1971,15 @@ impl Analyzer<'_> {
         }
         value.add_row_dependencies(deps, subtype, description);
         value.rows.set_height(height, multiplicity);
+        if let Some(name) = non_null.as_deref() {
+            let column = value
+                .columns
+                .get_mut(name)
+                .ok_or_else(|| missing(id, name))?;
+            *column = std::mem::take(column)
+                .without_null_padding()
+                .with_non_null_outer();
+        }
         Ok(())
     }
 
@@ -2087,7 +2196,7 @@ fn union_columns(schema: &[FieldSchema], branches: &[Rc<NodeLineage>]) -> Column
                         .get(&field.name)
                         .cloned()
                         .unwrap_or_default()
-                        .expose_null_padding()
+                        .permute_null_padding()
                 })
                 .collect();
             (field.name.clone(), Provenance::merge_union(sources))

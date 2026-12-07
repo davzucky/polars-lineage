@@ -533,7 +533,7 @@ def test_slice_counts_and_multiset_reductions(flip: bool, validate_event: Any) -
         fixed.select(out=x.sum()),
         [30 if flip else 24],
         validate_event,
-        required={"A.*", "A.k", "A.x"},
+        required={"A.k", "A.x"},
     )
     frame = source(idx=[0, 1, 1], w=[3, 2, 1] if flip else [1, 2, 3])
     for series, keep_order in [(pl.Series([10, 20]), False), (pl.Series([10.0, 20.0]), True)]:

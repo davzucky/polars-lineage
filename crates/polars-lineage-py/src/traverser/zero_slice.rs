@@ -1,86 +1,103 @@
 //! Recover a literal zero slice when Polars has replaced it with an empty scan.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use polars_lineage_core::ir::{NodeId, PlanNode};
 use pyo3::prelude::*;
-use serde_json::Value;
 
 use super::{plan_json::PlanWriter, Walker};
 
 impl Walker<'_, '_> {
     pub(super) fn recover_zero_slices(&mut self, empty_scans: &BTreeSet<NodeId>) {
-        if let Some(ids) = self.folded_zero_slices(empty_scans) {
-            for id in ids {
-                let schema = self.nodes[&id].schema().to_vec();
-                self.nodes.insert(
-                    id,
-                    PlanNode::EmptySliceScan {
-                        scan_id: id,
-                        schema,
-                    },
-                );
+        let matches = self.match_empty_scans(empty_scans).unwrap_or_default();
+        for &id in empty_scans {
+            let schema = self.nodes[&id].schema().to_vec();
+            match matches.get(&id) {
+                Some(true) => {
+                    self.nodes.insert(
+                        id,
+                        PlanNode::EmptySliceScan {
+                            scan_id: id,
+                            schema,
+                        },
+                    );
+                }
+                Some(false) => {}
+                None => {
+                    let scan = self.synthetic_node(self.nodes[&id].clone());
+                    self.nodes.insert(
+                        id,
+                        PlanNode::Opaque {
+                            inputs: vec![scan],
+                            description: "unresolved empty scan origin".into(),
+                            schema,
+                        },
+                    );
+                }
             }
         }
     }
 
-    fn folded_zero_slices(&self, empty_scans: &BTreeSet<NodeId>) -> Option<BTreeSet<NodeId>> {
-        if !self
-            .plan_serialization_preflight(false, None, |_, _| Ok(()))
-            .ok()?
-        {
-            return None;
-        }
+    fn match_empty_scans(&self, empty_scans: &BTreeSet<NodeId>) -> Option<BTreeMap<NodeId, bool>> {
         let py = self.frame.py();
-        let ldf = self.frame.getattr("_ldf").ok()?;
-        let binary = Py::new(py, PlanWriter::buffered(false)).ok()?;
-        ldf.call_method1("serialize_binary", (binary.bind(py),))
+        let writer = Py::new(py, PlanWriter::for_plan_shape()).ok()?;
+        self.frame
+            .getattr("_ldf")
+            .ok()?
+            .call_method1("serialize_binary", (writer.bind(py),))
             .ok()?;
-        if !binary.borrow(py).binary_fits_budget() {
-            return None;
-        }
-        let writer = Py::new(py, PlanWriter::buffered(false)).ok()?;
-        ldf.call_method1("serialize_json", (writer.bind(py),))
-            .ok()?;
-        let plan = writer.borrow(py).buffered_json()?;
+        let writer = writer.borrow(py);
+        let (root, plan) = writer.plan_shape()?;
 
-        // Match corresponding plan edges. An unrelated empty DataFrameScan, even
-        // one in a sibling branch of a zero slice, still represents source rows.
-        let mut pending = vec![(self.root, &plan)];
-        let mut folded = BTreeSet::new();
-        let mut other_occurrences = BTreeSet::new();
+        // Traverse corresponding edges so a real empty DataFrameScan in a
+        // sibling arm remains a source. Plan table references can share nodes.
+        let mut pending = vec![(self.root, root)];
+        let mut visited = BTreeSet::new();
+        let mut matches = BTreeMap::new();
         while let Some((id, dsl)) = pending.pop() {
+            if !visited.insert((id, dsl)) {
+                continue;
+            }
+            let shape = plan.get(dsl)?;
+            if shape.kind == b"IR" {
+                if let [child] = shape.inputs.as_slice() {
+                    pending.push((id, *child));
+                }
+                continue;
+            }
             if empty_scans.contains(&id) {
-                // Polars 2.1 stores the bounds directly. 2.2 separates positive
-                // and negative offsets in the serialized slice.
-                let is_zero = [
-                    "/Slice/len",
-                    "/Slice/slice/Positive/len",
-                    "/Slice/slice/Negative/len",
-                ]
-                .into_iter()
-                .any(|ptr| dsl.pointer(ptr).and_then(Value::as_u64) == Some(0));
-                if is_zero {
-                    folded.insert(id);
-                } else {
-                    other_occurrences.insert(id);
+                if shape.zero_slice || shape.kind == b"DataFrameScan" {
+                    matches
+                        .entry(id)
+                        .and_modify(|folded| *folded &= shape.zero_slice)
+                        .or_insert(shape.zero_slice);
                 }
                 continue;
             }
             use PlanNode::*;
-            let (name, input) = match self.nodes.get(&id)? {
-                Select { input, .. } | SimpleProjection { input, .. } => ("Select", input),
-                HStack { input, .. } => ("HStack", input),
-                Filter { input, .. } => ("Filter", input),
-                Sort { input, .. } => ("Sort", input),
-                Slice { input, .. } => ("Slice", input),
-                GroupBy { input, .. } => ("GroupBy", input),
-                Distinct { input, .. } => ("Distinct", input),
-                MapFunction { input, .. } => ("MapFunction", input),
-                Sink { input, .. } => ("Sink", input),
+            let (kind, inputs): (&[u8], &[NodeId]) = match self.nodes.get(&id)? {
+                Select { input, .. } | SimpleProjection { input, .. } => (
+                    if shape.rename {
+                        b"MapFunction"
+                    } else {
+                        b"Select"
+                    },
+                    std::slice::from_ref(input),
+                ),
+                Reduce { input, .. } => (b"Select", std::slice::from_ref(input)),
+                HStack { input, .. } => (b"HStack", std::slice::from_ref(input)),
+                Filter { input, .. } => (b"Filter", std::slice::from_ref(input)),
+                Sort { input, .. } => (b"Sort", std::slice::from_ref(input)),
+                Slice { input, .. } => (b"Slice", std::slice::from_ref(input)),
+                GroupBy { input, .. } => (b"GroupBy", std::slice::from_ref(input)),
+                Distinct { input, .. } => (b"Distinct", std::slice::from_ref(input)),
+                MapFunction { input, .. } => (b"MapFunction", std::slice::from_ref(input)),
+                Sink { input, .. } => (b"Sink", std::slice::from_ref(input)),
                 Cache {
                     input, cache_id, ..
-                } if !self.source_tags.contains_key(cache_id) => ("Cache", input),
+                } if !self.source_tags.contains_key(cache_id) => {
+                    (b"Cache", std::slice::from_ref(input))
+                }
                 Join {
                     input_left,
                     input_right,
@@ -91,44 +108,26 @@ impl Walker<'_, '_> {
                     input_right,
                     ..
                 } => {
-                    let name = if matches!(self.nodes[&id], Join { .. }) {
-                        "Join"
+                    let kind = if matches!(self.nodes[&id], Join { .. }) {
+                        b"Join".as_slice()
                     } else {
-                        "MergeSorted"
+                        b"MergeSorted"
                     };
-                    if let Some(node) = dsl.get(name) {
-                        if let (Some(left), Some(right)) =
-                            (node.get("input_left"), node.get("input_right"))
-                        {
-                            pending.extend([(*input_left, left), (*input_right, right)]);
+                    if shape.kind == kind {
+                        if let [left, right] = shape.inputs.as_slice() {
+                            pending.extend([(*input_left, *left), (*input_right, *right)]);
                         }
                     }
                     continue;
                 }
-                Union { inputs, .. } | HConcat { inputs, .. } => {
-                    let name = if matches!(self.nodes[&id], Union { .. }) {
-                        "Union"
-                    } else {
-                        "HConcat"
-                    };
-                    if let Some(children) = dsl
-                        .get(name)
-                        .and_then(|node| node.get("inputs"))
-                        .and_then(Value::as_array)
-                    {
-                        if children.len() == inputs.len() {
-                            pending.extend(inputs.iter().copied().zip(children));
-                        }
-                    }
-                    continue;
-                }
+                Union { inputs, .. } => (b"Union", inputs),
+                HConcat { inputs, .. } => (b"HConcat", inputs),
                 _ => continue,
             };
-            if let Some(child) = dsl.get(name).and_then(|node| node.get("input")) {
-                pending.push((*input, child));
+            if shape.kind == kind && shape.inputs.len() == inputs.len() {
+                pending.extend(inputs.iter().copied().zip(shape.inputs.iter().copied()));
             }
         }
-        folded.retain(|id| !other_occurrences.contains(id));
-        Some(folded)
+        Some(matches)
     }
 }
