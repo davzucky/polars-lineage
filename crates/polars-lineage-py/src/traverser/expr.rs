@@ -154,7 +154,7 @@ impl<'py> Walker<'_, 'py> {
             if let ExprNode::Cast {
                 expr,
                 dtype,
-                options: Some(options @ 1),
+                options: Some(options @ (1 | 2)),
             } = &mut node
             {
                 let source = self.in_expr_scope(scope, || {
@@ -162,8 +162,8 @@ impl<'py> Walker<'_, 'py> {
                 })?;
                 if let Some(source) = source {
                     if infallible_numeric_cast(&string(&source)?, dtype) {
-                        // An implicit widening cast is marked non-strict in Polars.
-                        // It has the same value and null mask as a strict cast.
+                        // Polars can lower strict widenings to overflowing casts.
+                        // All cast modes agree for a proven widening.
                         *options = 0;
                     }
                 }
@@ -582,18 +582,23 @@ fn infallible_numeric_cast(source: &str, target: &str) -> bool {
         } else {
             (true, dtype.strip_prefix("Int")?)
         };
-        Some((signed, width.parse().ok()?))
+        let width = width.parse().ok()?;
+        matches!(width, 8 | 16 | 32 | 64 | 128).then_some((signed, width))
     }
     match (integer(source), integer(target)) {
         (Some((source_signed, source_width)), Some((target_signed, target_width))) => {
             (source_signed == target_signed && source_width <= target_width)
                 || (!source_signed && target_signed && source_width < target_width)
         }
-        (Some((_, width)), None) => target == "Float64" || (target == "Float32" && width <= 64),
+        (Some((_, width)), None) => {
+            matches!(target, "Float32" | "Float64") || (target == "Float16" && width == 8)
+        }
         (None, Some(_)) => source == "Boolean",
         (None, None) => matches!(
             (source, target),
-            ("Float32" | "Float64" | "Boolean", "Float64") | ("Float32" | "Boolean", "Float32")
+            ("Boolean" | "Float16", "Float16" | "Float32" | "Float64")
+                | ("Float32", "Float32" | "Float64")
+                | ("Float64", "Float64")
         ),
     }
 }

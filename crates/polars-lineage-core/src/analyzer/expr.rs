@@ -752,6 +752,25 @@ impl<'a> Expressions<'a> {
         Ok(false)
     }
 
+    fn is_order_invariant_scalar_reduction(&self, mut id: ExprId) -> Result<bool, LineageError> {
+        loop {
+            match self.expression(id)? {
+                ExprNode::Alias { expr, .. } | ExprNode::Cast { expr, .. } => id = *expr,
+                ExprNode::Len => return Ok(true),
+                ExprNode::Agg { name, args }
+                    if is_order_invariant_reduction(name)
+                        || matches!(
+                            name.as_str(),
+                            "len" | "n_unique" | "approx_n_unique" | "null_count"
+                        ) =>
+                {
+                    return self.permutation_equivariant(args.iter().copied());
+                }
+                _ => return Ok(false),
+            }
+        }
+    }
+
     pub fn has_positional_operand(&self, id: ExprId) -> Result<bool, LineageError> {
         let mut pending = vec![id];
         let mut visited = BTreeSet::new();
@@ -886,11 +905,12 @@ impl<'a> Expressions<'a> {
         partition_by: &[ExprId],
         order_by: &[ExprId],
         one_row_per_group: bool,
+        body_epochs: Vec<OrderEpoch>,
     ) -> Result<OrderEpoch, LineageError> {
         let distinct = OrderEpoch::ExprSort(self.node, id, self.nonempty_group);
-        // Bodies that emit multiple rows can change positions within a group.
+        // Multi-row bodies need a known within-group permutation to share an epoch.
         // The IR also lacks the direction and null placement of explicit order keys.
-        if !one_row_per_group || !order_by.is_empty() {
+        if (!one_row_per_group && body_epochs.is_empty()) || !order_by.is_empty() {
             return Ok(distinct);
         }
         let mut keys = Vec::with_capacity(partition_by.len());
@@ -904,6 +924,7 @@ impl<'a> Expressions<'a> {
             self.node,
             self.nonempty_group,
             keys,
+            body_epochs,
         ))
     }
 
@@ -1673,6 +1694,18 @@ impl<'a> Expressions<'a> {
                         && !rolling
                         && height.preserves_input_height()
                         && !self.permutation_equivariant([*function])?);
+                let one_row_per_group = height.is_fixed() && !height.has_series_literal;
+                let order_by = if *explode_mapping
+                    && one_row_per_group
+                    && !body_uses_order
+                    && !order_by.is_empty()
+                    && self.is_order_invariant_scalar_reduction(*function)?
+                {
+                    // Ordering within a group cannot change its reduction or its encounter order.
+                    &[][..]
+                } else {
+                    order_by.as_slice()
+                };
                 let ordered_values = !order_by.is_empty()
                     && (produces_list
                         || body_uses_order
@@ -1694,16 +1727,36 @@ impl<'a> Expressions<'a> {
                             rows.add_ordering(keys.ordering);
                         }
                         if *explode_mapping {
+                            let body_epochs = if order_by.is_empty()
+                                && !body_uses_order
+                                && height.preserves_input_height()
+                            {
+                                height
+                                    .scoped_rows()
+                                    .into_iter()
+                                    .flat_map(|scope| scope.epochs.into_keys())
+                                    .filter(|epoch| !rows.epochs.contains_key(epoch))
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
                             let epoch = self.exploded_window_epoch(
                                 id,
                                 partition_by,
                                 order_by,
-                                height.is_fixed() && !height.has_series_literal,
+                                one_row_per_group,
+                                body_epochs,
                             )?;
-                            let order = Provenance::merge([
-                                rows.ordering.clone(),
-                                self.window_order(order_by, true)?,
-                            ]);
+                            let body_order = value
+                                .row_order
+                                .as_deref()
+                                .filter(|_| !one_row_per_group)
+                                .cloned();
+                            let order = Provenance::merge(
+                                [rows.ordering.clone(), self.window_order(order_by, true)?]
+                                    .into_iter()
+                                    .chain(body_order),
+                            );
                             rows.epochs.insert(epoch, order);
                         }
                         self.window_rows

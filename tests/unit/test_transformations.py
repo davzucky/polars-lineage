@@ -4772,3 +4772,136 @@ def test_exploded_window_alignment_tracks_partition_encounter_order(
     assert "A.k" not in _round20_refs(
         same_partition.select(out=(c("n") * c("m")).sum()), validate_event
     )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("projected", [False, True])
+@pytest.mark.parametrize("shared_sort", [False, True])
+def test_exploded_window_body_sort_is_observed_when_paired(
+    projected: bool, reverse: bool, shared_sort: bool, validate_event: Any
+) -> None:
+    c = pl.col
+    frame = _round20_source(
+        "A", g=[0, 0, 1], x=[1, 2, 3], y=[3, 4, 5], w=[2, 1, 0] if reverse else [0, 1, 2]
+    )
+    a = c("x").sort_by("w", maintain_order=True).over("g", mapping_strategy="explode")
+    y = c("y").sort_by("w", maintain_order=True) if shared_sort else c("y")
+    b = y.over("g", mapping_strategy="explode")
+    if projected:
+        frame = frame.select(a=a, b=b)
+        a, b = c("a"), c("b")
+    paired = frame.select(out=(a * b).sum())
+    assert paired.collect().item() == (25 if reverse and not shared_sort else 26)
+    refs = {"A.g", "A.x", "A.y"} if shared_sort else {"A.g", "A.w", "A.x", "A.y"}
+    assert _round20_refs(paired, validate_event) == refs
+    single = frame.select(out=a.sum())
+    assert single.collect().item() == 6
+    assert _round20_refs(single, validate_event) == {"A.g", "A.x"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("projected", [False, True])
+def test_ordered_scalar_exploded_windows_share_group_order(
+    projected: bool, reverse: bool, validate_event: Any
+) -> None:
+    c = pl.col
+    order = [2, 1, 0] if reverse else [0, 1, 2]
+    frame = _round20_source("A", g=[0, 0, 1], x=[1, 2, 7], y=[3, 4, 5], k=order, w=order[::-1])
+    frame = frame.sort("k")
+    a, b = (c(n).sum().over("g", order_by="w", mapping_strategy="explode") for n in ("x", "y"))
+    if projected:
+        frame = frame.select(a=a, b=b)
+        a, b = c("a"), c("b")
+    paired = frame.select(out=(a * b).sum())
+    assert paired.collect().item() == 56
+    assert _round20_refs(paired, validate_event) == {"A.g", "A.x", "A.y"}
+    first = frame.select(out=a.first())
+    assert first.collect().item() == (7 if reverse else 3)
+    assert _round20_refs(first, validate_event) == {"A.g", "A.k", "A.x"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_scalar_window_reduction_observes_order_sensitive_pairing(
+    reverse: bool, validate_event: Any
+) -> None:
+    c = pl.col
+    frame = _round20_source(
+        "A",
+        g=[0, 0, 1],
+        x=[1, 2, 3],
+        y=[3, 4, 5],
+        k=[0, 1, 2],
+        w=[2, 1, 0] if reverse else [0, 1, 2],
+    )
+    paired = c("x").sort_by("k", maintain_order=True) * c("y")
+    query = frame.select(out=paired.sum().over("g", order_by="w", mapping_strategy="explode").sum())
+    assert query.collect().item() == (25 if reverse else 26)
+    assert _round20_refs(query, validate_event) == {"A.g", "A.k", "A.w", "A.x", "A.y"}
+
+
+@pytest.mark.parametrize("validation", ["m:1", "1:1"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_validated_left_join_preserves_payload_without_key_alignment(
+    reverse: bool, validation: Any, validate_event: Any
+) -> None:
+    c = pl.col
+    order = [2, 1, 0] if reverse else [0, 1, 2]
+    left = _round20_source("L", a=[1, 2, 3], b=[4, 5, 6], p=[3, 4, 5], k=order)
+    left = left.select(*(c(n).sort_by("k", maintain_order=True) for n in ("a", "b")), "p")
+    right = _round20_source("R", a=[1], b=[4], z=[10])
+    joined = left.join(right, on=["a", "b"], how="left", validate=validation, maintain_order="left")
+    for reduction, expected, refs in [
+        (c("p").sum(), 12, {"L.p"}),
+        (c("p").len(), 3, {"L.*"}),
+        (c("p").first(), 3, {"L.p"}),
+    ]:
+        query = joined.select(out=reduction)
+        assert query.collect().item() == expected
+        assert _round20_refs(query, validate_event) == refs
+    weighted = joined.select(out=(c("p") * c("z")).sum())
+    assert weighted.collect().item() == (50 if reverse else 30)
+    assert {"L.k", "L.p", "R.z"} <= _round20_refs(weighted, validate_event)
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "widening"),
+    [
+        (pl.Float32, pl.Float64, True),
+        (pl.Float16, pl.Float32, True),
+        (pl.Int8, pl.Float16, True),
+        (pl.UInt8, pl.Float16, True),
+        (pl.Boolean, pl.Float16, True),
+        (pl.Int64, pl.Int128, True),
+        (pl.UInt64, pl.UInt128, True),
+        (pl.UInt64, pl.Int128, True),
+        (pl.Int128, pl.Float32, True),
+        (pl.UInt128, pl.Float32, True),
+        (pl.Int64, pl.Int8, False),
+        (pl.Int8, pl.UInt16, False),
+        (pl.UInt128, pl.Int128, False),
+    ],
+)
+def test_stable_sort_normalizes_strict_only_for_infallible_casts(
+    source: Any, target: Any, widening: bool, validate_event: Any
+) -> None:
+    c = pl.col
+    keys = [True, False, True] if source == pl.Boolean else [2, 0, 1]
+    frame = _round20_source("A", x=[1, 2, 3], y=[3, 4, 5], k=pl.Series(keys, dtype=source))
+    a = c("x").sort_by(c("k").cast(target), maintain_order=True)
+    b = c("y").sort_by(c("k").cast(target, strict=False), maintain_order=True)
+    query = frame.select(out=(a * b).sum())
+    assert query.collect().item() == 26
+    refs = {"A.x", "A.y"} if widening else {"A.k", "A.x", "A.y"}
+    assert _round20_refs(query, validate_event) == refs
+
+
+@pytest.mark.parametrize("target", [pl.Float32, pl.Float64])
+def test_float16_promotion_preserves_non_nullable_length(target: Any, validate_event: Any) -> None:
+    c = pl.col
+    frame = _round20_source("A", x=[7, 9], k=[2, 1], y=pl.Series([None, 2.0], dtype=target))
+    size = pl.concat_list(c("x").sort_by("k", maintain_order=True)).list.len()
+    product = size.cast(pl.Float16) * c("y")
+    assert frame.select(out=product).collect_schema()["out"] == target
+    query = frame.select(out=product.is_null())
+    assert query.collect()["out"].to_list() == [True, False]
+    assert _round20_refs(query, validate_event) == {"A.y"}

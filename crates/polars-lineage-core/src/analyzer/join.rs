@@ -336,6 +336,7 @@ impl Analyzer<'_> {
                 JoinOrder::Left => left.rows.ordering.clone(),
                 JoinOrder::LeftRight if preserves_left => left.rows.ordering.clone(),
                 JoinOrder::Right => right.rows.ordering.clone(),
+                JoinOrder::RightLeft if preserves_right => right.rows.ordering.clone(),
                 JoinOrder::LeftRight | JoinOrder::RightLeft => {
                     Provenance::merge([left.rows.ordering.clone(), right.rows.ordering.clone()])
                 }
@@ -364,8 +365,10 @@ impl Analyzer<'_> {
         }
         if composite {
             // Order-sensitive consumers can still observe the key sequence.
-            let ordered_left = !preserves_left
-                || matches!(maintain_order, JoinOrder::Right | JoinOrder::RightLeft);
+            let ordered_left = (!preserves_left
+                || matches!(maintain_order, JoinOrder::Right | JoinOrder::RightLeft))
+                && (!preserves_right
+                    || matches!(maintain_order, JoinOrder::Left | JoinOrder::LeftRight));
             let ordered_right = !left_only
                 && (!preserves_right
                     || matches!(maintain_order, JoinOrder::Left | JoinOrder::LeftRight))
@@ -410,13 +413,15 @@ impl Analyzer<'_> {
             let matched_keys = if is_right { matched_to_left } else { None };
             let follows_left_order =
                 matches!(maintain_order, JoinOrder::Left | JoinOrder::LeftRight);
+            // A validated outer join carries each preserved row exactly once.
+            let matches_payload = !preserves_input || *join_type == JoinKind::AsOf;
             let (rows, alignment) = input_scope.join_scope(&JoinScope {
                 node: id,
                 is_right,
                 cartesian,
                 input: &input.rows,
                 output: preserved_scope,
-                payload_keys: (!left_on.is_empty()).then_some(keys),
+                payload_keys: (matches_payload && !left_on.is_empty()).then_some(keys),
                 matched_keys,
                 skip_input_order: is_right && unique_right_in_left_order,
                 follows_left_order,

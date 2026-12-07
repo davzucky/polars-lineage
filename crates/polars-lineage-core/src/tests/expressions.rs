@@ -2289,3 +2289,169 @@ fn exploded_windows_with_different_partitions_observe_frame_order_when_paired() 
     let result = analyze(&graph).unwrap();
     assert!(!refs(deps(&result, "out")).contains(&("dataframe_0", "k")));
 }
+
+#[test]
+fn exploded_window_body_sort_is_observed_when_paired() {
+    let window = |function| ExprNode::Window {
+        function,
+        partition_by: vec![2],
+        order_by: vec![],
+        explode_mapping: true,
+        join_mapping: false,
+        rolling: false,
+    };
+    let sum = |expr| ExprNode::Agg {
+        name: "sum".into(),
+        args: vec![expr],
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "y", "g", "w"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("a", 5), named("b", 6)],
+                schema: schema(&["a", "b"]),
+            },
+            PlanNode::Select {
+                input: 1,
+                exprs: vec![named("out", 10), named("single", 11)],
+                schema: schema(&["out", "single"]),
+            },
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("g"),
+            col("w"),
+            ExprNode::SortBy {
+                expr: 0,
+                by: vec![3],
+                stable: Some(StableSortOptions {
+                    descending: vec![false],
+                    nulls_last: vec![false],
+                }),
+            },
+            window(4),
+            window(1),
+            col("a"),
+            col("b"),
+            ExprNode::BinaryExpr {
+                left: 7,
+                right: 8,
+                op: "Operator.Multiply".into(),
+            },
+            sum(9),
+            sum(7),
+        ],
+    );
+    for projected in [true, false] {
+        if !projected {
+            graph.nodes.insert(
+                2,
+                PlanNode::Select {
+                    input: 0,
+                    exprs: vec![named("out", 10), named("single", 11)],
+                    schema: schema(&["out", "single"]),
+                },
+            );
+            graph.exprs.insert(
+                9,
+                ExprNode::BinaryExpr {
+                    left: 5,
+                    right: 6,
+                    op: "Operator.Multiply".into(),
+                },
+            );
+            graph.exprs.insert(11, sum(5));
+        }
+        let result = analyze(&graph).unwrap();
+        assert_eq!(
+            refs(deps(&result, "out")),
+            [
+                ("dataframe_0", "g"),
+                ("dataframe_0", "w"),
+                ("dataframe_0", "x"),
+                ("dataframe_0", "y"),
+            ],
+            "projected={projected}",
+        );
+        assert_eq!(
+            refs(deps(&result, "single")),
+            [("dataframe_0", "g"), ("dataframe_0", "x")],
+            "projected={projected}",
+        );
+    }
+}
+
+#[test]
+fn ordered_scalar_exploded_windows_share_group_order() {
+    let agg = |name: &str, expr| ExprNode::Agg {
+        name: name.into(),
+        args: vec![expr],
+    };
+    let window = |function| ExprNode::Window {
+        function,
+        partition_by: vec![2],
+        order_by: vec![3],
+        explode_mapping: true,
+        join_mapping: false,
+        rolling: false,
+    };
+    let result = analyze(&plan(
+        [
+            memory(0, &["x", "y", "g", "w", "k"]),
+            PlanNode::Sort {
+                input: 0,
+                by: vec![named("k", 4)],
+                schema: schema(&["x", "y", "g", "w", "k"]),
+            },
+            PlanNode::Select {
+                input: 1,
+                exprs: vec![named("a", 7), named("b", 8)],
+                schema: schema(&["a", "b"]),
+            },
+            PlanNode::Select {
+                input: 2,
+                exprs: vec![named("out", 12), named("first", 13)],
+                schema: schema(&["out", "first"]),
+            },
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("g"),
+            col("w"),
+            col("k"),
+            agg("sum", 0),
+            agg("sum", 1),
+            window(5),
+            window(6),
+            col("a"),
+            col("b"),
+            ExprNode::BinaryExpr {
+                left: 9,
+                right: 10,
+                op: "Operator.Multiply".into(),
+            },
+            agg("sum", 11),
+            agg("first", 9),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        refs(deps(&result, "out")),
+        [
+            ("dataframe_0", "g"),
+            ("dataframe_0", "x"),
+            ("dataframe_0", "y")
+        ],
+    );
+    assert_eq!(
+        refs(deps(&result, "first")),
+        [
+            ("dataframe_0", "g"),
+            ("dataframe_0", "k"),
+            ("dataframe_0", "x")
+        ],
+    );
+}

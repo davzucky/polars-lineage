@@ -3141,3 +3141,137 @@ fn grouped_sizes_keep_key_permutation_for_positional_consumers() {
         }
     }
 }
+
+#[test]
+fn validated_outer_join_preserves_payload_on_the_unique_match_side() {
+    let sorted_key = |expr, key| ExprNode::SortBy {
+        expr,
+        by: vec![key],
+        stable: Some(StableSortOptions {
+            descending: vec![false],
+            nulls_last: vec![false],
+        }),
+    };
+    let agg = |name: &str, expr| ExprNode::Agg {
+        name: name.into(),
+        args: vec![expr],
+    };
+    for (kind, validation, order, preserved, matched, dataset, payload, matched_key) in [
+        (
+            JoinKind::Left,
+            JoinValidation::ManyToOne,
+            JoinOrder::Left,
+            3,
+            9,
+            "dataframe_0",
+            "p",
+            ("dataframe_1", "j"),
+        ),
+        (
+            JoinKind::Left,
+            JoinValidation::OneToOne,
+            JoinOrder::Left,
+            3,
+            9,
+            "dataframe_0",
+            "p",
+            ("dataframe_1", "j"),
+        ),
+        (
+            JoinKind::Right,
+            JoinValidation::OneToMany,
+            JoinOrder::Right,
+            9,
+            3,
+            "dataframe_1",
+            "z",
+            ("dataframe_0", "k"),
+        ),
+        (
+            JoinKind::Right,
+            JoinValidation::OneToOne,
+            JoinOrder::Right,
+            9,
+            3,
+            "dataframe_1",
+            "z",
+            ("dataframe_0", "k"),
+        ),
+    ] {
+        let result = analyze(&plan(
+            [
+                memory(0, &["a", "b", "k", "p"]),
+                memory(1, &["c", "d", "j", "z"]),
+                PlanNode::Select {
+                    input: 0,
+                    exprs: vec![named("a", 4), named("b", 5), named("p", 3)],
+                    schema: schema(&["a", "b", "p"]),
+                },
+                PlanNode::Select {
+                    input: 1,
+                    exprs: vec![named("c", 10), named("d", 11), named("z", 9)],
+                    schema: schema(&["c", "d", "z"]),
+                },
+                PlanNode::Join {
+                    input_left: 2,
+                    input_right: 3,
+                    left_on: vec![named("a", 0), named("b", 1)],
+                    right_on: vec![named("c", 6), named("d", 7)],
+                    join_type: kind,
+                    validation,
+                    maintain_order: order,
+                    suffix: "_right".into(),
+                    predicate: None,
+                    coalesce: Some(false),
+                    schema: schema(&["a", "b", "p", "c", "d", "z"]),
+                },
+                PlanNode::Select {
+                    input: 4,
+                    exprs: vec![
+                        named("sum", 12),
+                        named("len", 13),
+                        named("first", 14),
+                        named("matched", 15),
+                        named("weighted", 17),
+                    ],
+                    schema: schema(&["sum", "len", "first", "matched", "weighted"]),
+                },
+            ],
+            [
+                col("a"),
+                col("b"),
+                col("k"),
+                col("p"),
+                sorted_key(0, 2),
+                sorted_key(1, 2),
+                col("c"),
+                col("d"),
+                col("j"),
+                col("z"),
+                sorted_key(6, 8),
+                sorted_key(7, 8),
+                agg("sum", preserved),
+                agg("len", preserved),
+                agg("first", preserved),
+                agg("sum", matched),
+                ExprNode::BinaryExpr {
+                    left: 3,
+                    right: 9,
+                    op: "Operator.Multiply".into(),
+                },
+                agg("sum", 16),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(refs(deps(&result, "sum")), [(dataset, payload)]);
+        assert_eq!(refs(deps(&result, "len")), [(dataset, "*")]);
+        assert_eq!(refs(deps(&result, "first")), [(dataset, payload)]);
+        assert!(refs(deps(&result, "matched")).contains(&matched_key));
+        if order == JoinOrder::Left {
+            let weighted = refs(deps(&result, "weighted"));
+            for dependency in [("dataframe_0", "k"), ("dataframe_1", "j")] {
+                assert!(weighted.contains(&dependency), "{weighted:?}");
+            }
+        }
+    }
+}
