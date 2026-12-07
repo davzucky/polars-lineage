@@ -191,7 +191,7 @@ impl<'py> Walker<'_, 'py> {
         }
 
         if sizes[&root] > MAX_EXPANDED_NODES
-            || !self.plan_serialization_preflight(true, |_, _| Ok(()))?
+            || !self.plan_serialization_preflight(true, None, |_, _| Ok(()))?
         {
             return Ok(BTreeMap::new());
         }

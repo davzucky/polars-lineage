@@ -2506,3 +2506,181 @@ fn ordered_scalar_exploded_windows_observe_group_order() {
         }
     }
 }
+
+#[test]
+fn ordered_exploded_window_sum_distinguishes_float_and_exact_inputs() {
+    let mut graph = plan(
+        [
+            memory(0, &["x", "g", "w"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("out", 5)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("g"),
+            col("w"),
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![0],
+            },
+            ExprNode::Window {
+                function: 3,
+                partition_by: vec![1],
+                order_by: vec![2],
+                order_options: Some(WindowOrderOptions::default()),
+                explode_mapping: true,
+                join_mapping: false,
+                rolling: false,
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![4],
+            },
+            ExprNode::Literal {
+                value: "1".into(),
+                dtype: "Int64".into(),
+                is_series: false,
+                non_null: true,
+            },
+            ExprNode::BinaryExpr {
+                left: 3,
+                right: 6,
+                op: "Operator.Plus".into(),
+            },
+        ],
+    );
+    for (dtype, observes_order) in [("Int64", false), ("Float64", true), ("Unknown", true)] {
+        let PlanNode::DataFrameScan { schema, .. } = graph.nodes.get_mut(&0).unwrap() else {
+            unreachable!()
+        };
+        schema[0].dtype = dtype.into();
+        for body in [3, 7] {
+            let ExprNode::Window { function, .. } = graph.exprs.get_mut(&4).unwrap() else {
+                unreachable!()
+            };
+            *function = body;
+            let result = analyze(&graph).unwrap();
+            let actual = refs(deps(&result, "out"));
+            assert!(actual.contains(&("dataframe_0", "x")));
+            assert_eq!(
+                actual.contains(&("dataframe_0", "w")),
+                observes_order,
+                "{dtype}, body {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn exploded_windows_compare_key_epochs_and_body_permutations() {
+    let sum = |expr| ExprNode::Agg {
+        name: "sum".into(),
+        args: vec![expr],
+    };
+    let window = |function, order_by| ExprNode::Window {
+        function,
+        partition_by: vec![2],
+        order_by,
+        order_options: Some(WindowOrderOptions::default()),
+        explode_mapping: true,
+        join_mapping: false,
+        rolling: false,
+    };
+    let product = |left, right| ExprNode::BinaryExpr {
+        left,
+        right,
+        op: "Operator.Multiply".into(),
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "y", "g", "w", "s", "k"]),
+            PlanNode::HStack {
+                input: 0,
+                exprs: vec![named("key", 8)],
+                schema: schema(&["x", "y", "g", "w", "s", "k", "key"]),
+            },
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("a", 9), named("b", 10)],
+                schema: schema(&["a", "b"]),
+            },
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("out", 15)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("g"),
+            col("w"),
+            col("s"),
+            col("k"),
+            sum(0),
+            sum(1),
+            ExprNode::SortBy {
+                expr: 3,
+                by: vec![4],
+                stable: Some(StableSortOptions {
+                    descending: vec![false],
+                    nulls_last: vec![false],
+                }),
+            },
+            window(6, vec![8]),
+            window(7, vec![3]),
+            col("a"),
+            col("b"),
+            col("key"),
+            product(9, 10),
+            sum(14),
+        ],
+    );
+    for (input, key) in [(0, 8), (2, 8), (1, 13)] {
+        let PlanNode::Select { input: parent, .. } = graph.nodes.get_mut(&3).unwrap() else {
+            unreachable!()
+        };
+        *parent = input;
+        graph.exprs.insert(9, window(6, vec![key]));
+        graph.exprs.insert(
+            14,
+            if input == 2 {
+                product(11, 12)
+            } else {
+                product(9, 10)
+            },
+        );
+        let result = analyze(&graph).unwrap();
+        let actual = refs(deps(&result, "out"));
+        for name in ["g", "w", "s", "x", "y"] {
+            assert!(
+                actual.contains(&("dataframe_0", name)),
+                "input {input}: {actual:?}"
+            );
+        }
+    }
+    graph.nodes.insert(
+        1,
+        PlanNode::Sort {
+            input: 0,
+            by: vec![named("s", 4)],
+            schema: schema(&["x", "y", "g", "w", "s", "k"]),
+        },
+    );
+    for (left, right, keys) in [(0, 1, vec![3]), (0, 1, vec![3, 5]), (6, 7, vec![3, 5])] {
+        graph.exprs.insert(9, window(left, keys.clone()));
+        graph.exprs.insert(10, window(right, keys));
+        let result = analyze(&graph).unwrap();
+        assert_eq!(
+            refs(deps(&result, "out")),
+            [
+                ("dataframe_0", "g"),
+                ("dataframe_0", "x"),
+                ("dataframe_0", "y")
+            ]
+        );
+    }
+}

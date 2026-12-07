@@ -385,6 +385,14 @@ impl Analyzer<'_> {
                     }),
             );
             value.rows.add_ordering(sequence);
+            if preserves_left && !matches!(maintain_order, JoinOrder::Left | JoinOrder::LeftRight) {
+                if let Some(keys) = &key_rows[0] {
+                    // The join can emit rows in the order implied by the left key sequence.
+                    value.rows.add_ordering(Provenance::merge(
+                        std::iter::once(keys.ordering.clone()).chain(keys.epochs.values().cloned()),
+                    ));
+                }
+            }
         }
         if *maintain_order != JoinOrder::None {
             value.rows.record_position_order(id);

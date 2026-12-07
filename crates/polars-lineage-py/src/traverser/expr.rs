@@ -4,10 +4,13 @@ use polars_lineage_core::ir::{StableSortOptions, WindowOrderOptions};
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use super::{
-    attr, item, kind, string, ExprId, ExprNode, FieldSchema, FunctionHeight, NamedExpr, Object,
-    SourceTag, Walker,
+    attr, item, kind, plan_json::PlanWriter, string, ExprId, ExprNode, FieldSchema, FunctionHeight,
+    NamedExpr, Object, SourceTag, Walker,
 };
 use pyo3::prelude::*;
+use serde_json::Value;
+
+pub(super) type RowEncodingOrders = BTreeMap<Vec<String>, Option<WindowOrderOptions>>;
 
 impl<'py> Walker<'_, 'py> {
     pub(super) fn named_exprs(
@@ -80,6 +83,7 @@ impl<'py> Walker<'_, 'py> {
         let mut stack = vec![raw];
         let mut next = root + 1;
         let mut opaque: BTreeMap<String, Vec<ExprId>> = BTreeMap::new();
+        let mut windows = Vec::new();
         while let Some(raw) = stack.pop() {
             let mut children = Vec::new();
             let mut node = match self.nt.call_method1("view_expression", (raw,)) {
@@ -176,16 +180,62 @@ impl<'py> Walker<'_, 'py> {
                     id
                 });
             });
+            if matches!(node, ExprNode::Window { .. }) {
+                windows.push(ids[&raw]);
+            }
             self.exprs.insert(ids[&raw], node);
             stack.extend(children.into_iter().rev());
         }
         for (description, ids) in opaque {
             self.finish_opaque(&description, &output_name, scope, ids, &mut next)?;
         }
+        for window in windows {
+            self.expand_window_order(window);
+        }
         Ok(NamedExpr {
             output_name,
             expr: root,
         })
+    }
+
+    fn expand_window_order(&mut self, id: ExprId) {
+        let ExprNode::Window {
+            order_by,
+            order_options: Some(options),
+            ..
+        } = &self.exprs[&id]
+        else {
+            return;
+        };
+        let [key] = order_by.as_slice() else { return };
+        if *options != WindowOrderOptions::default() {
+            return;
+        }
+        let ExprNode::Function {
+            name,
+            args,
+            options: Some(encoded),
+            ..
+        } = &self.exprs[key]
+        else {
+            return;
+        };
+        if name != "row_encode_ordered" {
+            return;
+        }
+        let Ok(options) = serde_json::from_str::<WindowOrderOptions>(encoded) else {
+            return;
+        };
+        let args = args.clone();
+        if let Some(ExprNode::Window {
+            order_by,
+            order_options,
+            ..
+        }) = self.exprs.get_mut(&id)
+        {
+            *order_by = args;
+            *order_options = Some(options);
+        }
     }
 
     fn in_expr_scope<T>(
@@ -312,6 +362,12 @@ impl<'py> Walker<'_, 'py> {
                 ),
             };
             if let Some(display) = display {
+                if error == "row_encode" {
+                    if let Some(node) = self.recover_row_encoding(&display, scope, next) {
+                        self.exprs.insert(id, node);
+                        continue;
+                    }
+                }
                 let mut nodes = Vec::new();
                 if let Some(root) = recover_builtin(&display, scope, &mut nodes, 0, false) {
                     let offset = *next;
@@ -346,6 +402,111 @@ impl<'py> Walker<'_, 'py> {
             );
         }
         Ok(())
+    }
+
+    fn recover_row_encoding(
+        &mut self,
+        display: &str,
+        scope: &[FieldSchema],
+        next: &mut ExprId,
+    ) -> Option<ExprNode> {
+        let (receiver, tail) = display.split_once(".row_encode([")?;
+        let (arguments, tail) = split_expressions(tail);
+        if tail != ")" {
+            return None;
+        }
+        let columns: Vec<_> = std::iter::once(receiver)
+            .chain(arguments)
+            .map(displayed_column)
+            .collect::<Option<_>>()?;
+        if !columns
+            .iter()
+            .all(|name| scope.iter().any(|field| field.name == *name))
+        {
+            return None;
+        }
+        if self.row_encoding_orders.is_none() {
+            self.row_encoding_orders =
+                Some(self.serialized_row_encoding_orders().unwrap_or_default());
+        }
+        let options = self.row_encoding_orders.as_ref()?.get(&columns)?.as_ref()?;
+        let options = serde_json::to_string(options).ok()?;
+        let args = columns
+            .into_iter()
+            .map(|name| {
+                let id = *next;
+                *next += 1;
+                self.exprs.insert(id, ExprNode::Column(name));
+                id
+            })
+            .collect();
+        Some(ExprNode::Function {
+            options: Some(options),
+            name: "row_encode_ordered".into(),
+            args,
+            height: FunctionHeight::Elementwise,
+        })
+    }
+
+    // The 2.1 visitor hides row encoding operands and flags. Verify the flags
+    // against the bounded serialized plan before using the displayed columns.
+    fn serialized_row_encoding_orders(&self) -> Option<RowEncodingOrders> {
+        let current: usize = self.nt.call_method0("get_node").ok()?.extract().ok()?;
+        let small = self.plan_serialization_preflight(false, Some("row_encode"), |_, _| Ok(()));
+        self.nt.call_method1("set_node", (current,)).ok()?;
+        if !small.ok()? {
+            return None;
+        }
+        let py = self.frame.py();
+        let ldf = self.frame.getattr("_ldf").ok()?;
+        let binary = Py::new(py, PlanWriter::buffered(false)).ok()?;
+        ldf.call_method1("serialize_binary", (binary.bind(py),))
+            .ok()?;
+        if !binary.borrow(py).binary_fits_budget() {
+            return None;
+        }
+        let writer = Py::new(py, PlanWriter::buffered(false)).ok()?;
+        ldf.call_method1("serialize_json", (writer.bind(py),))
+            .ok()?;
+        let plan = writer.borrow(py).buffered_json()?;
+        let mut orders = BTreeMap::new();
+        let mut pending = vec![&plan];
+        while let Some(value) = pending.pop() {
+            if let Some(encoding) = value.pointer("/Function/function/RowEncode") {
+                // A non-column expression can lower to a plain column in explain().
+                // In that case the display is insufficient to identify the encoder.
+                let columns: Vec<_> = value
+                    .pointer("/Function/input")?
+                    .as_array()?
+                    .iter()
+                    .map(|arg| arg.get("Column")?.as_str().map(str::to_owned))
+                    .collect::<Option<_>>()?;
+                let options = encoding.get("Ordered").and_then(|ordered| {
+                    if !ordered.get("broadcast_nulls")?.is_null() {
+                        return None;
+                    }
+                    let descending =
+                        serde_json::from_value(ordered.get("descending")?.clone()).ok()?;
+                    let nulls_last =
+                        serde_json::from_value(ordered.get("nulls_last")?.clone()).ok()?;
+                    uniform_row_order(columns.len(), descending, nulls_last)
+                });
+                let entry = orders.entry(columns).or_insert(options);
+                if *entry != options {
+                    *entry = None;
+                }
+            }
+            match value {
+                Value::Object(obj) => pending.extend(obj.values()),
+                Value::Array(items) => pending.extend(
+                    items
+                        .iter()
+                        .filter(|item| item.is_object() || item.is_array()),
+                ),
+                _ => {}
+            }
+        }
+        Some(orders)
     }
 }
 
@@ -593,9 +754,7 @@ fn infallible_numeric_cast(source: &str, target: &str) -> bool {
             (source_signed == target_signed && source_width <= target_width)
                 || (!source_signed && target_signed && source_width < target_width)
         }
-        (Some((_, width)), None) => {
-            matches!(target, "Float32" | "Float64") || (target == "Float16" && width == 8)
-        }
+        (Some(_), None) => matches!(target, "Float16" | "Float32" | "Float64"),
         (None, Some(_)) => source == "Boolean",
         (None, None) => matches!(
             (source, target),
@@ -647,7 +806,6 @@ fn function_options(name: &str, data: &Object<'_>, expr: &Object<'_>) -> PyResul
         name,
         "ListFunction.Sample"
             | "StructFunction.MapFieldNames"
-            | "row_encode_ordered"
             | "row_encode_unordered"
             | "dynamic_pred"
             | "ffi_plugin"
@@ -658,6 +816,19 @@ fn function_options(name: &str, data: &Object<'_>, expr: &Object<'_>) -> PyResul
     let Ok(tuple) = data.cast_exact::<PyTuple>() else {
         return Ok(None);
     };
+    if name == "row_encode_ordered" {
+        let args: Vec<ExprId> = attr(expr, "input")?;
+        let options = if tuple.len() == 6
+            && item::<String>(data, 3)? == "always_binary_offset"
+            && tuple.get_item(4)?.is_none()
+            && !item::<bool>(data, 5)?
+        {
+            uniform_row_order(args.len(), item(data, 1)?, item(data, 2)?)
+        } else {
+            None
+        };
+        return Ok(options.and_then(|options| serde_json::to_string(&options).ok()));
+    }
     // The typed operation name is stored separately. Only compare options
     // whose Python representations retain their values. This excludes the
     // PySeries of breakpoints in bin_intervals.
@@ -671,6 +842,23 @@ fn function_options(name: &str, data: &Object<'_>, expr: &Object<'_>) -> PyResul
         return Ok(tuple.get_item(1)?.extract().ok());
     }
     Ok(Some(tuple.repr()?.extract()?))
+}
+
+fn uniform_row_order(
+    count: usize,
+    descending: Vec<bool>,
+    nulls_last: Vec<bool>,
+) -> Option<WindowOrderOptions> {
+    let options = WindowOrderOptions {
+        descending: *descending.first()?,
+        nulls_last: *nulls_last.first()?,
+    };
+    (count > 1
+        && (descending.len() == 1 || descending.len() == count)
+        && (nulls_last.len() == 1 || nulls_last.len() == count)
+        && descending.iter().all(|&flag| flag == options.descending)
+        && nulls_last.iter().all(|&flag| flag == options.nulls_last))
+    .then_some(options)
 }
 
 fn function_height(name: &str, data: &Object<'_>) -> PyResult<FunctionHeight> {
@@ -1062,7 +1250,13 @@ fn opaque_operands<'a>(expr: &str, markers: &'a [&'a str]) -> Vec<Operand<'a>> {
             let display = end.map(|end| &expr[start..end]);
             let recover = matches!(
                 marker,
-                ".cat." | ".bin." | ".list.eval(" | ".list.agg(" | ".array.eval(" | ".arr.eval("
+                ".cat."
+                    | ".bin."
+                    | ".row_encode("
+                    | ".list.eval("
+                    | ".list.agg("
+                    | ".array.eval("
+                    | ".arr.eval("
             );
             (
                 Some(marker),
@@ -1071,6 +1265,11 @@ fn opaque_operands<'a>(expr: &str, markers: &'a [&'a str]) -> Vec<Operand<'a>> {
             )
         })
         .collect()
+}
+
+fn displayed_column(display: &str) -> Option<String> {
+    let (name, end) = quoted(display.strip_prefix("col(")?)?;
+    (display.get(4 + end..) == Some(")")).then_some(name)
 }
 
 // Polars exposes these built-ins in explain(), but its visitor omits their
@@ -1088,11 +1287,7 @@ fn recover_builtin(
     let display = display.trim();
     let node = if display == "len()" {
         ExprNode::Len
-    } else if let Some((name, _)) = display
-        .strip_prefix("col(")
-        .and_then(quoted)
-        .filter(|(_, end)| display.get(4 + end..) == Some(")"))
-    {
+    } else if let Some(name) = displayed_column(display) {
         scope
             .iter()
             .any(|field| field.name == name)

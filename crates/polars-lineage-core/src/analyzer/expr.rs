@@ -127,19 +127,27 @@ struct StablePermutation {
     base: NodeId,
     group_node: Option<NodeId>,
     receiver: SortScope,
-    keys: Vec<(usize, Option<SortScope>)>,
+    keys: Vec<CanonicalOrderKey>,
     options: StableSortOptions,
+}
+
+type CanonicalOrderKey = (usize, Option<SortScope>);
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum WindowBodyOrder {
+    Scalar,
+    Rows(Vec<OrderEpoch>),
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ExplodedWindowPermutation {
     node: NodeId,
     grouped: bool,
-    partitions: Vec<usize>,
-    order_by: Vec<usize>,
+    partitions: Vec<CanonicalOrderKey>,
+    order_by: Vec<CanonicalOrderKey>,
     order_options: Option<WindowOrderOptions>,
     frame: SortScope,
-    body_epochs: Vec<OrderEpoch>,
+    body_order: WindowBodyOrder,
 }
 
 #[derive(Default)]
@@ -153,6 +161,7 @@ pub(super) struct SortInterner {
 pub(super) struct Expressions<'a> {
     pub arena: &'a BTreeMap<ExprId, ExprNode>,
     pub columns: &'a Columns,
+    schema: &'a [crate::ir::FieldSchema],
     pub node: NodeId,
     row_sources: &'a RowSources,
     nonempty_group: bool,
@@ -171,6 +180,7 @@ impl<'a> Expressions<'a> {
     pub fn new(
         arena: &'a BTreeMap<ExprId, ExprNode>,
         columns: &'a Columns,
+        schema: &'a [crate::ir::FieldSchema],
         row_sources: &'a RowSources,
         node: NodeId,
         sort_domain: &'a SortDomain,
@@ -179,6 +189,7 @@ impl<'a> Expressions<'a> {
         Self {
             arena,
             columns,
+            schema,
             node,
             row_sources,
             nonempty_group: false,
@@ -765,23 +776,110 @@ impl<'a> Expressions<'a> {
         Ok(false)
     }
 
-    fn is_order_invariant_scalar_reduction(&self, mut id: ExprId) -> Result<bool, LineageError> {
-        loop {
+    fn is_order_invariant_window_scalar(&self, id: ExprId) -> Result<bool, LineageError> {
+        let mut pending = vec![id];
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
             match self.expression(id)? {
-                ExprNode::Alias { expr, .. } | ExprNode::Cast { expr, .. } => id = *expr,
-                ExprNode::Len => return Ok(true),
-                ExprNode::Agg { name, args }
-                    if is_order_invariant_reduction(name)
-                        || matches!(
-                            name.as_str(),
-                            "len" | "n_unique" | "approx_n_unique" | "null_count"
-                        ) =>
-                {
-                    return self.permutation_equivariant(args.iter().copied());
+                ExprNode::Len
+                | ExprNode::Literal {
+                    is_series: false, ..
+                } => {}
+                ExprNode::Agg { name, args } => {
+                    let invariant = match name.as_str() {
+                        "sum" | "product" => {
+                            args.first().is_some_and(|&arg| self.has_exact_dtype(arg))
+                        }
+                        // Even integer inputs can produce floating-point statistics.
+                        "mean" | "std" | "var" => false,
+                        "count"
+                        | "len"
+                        | "null_count"
+                        | "has_nulls"
+                        | "BooleanFunction.HasNulls"
+                        | "n_unique"
+                        | "approx_n_unique"
+                        | "min"
+                        | "max"
+                        | "nan_min"
+                        | "nan_max"
+                        | "median"
+                        | "quantile"
+                        | "any"
+                        | "all"
+                        | "BooleanFunction.Any"
+                        | "BooleanFunction.All"
+                        | "BooleanFunction.Any(ignore_nulls=false)"
+                        | "BooleanFunction.All(ignore_nulls=false)" => true,
+                        _ => false,
+                    };
+                    if !invariant || !self.permutation_equivariant(args.iter().copied())? {
+                        return Ok(false);
+                    }
+                }
+                ExprNode::Alias { .. }
+                | ExprNode::Cast { .. }
+                | ExprNode::BinaryExpr { .. }
+                | ExprNode::Ternary { .. }
+                | ExprNode::Function {
+                    height: FunctionHeight::Elementwise,
+                    ..
+                } => {
+                    pending.extend(self.children(id)?);
                 }
                 _ => return Ok(false),
             }
         }
+        Ok(true)
+    }
+
+    fn has_exact_dtype(&self, mut id: ExprId) -> bool {
+        let dtype = loop {
+            match self.arena.get(&id) {
+                Some(ExprNode::Alias { expr, .. }) => id = *expr,
+                Some(ExprNode::Column(name)) => {
+                    break self
+                        .schema
+                        .iter()
+                        .find(|field| field.name == *name)
+                        .map_or("", |field| field.dtype.as_str());
+                }
+                Some(ExprNode::Cast { dtype, .. } | ExprNode::Literal { dtype, .. }) => {
+                    break dtype
+                }
+                _ => return false,
+            }
+        };
+        matches!(
+            dtype,
+            "Boolean"
+                | "Int8"
+                | "Int16"
+                | "Int32"
+                | "Int64"
+                | "Int128"
+                | "UInt8"
+                | "UInt16"
+                | "UInt32"
+                | "UInt64"
+                | "UInt128"
+                | "Null"
+        )
+    }
+
+    fn window_body_has_known_permutation(&self, id: ExprId) -> Result<bool, LineageError> {
+        if let ExprNode::SortBy {
+            expr,
+            by,
+            stable: Some(_),
+        } = self.unaliased(id)?
+        {
+            return self.permutation_equivariant(std::iter::once(*expr).chain(by.iter().copied()));
+        }
+        self.permutation_equivariant([id])
     }
 
     pub fn has_positional_operand(&self, id: ExprId) -> Result<bool, LineageError> {
@@ -865,6 +963,11 @@ impl<'a> Expressions<'a> {
                 options: Some(_),
                 ..
             } => args.iter_mut().collect(),
+            SortBy {
+                expr,
+                by,
+                stable: Some(_),
+            } => std::iter::once(expr).chain(by).collect(),
             ConcatList { args, length_args } => args.iter_mut().chain(length_args).collect(),
             Struct { fields } => fields.iter_mut().map(|field| &mut field.expr).collect(),
             StructField { expr, .. } => vec![expr],
@@ -883,6 +986,19 @@ impl<'a> Expressions<'a> {
         ))
     }
 
+    fn canonical_order_key(
+        &mut self,
+        id: ExprId,
+    ) -> Result<Option<CanonicalOrderKey>, LineageError> {
+        let Some(shape) = self.canonical_sort_key(id)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            shape,
+            self.alignment_scope(id)?.as_ref().map(SortScope::from),
+        )))
+    }
+
     fn stable_sort_epoch(
         &mut self,
         id: ExprId,
@@ -892,11 +1008,10 @@ impl<'a> Expressions<'a> {
     ) -> Result<OrderEpoch, LineageError> {
         let mut keys = Vec::with_capacity(by.len());
         for &key in by {
-            let Some(shape) = self.canonical_sort_key(key)? else {
+            let Some(key) = self.canonical_order_key(key)? else {
                 return Ok(OrderEpoch::ExprSort(self.node, id, self.nonempty_group));
             };
-            let key_scope = self.alignment_scope(key)?;
-            keys.push((shape, key_scope.as_ref().map(SortScope::from)));
+            keys.push(key);
         }
         let permutation = StablePermutation {
             base: self.sort_domain.base,
@@ -918,22 +1033,21 @@ impl<'a> Expressions<'a> {
         partition_by: &[ExprId],
         order_by: &[ExprId],
         order_options: Option<WindowOrderOptions>,
-        one_row_per_group: bool,
-        body_epochs: Vec<OrderEpoch>,
+        body_order: Option<WindowBodyOrder>,
     ) -> Result<OrderEpoch, LineageError> {
         let distinct = OrderEpoch::ExprSort(self.node, id, self.nonempty_group);
-        // Multi-row bodies need a known within-group permutation to share an epoch.
-        if (!one_row_per_group && body_epochs.is_empty())
-            || (!order_by.is_empty() && order_options.is_none())
-        {
+        let Some(body_order) = body_order else {
+            return Ok(distinct);
+        };
+        if !order_by.is_empty() && order_options.is_none() {
             return Ok(distinct);
         }
         let mut keys = Vec::with_capacity(partition_by.len() + order_by.len());
         for &key in partition_by.iter().chain(order_by) {
-            let Some(shape) = self.canonical_sort_key(key)? else {
+            let Some(key) = self.canonical_order_key(key)? else {
                 return Ok(distinct);
             };
-            keys.push(shape);
+            keys.push(key);
         }
         let order_by = keys.split_off(partition_by.len());
         Ok(OrderEpoch::ExplodedWindow(Rc::new(
@@ -944,7 +1058,7 @@ impl<'a> Expressions<'a> {
                 order_by,
                 order_options,
                 frame: self.row_sources.into(),
-                body_epochs,
+                body_order,
             },
         )))
     }
@@ -1716,13 +1830,19 @@ impl<'a> Expressions<'a> {
                         && height.preserves_input_height()
                         && !self.permutation_equivariant([*function])?);
                 let one_row_per_group = height.is_fixed() && !height.has_series_literal;
-                let value_order_by = if *explode_mapping
-                    && one_row_per_group
+                let body_permutation = *explode_mapping
+                    && !join_mapping
                     && !body_uses_order
-                    && !order_by.is_empty()
-                    && self.is_order_invariant_scalar_reduction(*function)?
+                    && height.preserves_input_height()
+                    && self.window_body_has_known_permutation(*function)?;
+                let value_order_by = if *explode_mapping
+                    && !body_uses_order
+                    && (body_permutation
+                        || (one_row_per_group
+                            && !order_by.is_empty()
+                            && self.is_order_invariant_window_scalar(*function)?))
                 {
-                    // The group can move even when its reduction is order-invariant.
+                    // The window order only permutes the emitted values.
                     &[][..]
                 } else {
                     order_by.as_slice()
@@ -1730,7 +1850,7 @@ impl<'a> Expressions<'a> {
                 let ordered_values = !value_order_by.is_empty()
                     && (produces_list
                         || body_uses_order
-                        || (*explode_mapping && !height.is_fixed()));
+                        || (*explode_mapping && (one_row_per_group || !height.is_fixed())));
                 let ordering = self.window_order(value_order_by, ordered_values)?;
                 let alignment = self.paired_control(
                     std::iter::once(*function)
@@ -1748,28 +1868,44 @@ impl<'a> Expressions<'a> {
                             rows.add_ordering(keys.ordering);
                         }
                         if *explode_mapping {
-                            let body_epochs = if order_by.is_empty()
-                                && !body_uses_order
-                                && height.preserves_input_height()
+                            let body_epochs: Vec<_> =
+                                if !body_uses_order && height.preserves_input_height() {
+                                    height
+                                        .scoped_rows()
+                                        .into_iter()
+                                        .flat_map(|scope| scope.epochs.into_keys())
+                                        .filter(|epoch| !rows.epochs.contains_key(epoch))
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                            let body_order = if one_row_per_group {
+                                Some(WindowBodyOrder::Scalar)
+                            } else if body_permutation
+                                || (order_by.is_empty() && !body_epochs.is_empty())
                             {
-                                height
-                                    .scoped_rows()
-                                    .into_iter()
-                                    .flat_map(|scope| scope.epochs.into_keys())
-                                    .filter(|epoch| !rows.epochs.contains_key(epoch))
-                                    .collect()
+                                Some(WindowBodyOrder::Rows(body_epochs))
                             } else {
-                                Vec::new()
+                                None
                             };
                             let epoch = self.exploded_window_epoch(
                                 id,
                                 partition_by,
                                 order_by,
                                 *order_options,
-                                one_row_per_group,
-                                body_epochs,
+                                body_order,
                             )?;
-                            rows.add_ordering(self.window_order(order_by, true)?);
+                            let key_scopes = order_by
+                                .iter()
+                                .map(|&key| self.alignment_scope(key))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let key_alignment = RowSources::paired_order(
+                                std::iter::once(&rows).chain(key_scopes.iter().flatten()),
+                            );
+                            rows.add_ordering(Provenance::merge(
+                                std::iter::once(self.window_order(order_by, true)?)
+                                    .chain(key_alignment),
+                            ));
                             let body_order = value
                                 .row_order
                                 .as_deref()
@@ -1778,6 +1914,9 @@ impl<'a> Expressions<'a> {
                             let order = Provenance::merge(
                                 std::iter::once(rows.ordering.clone()).chain(body_order),
                             );
+                            if body_permutation && !order_by.is_empty() {
+                                value.row_order = Some(Rc::new(order.clone()));
+                            }
                             rows.epochs.insert(epoch, order);
                         }
                         self.window_rows

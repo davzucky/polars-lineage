@@ -71,6 +71,7 @@ pub(crate) fn graph<'py>(
         source_tags: BTreeMap::new(),
         ipc_scans: BTreeMap::new(),
         join_validations: None,
+        row_encoding_orders: None,
     };
     let result = walker.walk(root, registry);
     let reset = walker.nt.call_method1("set_node", (root,));
@@ -98,6 +99,7 @@ struct Walker<'a, 'py> {
     source_tags: BTreeMap<u128, SourceTag>,
     ipc_scans: BTreeMap<NodeId, IpcScan>,
     join_validations: Option<BTreeMap<NodeId, JoinValidation>>,
+    row_encoding_orders: Option<expr::RowEncodingOrders>,
 }
 
 enum Visit<'py> {

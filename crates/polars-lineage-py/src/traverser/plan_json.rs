@@ -19,7 +19,7 @@ pub(super) struct PlanWriter {
     parser: Parser,
     failed: bool,
     bytes_seen: usize,
-    binary: Option<Vec<u8>>,
+    buffer: Option<Vec<u8>>,
 }
 
 #[pymethods]
@@ -37,8 +37,8 @@ impl PlanWriter {
                 "Polars plan exceeds the serialization byte budget",
             ));
         }
-        if let Some(binary) = &mut self.binary {
-            binary.extend_from_slice(data);
+        if let Some(buffer) = &mut self.buffer {
+            buffer.extend_from_slice(data);
             return Ok(data.len());
         }
         if !self.failed {
@@ -54,9 +54,9 @@ impl PlanWriter {
 }
 
 impl PlanWriter {
-    pub(super) fn for_binary(ipc_recovery: bool) -> Self {
+    pub(super) fn buffered(ipc_recovery: bool) -> Self {
         Self {
-            binary: Some(Vec::new()),
+            buffer: Some(Vec::new()),
             ..if ipc_recovery {
                 Self::for_ipc()
             } else {
@@ -66,13 +66,17 @@ impl PlanWriter {
     }
 
     pub(super) fn binary_fits_budget(&self) -> bool {
-        let binary = self.binary.as_deref().unwrap_or_default();
+        let binary = self.buffer.as_deref().unwrap_or_default();
         let budget = if self.parser.read_scans {
             IPC_BYTE_BUDGET
         } else {
             SCAN_BYTE_BUDGET
         };
         BinaryPlan::fits(binary, budget)
+    }
+
+    pub(super) fn buffered_json(&self) -> Option<serde_json::Value> {
+        serde_json::from_slice(self.buffer.as_deref()?).ok()
     }
 
     pub(super) fn for_ipc() -> Self {

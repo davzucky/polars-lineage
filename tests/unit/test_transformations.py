@@ -4934,6 +4934,8 @@ def test_validated_left_join_preserves_payload_without_key_alignment(
         (pl.Float16, pl.Float32, True),
         (pl.Int8, pl.Float16, True),
         (pl.UInt8, pl.Float16, True),
+        (pl.Int16, pl.Float16, True),
+        (pl.UInt16, pl.Float16, True),
         (pl.Boolean, pl.Float16, True),
         (pl.Int64, pl.Int128, True),
         (pl.UInt64, pl.UInt128, True),
@@ -4969,3 +4971,143 @@ def test_float16_promotion_preserves_non_nullable_length(target: Any, validate_e
     query = frame.select(out=product.is_null())
     assert query.collect()["out"].to_list() == [True, False]
     assert _round20_refs(query, validate_event) == {"A.y"}
+
+
+@pytest.mark.parametrize("order", ["right", "right_left", "left", "left_right", "none"])
+@pytest.mark.parametrize("validation", ["m:1", "1:1"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_validated_left_join_observes_composite_key_sequence(
+    order: Any, validation: Any, reverse: bool, validate_event: Any
+) -> None:
+    c = pl.col
+    left = _round20_source("L", a=[1, 2, 3], b=[4, 5, 6], k=[2, 1, 0] if reverse else [0, 1, 2])
+    right = _round20_source("R", a=[1, 2, 3], b=[4, 5, 6], z=[8, 12, 14], j=[0, 1, 2])
+    if order == "none":
+
+        def sorted_keys(frame: pl.LazyFrame, by: str) -> pl.LazyFrame:
+            return frame.with_columns(*(c(n).sort_by(by, maintain_order=True) for n in ("a", "b")))
+
+        joined = sorted_keys(left, "k").join(
+            sorted_keys(right, "j"), on=["a", "b"], how="left", validate=validation
+        )
+        query = joined.select(out=c("z").first())
+        assert query.collect().item() == (14 if reverse else 8)
+        assert {"L.k", "R.z"} <= _round20_refs(query, validate_event)
+        return
+
+    left = pl.concat([left.sort("k"), _round20_source("P", p=[33, 22, 11])], how="horizontal")
+    joined = left.join(right, on=["a", "b"], how="left", validate=validation, maintain_order=order)
+    follows_right = order in ("right", "right_left")
+    first = joined.select(out=c("p").first())
+    assert first.collect().item() == (11 if follows_right and reverse else 33)
+    assert ("L.k" in _round20_refs(first, validate_event)) == follows_right
+    for expr, expected in [(c("p").sum(), 66), (c("p").len(), 3)]:
+        query = joined.select(out=expr)
+        assert query.collect().item() == expected
+        assert "L.k" not in _round20_refs(query, validate_event)
+
+
+@pytest.mark.parametrize("dtype", [pl.Int64, pl.Float64])
+@pytest.mark.parametrize("reorder", [False, True])
+def test_ordered_exploded_window_sum_observes_float_rounding(
+    dtype: Any, reorder: bool, validate_event: Any
+) -> None:
+    frame = _round20_source(
+        "A",
+        g=[0, 0, 0],
+        x=pl.Series([10**16, -(10**16), 1], dtype=dtype),
+        w=[0, 2, 1] if reorder else [0, 1, 2],
+    )
+    window = pl.col("x").sum().over("g", order_by="w", mapping_strategy="explode")
+    query = frame.select(out=window.sum())
+    assert query.collect().item() == (0 if dtype == pl.Float64 and reorder else 1)
+    refs = {"A.g", "A.x"}
+    if dtype == pl.Float64:
+        refs.add("A.w")
+    assert _round20_refs(query, validate_event) == refs
+
+
+@pytest.mark.parametrize("projection", ["inline", "windows", "key"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_exploded_windows_distinguish_independently_sorted_keys(
+    projection: str, reverse: bool, validate_event: Any
+) -> None:
+    c = pl.col
+    frame = _round20_source(
+        "A",
+        g=[0, 1, 0],
+        x=[1, 7, 2],
+        y=[3, 4, 5],
+        w=[2, 1, 0],
+        s=[2, 1, 0] if reverse else [0, 1, 2],
+    )
+    key = c("w").sort_by("s", maintain_order=True)
+    if projection == "key":
+        frame = frame.with_columns(key=key)
+        key = c("key")
+    a = c("x").sum().over("g", order_by=key, mapping_strategy="explode")
+    b = c("y").sum().over("g", order_by="w", mapping_strategy="explode")
+    if projection == "windows":
+        frame = frame.select(a=a, b=b)
+        a, b = c("a"), c("b")
+    query = frame.select(out=(a * b).sum())
+    assert query.collect().item() == (68 if reverse else 52)
+    assert _round20_refs(query, validate_event) == {"A.g", "A.w", "A.x", "A.y", "A.s"}
+
+
+@pytest.mark.parametrize("order", [[0, 1, 2], [2, 1, 0]])
+def test_exploded_window_ignores_unobserved_order(order: list[int], validate_event: Any) -> None:
+    c = pl.col
+    frame = _round20_source(
+        "A", g=[0, 1, 0], x=[1, 7, 2], y=[3, 5, 4], w=order, k=[2, 0, 1], s=order[::-1]
+    ).sort("s")
+
+    def window(body: pl.Expr, by: str | list[str]) -> pl.Expr:
+        return body.over("g", order_by=by, mapping_strategy="explode")
+
+    scalar = frame.select(out=window(c("x").sum() + 1, "w").sum())
+    assert scalar.collect().item() == 12
+    assert _round20_refs(scalar, validate_event) == {"A.g", "A.x"}
+
+    for a, b, expected in [
+        (window(c("x"), "w"), window(c("y"), "w"), 46),
+        (window(c("x").sum(), ["w", "k"]), window(c("y").sum(), ["w", "k"]), 56),
+        (window(c("x"), ["w", "k"]), window(c("y"), ["w", "k"]), 46),
+    ]:
+        query = frame.select(out=(a * b).sum())
+        assert query.collect().item() == expected
+        assert _round20_refs(query, validate_event) == {"A.g", "A.x", "A.y"}
+
+
+@pytest.mark.parametrize("descending", [False, True])
+def test_exploded_windows_compare_multi_key_sort_flags(
+    descending: bool, validate_event: Any
+) -> None:
+    frame = _round20_source("A", g=[0, 1, 0], x=[1, 7, 2], y=[3, 5, 4], w=[0, 0, 0], k=[2, 0, 1])
+    a = pl.col("x").sum().over("g", order_by=["w", "k"], mapping_strategy="explode")
+    b = (
+        pl.col("y")
+        .sum()
+        .over("g", order_by=["w", "k"], descending=descending, mapping_strategy="explode")
+    )
+    query = frame.select(out=(a * b).sum())
+    assert query.collect().item() == (64 if descending else 56)
+    refs = {"A.g", "A.x", "A.y"}
+    if descending:
+        refs.update({"A.w", "A.k"})
+    assert _round20_refs(query, validate_event) == refs
+
+
+@pytest.mark.parametrize("reorder", [False, True])
+def test_ordered_exploded_window_integer_mean_observes_float_output(
+    reorder: bool, validate_event: Any
+) -> None:
+    frame = _round20_source(
+        "A", g=[0, 0, 0], x=[10**16, -(10**16), 1], w=[0, 2, 1] if reorder else [0, 1, 2]
+    )
+    x = pl.col("x")
+    for mean in (x.mean(), x.cast(pl.Float64).mean()):
+        window = mean.over("g", order_by="w", mapping_strategy="explode")
+        query = frame.select(out=window.sum())
+        assert query.collect().item() == pytest.approx(0.0 if reorder else 1 / 3)
+        assert _round20_refs(query, validate_event) == {"A.g", "A.w", "A.x"}

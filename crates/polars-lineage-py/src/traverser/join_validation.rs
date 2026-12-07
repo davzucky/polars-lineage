@@ -37,7 +37,7 @@ impl Walker<'_, '_> {
     fn read_join_validations(&self) -> PyResult<BTreeMap<NodeId, JoinValidation>> {
         // Polars 2.1 and 2.2 omit validation from the Join visitor's options.
         let mut outer_joins = Vec::new();
-        let complete = self.plan_serialization_preflight(false, |id, node| {
+        let complete = self.plan_serialization_preflight(false, None, |id, node| {
             if kind(node)? == "Join" {
                 let options = node.getattr("options")?;
                 if let Ok(how) = item::<String>(&options, 0) {
@@ -84,6 +84,7 @@ impl Walker<'_, '_> {
     pub(super) fn plan_serialization_preflight(
         &self,
         ipc_recovery: bool,
+        allowed_opaque_expr: Option<&str>,
         mut visit: impl FnMut(NodeId, &Object<'_>) -> PyResult<()>,
     ) -> PyResult<bool> {
         let mut bytes = 0usize;
@@ -151,13 +152,18 @@ impl Walker<'_, '_> {
                 if kind(node)? == "Join" {
                     let predicate = node.getattr("predicate")?;
                     if !predicate.is_none()
-                        && !self.charge_exprs(vec![attr(&predicate, "node")?], None, &mut bytes)?
+                        && !self.charge_exprs(
+                            vec![attr(&predicate, "node")?],
+                            None,
+                            &mut bytes,
+                            allowed_opaque_expr,
+                        )?
                     {
                         return Ok(false);
                     }
                     for side in ["left_on", "right_on"] {
                         let roots = expression_roots(&node.getattr(side)?)?;
-                        if !self.charge_exprs(roots, None, &mut bytes)? {
+                        if !self.charge_exprs(roots, None, &mut bytes, allowed_opaque_expr)? {
                             return Ok(false);
                         }
                     }
@@ -185,7 +191,12 @@ impl Walker<'_, '_> {
             } else {
                 None
             };
-            self.charge_exprs(roots, projection_schema.as_ref(), &mut bytes)
+            self.charge_exprs(
+                roots,
+                projection_schema.as_ref(),
+                &mut bytes,
+                allowed_opaque_expr,
+            )
         })?;
         if !complete || !has_ipc {
             return Ok(complete);
@@ -194,7 +205,7 @@ impl Walker<'_, '_> {
         // even when absent from the output schema. Footer dictionaries add no
         // bytes to the serialized plan. Serializing the DSL runs no callbacks.
         let py = self.nt.py();
-        let writer = Py::new(py, PlanWriter::for_binary(ipc_recovery))?;
+        let writer = Py::new(py, PlanWriter::buffered(ipc_recovery))?;
         let result = self
             .frame
             .getattr("_ldf")?
@@ -207,6 +218,7 @@ impl Walker<'_, '_> {
         roots: Vec<ExprId>,
         projection_schema: Option<&(Bound<'_, PyDict>, bool)>,
         bytes: &mut usize,
+        allowed_opaque_expr: Option<&str>,
     ) -> PyResult<bool> {
         let mut previous = None::<ExprId>;
         let mut pending: Vec<_> = roots
@@ -227,9 +239,17 @@ impl Walker<'_, '_> {
             if *bytes > SCAN_BYTE_BUDGET {
                 return Ok(false);
             }
-            let Ok(expr) = self.nt.call_method1("view_expression", (id,)) else {
-                // An opaque expression can hide a nested cast or literal.
-                return Ok(false);
+            let expr = match self.nt.call_method1("view_expression", (id,)) {
+                Ok(expr) => expr,
+                Err(error) => {
+                    if let Some(allowed) = allowed_opaque_expr {
+                        if error.value(self.nt.py()).str()?.to_str()? == allowed {
+                            continue;
+                        }
+                    }
+                    // An opaque expression can hide a nested cast or literal.
+                    return Ok(false);
+                }
             };
             match kind(&expr)?.as_str() {
                 "Column" if guarded_column => {

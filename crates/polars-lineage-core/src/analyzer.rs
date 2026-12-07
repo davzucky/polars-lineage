@@ -30,6 +30,7 @@ use TransformationSubtype::{
 #[derive(Clone, Default)]
 struct NodeLineage {
     columns: Columns,
+    schema_node: Option<NodeId>,
     dataset_lineage: Vec<InputFieldDep>,
     rows: RowSources,
     sort_domain: SortDomain,
@@ -562,7 +563,8 @@ impl Analyzer<'_> {
             LineageError::PlanCycle,
         )?;
         for node in order {
-            let value = self.evaluate_node(node)?;
+            let mut value = self.evaluate_node(node)?;
+            value.schema_node = Some(node);
             self.memo.insert(node, Rc::new(value));
         }
         Ok(self.get(id))
@@ -977,6 +979,7 @@ impl Analyzer<'_> {
                 let mut expressions = Expressions::new(
                     &self.plan.exprs,
                     &upstream.columns,
+                    self.plan.nodes[input].schema(),
                     &rows,
                     id,
                     &upstream.sort_domain,
@@ -1089,6 +1092,7 @@ impl Analyzer<'_> {
                     } else {
                         SortDomain::default()
                     },
+                    ..NodeLineage::default()
                 };
                 if let MapFunctionKind::Explode {
                     columns,
@@ -1223,6 +1227,9 @@ impl Analyzer<'_> {
         Expressions::new(
             &self.plan.exprs,
             &input.columns,
+            input
+                .schema_node
+                .map_or(&[], |id| self.plan.nodes[&id].schema()),
             &input.rows,
             id,
             &input.sort_domain,

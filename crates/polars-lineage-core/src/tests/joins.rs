@@ -1382,3 +1382,135 @@ fn join_payload_keeps_the_alignment_of_its_own_keys() {
         assert!(fields.contains(&("dataframe_1", "z")));
     }
 }
+
+#[test]
+fn validated_left_join_carries_composite_key_sequence_only_into_observed_order() {
+    let agg = |name: &str, arg| ExprNode::Agg {
+        name: name.into(),
+        args: vec![arg],
+    };
+    let sort = |expr, key| ExprNode::SortBy {
+        expr,
+        by: vec![key],
+        stable: Some(StableSortOptions {
+            descending: vec![false],
+            nulls_last: vec![false],
+        }),
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["a", "b", "k"]),
+            memory(1, &["a", "b", "z", "j"]),
+            memory(2, &["p"]),
+            PlanNode::Sort {
+                input: 0,
+                by: vec![named("k", 2)],
+                schema: schema(&["a", "b", "k"]),
+            },
+            PlanNode::HConcat {
+                inputs: vec![3, 2],
+                strict: false,
+                schema: schema(&["a", "b", "k", "p"]),
+            },
+            PlanNode::HStack {
+                input: 1,
+                exprs: vec![named("a", 9), named("b", 10)],
+                schema: schema(&["a", "b", "z", "j"]),
+            },
+            PlanNode::Join {
+                input_left: 4,
+                input_right: 1,
+                left_on: vec![named("a", 0), named("b", 1)],
+                right_on: vec![named("a", 0), named("b", 1)],
+                join_type: JoinKind::Left,
+                validation: JoinValidation::ManyToOne,
+                maintain_order: JoinOrder::Right,
+                suffix: "_right".into(),
+                predicate: None,
+                coalesce: None,
+                schema: schema(&["a", "b", "k", "p", "z", "j"]),
+            },
+            PlanNode::Select {
+                input: 6,
+                exprs: vec![named("first", 11), named("sum", 12), named("len", 13)],
+                schema: schema(&["first", "sum", "len"]),
+            },
+        ],
+        [
+            col("a"),
+            col("b"),
+            col("k"),
+            col("p"),
+            col("z"),
+            col("j"),
+            sort(0, 2),
+            sort(1, 2),
+            agg("first", 4),
+            sort(0, 5),
+            sort(1, 5),
+            agg("first", 3),
+            agg("sum", 3),
+            ExprNode::Len,
+        ],
+    );
+    for order in [
+        JoinOrder::Right,
+        JoinOrder::RightLeft,
+        JoinOrder::Left,
+        JoinOrder::LeftRight,
+    ] {
+        let PlanNode::Join { maintain_order, .. } = graph.nodes.get_mut(&6).unwrap() else {
+            unreachable!()
+        };
+        *maintain_order = order;
+        let result = analyze(&graph).unwrap();
+        let left_order = ("dataframe_0", "k");
+        assert_eq!(
+            refs(deps(&result, "first")).contains(&left_order),
+            matches!(order, JoinOrder::Right | JoinOrder::RightLeft),
+            "{order:?}",
+        );
+        for field in ["sum", "len"] {
+            assert!(
+                !refs(deps(&result, field)).contains(&left_order),
+                "{order:?}"
+            );
+        }
+    }
+    graph.nodes.insert(
+        4,
+        PlanNode::HStack {
+            input: 0,
+            exprs: vec![named("a", 6), named("b", 7)],
+            schema: schema(&["a", "b", "k"]),
+        },
+    );
+    graph.nodes.insert(
+        6,
+        PlanNode::Join {
+            input_left: 4,
+            input_right: 5,
+            left_on: vec![named("a", 0), named("b", 1)],
+            right_on: vec![named("a", 0), named("b", 1)],
+            join_type: JoinKind::Left,
+            validation: JoinValidation::OneToOne,
+            maintain_order: JoinOrder::None,
+            suffix: "_right".into(),
+            predicate: None,
+            coalesce: None,
+            schema: schema(&["a", "b", "k", "z", "j"]),
+        },
+    );
+    graph.nodes.insert(
+        7,
+        PlanNode::Select {
+            input: 6,
+            exprs: vec![named("first", 8)],
+            schema: schema(&["first"]),
+        },
+    );
+    let result = analyze(&graph).unwrap();
+    let actual = refs(deps(&result, "first"));
+    assert!(actual.contains(&("dataframe_0", "k")), "{actual:?}");
+    assert!(actual.contains(&("dataframe_1", "z")), "{actual:?}");
+}
