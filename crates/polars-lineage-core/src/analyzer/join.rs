@@ -35,10 +35,6 @@ impl Analyzer<'_> {
         let right = self.get(*input_right);
         let mut left_exprs = self.expressions(id, &left);
         let mut right_exprs = self.expressions(id, &right);
-        let key_rows = [
-            left_exprs.referenced_rows(left_on.iter().map(|key| key.expr))?,
-            right_exprs.referenced_rows(right_on.iter().map(|key| key.expr))?,
-        ];
         let key_deps = Provenance::merge(
             left_exprs
                 .named(left_on)?
@@ -46,12 +42,16 @@ impl Analyzer<'_> {
                 .chain(right_exprs.named(right_on)?)
                 .map(|(_, value)| value.into_list_value()),
         );
+        let key_rows = [
+            left_exprs.referenced_rows(left_on.iter().map(|key| key.expr))?,
+            right_exprs.referenced_rows(right_on.iter().map(|key| key.expr))?,
+        ];
 
         let keys: Vec<_> = left_on
             .iter()
             .zip(right_on)
-            .map(|(l, r)| self.join_column(l.expr).zip(self.join_column(r.expr)))
-            .collect();
+            .map(|(l, r)| Ok(self.join_column(l.expr)?.zip(self.join_column(r.expr)?)))
+            .collect::<Result<_, LineageError>>()?;
         let left_only = matches!(join_type, JoinKind::Semi | JoinKind::Anti);
 
         let mut value = NodeLineage {
@@ -253,12 +253,21 @@ impl Analyzer<'_> {
         Ok(value)
     }
 
-    fn join_column(&self, mut expr: ExprId) -> Option<&str> {
+    fn join_column(&self, mut expr: ExprId) -> Result<Option<&str>, LineageError> {
+        let mut visited = BTreeSet::new();
         loop {
-            match self.plan.exprs.get(&expr)? {
-                ExprNode::Column(name) => return Some(name),
+            if !visited.insert(expr) {
+                return Err(LineageError::ExpressionCycle(expr));
+            }
+            match self
+                .plan
+                .exprs
+                .get(&expr)
+                .ok_or(LineageError::MissingExpression(expr))?
+            {
+                ExprNode::Column(name) => return Ok(Some(name)),
                 ExprNode::Cast { expr: inner, .. } => expr = *inner,
-                _ => return None,
+                _ => return Ok(None),
             }
         }
     }

@@ -201,13 +201,36 @@ impl Provenance {
                 fields.extend(members.values());
             }
         }
-        self.members = None;
-        self.opaque_members = None;
+        self.flatten_members();
         self.list_length = None;
         (
             Self::merge(std::iter::once(self).chain(lengths)),
             Self::merge(member_nulls),
         )
+    }
+
+    fn flatten_members(&mut self) {
+        let Some(members) = self.members.take() else {
+            return;
+        };
+        let opaque = self.opaque_members.take();
+        let mut pending: Vec<_> = members.values().chain(opaque.as_deref()).collect();
+        let mut origins = Vec::new();
+        while let Some(field) = pending.pop() {
+            if field.file_origin != FileOrigin::None {
+                origins.push(Self {
+                    file_origin: field.file_origin.clone(),
+                    ..Self::default()
+                });
+            }
+            if let Some(members) = &field.members {
+                pending.extend(members.values());
+            }
+            pending.extend(field.opaque_members.as_deref());
+        }
+        if !origins.is_empty() {
+            self.with_value_control(Self::merge(origins));
+        }
     }
 
     pub fn dependencies(&self) -> Vec<InputFieldDep> {
@@ -630,6 +653,20 @@ impl Provenance {
         )
     }
 
+    // Whole-value dependencies need not affect the shape or individual struct fields.
+    pub fn with_value_control(&mut self, control: Self) {
+        let value = Self::merge([self.value_paths(), control]);
+        self.paths = value.paths;
+        self.file_origin = value.file_origin;
+        self.inferred = value.inferred;
+    }
+
+    pub fn without_row_counts(mut self) -> Self {
+        self.paths
+            .retain(|path, _| path.kind != Direct || path.source.field != "*");
+        self
+    }
+
     fn apply(
         mut self,
         kind: TransformationType,
@@ -637,8 +674,7 @@ impl Provenance {
         description: &str,
         masking: bool,
     ) -> Self {
-        self.members = None;
-        self.opaque_members = None;
+        self.flatten_members();
         if let FileOrigin::Single(origin) = &mut self.file_origin {
             Rc::make_mut(origin).transforms.push(Transformation {
                 r#type: kind,

@@ -1821,3 +1821,386 @@ fn strict_concat_sorts_only_activate_key_rows_for_order_or_height() {
         assert!(refs(deps(&out, "count")).contains(&("dataframe_1", key)));
     }
 }
+
+#[test]
+fn union_keeps_origins_of_consumed_structs() {
+    let scan = |path: &str| PlanNode::Scan {
+        paths: vec![path.into()],
+        scan_type: "ipc".into(),
+        schema: schema(&["origin"]),
+        predicate: None,
+        row_index: None,
+        include_file_paths: Some("origin".into()),
+    };
+    let select = |input| PlanNode::Select {
+        input,
+        exprs: vec![named("json", 2), named("hash", 3), named("cast", 4)],
+        schema: schema(&["json", "hash", "cast"]),
+    };
+    let cache = |input| PlanNode::Cache {
+        input,
+        cache_id: input as u128,
+        schema: schema(&["json", "hash", "cast"]),
+    };
+    let function = |name: &str| ExprNode::Function {
+        name: name.into(),
+        args: vec![1],
+        height: FunctionHeight::Elementwise,
+    };
+    let out = analyze(&plan(
+        [
+            scan("/data/a.ipc"),
+            scan("/data/b.ipc"),
+            select(0),
+            select(1),
+            cache(2),
+            cache(3),
+            PlanNode::Union {
+                inputs: vec![4, 5],
+                schema: schema(&["json", "hash", "cast"]),
+            },
+        ],
+        [
+            col("origin"),
+            ExprNode::Struct {
+                fields: vec![named("origin", 0)],
+            },
+            function("StructFunction.JsonEncode"),
+            function("hash"),
+            ExprNode::Cast {
+                expr: 1,
+                dtype: "String".into(),
+            },
+        ],
+    ))
+    .unwrap();
+    for name in ["json", "hash", "cast"] {
+        assert_eq!(
+            refs(deps(&out, name)),
+            [("/data/a.ipc", "*"), ("/data/b.ipc", "*")],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn strict_concat_struct_extraction_keeps_height_from_filtered_sibling() {
+    let struct_schema = vec![FieldSchema {
+        name: "s".into(),
+        dtype: "Struct".into(),
+        children: schema(&["x", "y"]),
+    }];
+    let count = |input, expr| PlanNode::Select {
+        input,
+        exprs: vec![named("count", expr)],
+        schema: schema(&["count"]),
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x"]),
+            memory(1, &["k", "keep"]),
+            PlanNode::HConcat {
+                inputs: vec![0, 1],
+                strict: true,
+                schema: schema(&["x", "k", "keep"]),
+            },
+            count(2, 6),
+            PlanNode::Select {
+                input: 2,
+                exprs: vec![named("s", 4)],
+                schema: struct_schema,
+            },
+            PlanNode::MapFunction {
+                input: 4,
+                function: MapFunctionKind::Unnest {
+                    columns: vec!["s".into()],
+                    separator: None,
+                },
+                schema: schema(&["x", "y"]),
+            },
+            count(5, 7),
+        ],
+        [
+            col("x"),
+            col("k"),
+            col("keep"),
+            ExprNode::Filter { input: 1, by: 2 },
+            ExprNode::Struct {
+                fields: vec![named("x", 0), named("y", 3)],
+            },
+            ExprNode::StructField {
+                expr: 4,
+                name: "x".into(),
+            },
+            ExprNode::Agg {
+                name: "null_count".into(),
+                args: vec![5],
+            },
+            ExprNode::Agg {
+                name: "null_count".into(),
+                args: vec![0],
+            },
+        ],
+    );
+    for root in [3, 6] {
+        graph.root = root;
+        let out = analyze(&graph).unwrap();
+        let fields = refs(deps(&out, "count"));
+        assert!(fields.contains(&("dataframe_1", "keep")), "{fields:?}");
+        assert!(!fields.contains(&("dataframe_1", "k")), "{fields:?}");
+    }
+}
+
+#[test]
+fn strict_concat_uses_branch_order_for_cross_branch_pairing() {
+    let right = schema(&["k", "key", "y", "use"]);
+    let both = schema(&["x", "k", "key", "y", "use"]);
+    let mut graph = plan(
+        [
+            memory(0, &["x"]),
+            memory(1, &["k", "key", "y", "use"]),
+            PlanNode::Sort {
+                input: 1,
+                by: vec![named("k", 0)],
+                schema: right,
+            },
+            PlanNode::HConcat {
+                inputs: vec![0, 2],
+                strict: true,
+                schema: both.clone(),
+            },
+            PlanNode::Select {
+                input: 3,
+                exprs: vec![named("window", 4), named("dot", 7), named("local", 2)],
+                schema: schema(&["window", "dot", "local"]),
+            },
+            PlanNode::Filter {
+                input: 3,
+                predicate: named("use", 8),
+                schema: both.clone(),
+            },
+            PlanNode::Select {
+                input: 5,
+                exprs: vec![named("count", 2)],
+                schema: schema(&["count"]),
+            },
+            PlanNode::GroupBy {
+                input: 3,
+                kind: GroupKind::Keys,
+                keys: vec![named("key", 3)],
+                aggs: vec![named("count", 2)],
+                schema: schema(&["key", "count"]),
+            },
+        ],
+        [
+            col("k"),
+            col("x"),
+            ExprNode::Agg {
+                name: "null_count".into(),
+                args: vec![1],
+            },
+            col("key"),
+            ExprNode::Window {
+                function: 2,
+                partition_by: vec![3],
+                order_by: vec![],
+                explode_mapping: false,
+                join_mapping: false,
+                rolling: false,
+            },
+            col("y"),
+            ExprNode::BinaryExpr {
+                left: 1,
+                op: "Operator.Multiply".into(),
+                right: 5,
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![6],
+            },
+            col("use"),
+        ],
+    );
+    graph.root = 4;
+    let out = analyze(&graph).unwrap();
+    for field in ["window", "dot"] {
+        assert!(
+            refs(deps(&out, field)).contains(&("dataframe_1", "k")),
+            "{field}"
+        );
+    }
+    assert_eq!(
+        refs(deps(&out, "local")),
+        [("dataframe_0", "*"), ("dataframe_0", "x")]
+    );
+    for root in [6, 7] {
+        graph.root = root;
+        let out = analyze(&graph).unwrap();
+        assert!(
+            refs(deps(&out, "count")).contains(&("dataframe_1", "k")),
+            "{root}"
+        );
+    }
+}
+
+#[test]
+fn frame_sort_keys_affect_distinct_and_positional_pairing_but_not_list_length() {
+    let both = schema(&["x", "g", "k", "keep"]);
+    let agg = |name: &str, arg| ExprNode::Agg {
+        name: name.into(),
+        args: vec![arg],
+    };
+    let multiply = |right| ExprNode::BinaryExpr {
+        left: 2,
+        op: "Operator.Multiply".into(),
+        right,
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "g"]),
+            memory(1, &["k", "keep"]),
+            PlanNode::Filter {
+                input: 1,
+                predicate: named("keep", 0),
+                schema: schema(&["k", "keep"]),
+            },
+            PlanNode::HConcat {
+                inputs: vec![0, 2],
+                strict: true,
+                schema: both.clone(),
+            },
+            PlanNode::Sort {
+                input: 3,
+                by: vec![named("k", 1)],
+                schema: both.clone(),
+            },
+            PlanNode::Distinct {
+                input: 4,
+                subset: Some(vec!["g".into()]),
+                keep: Some("first".into()),
+                schema: both,
+            },
+            PlanNode::Select {
+                input: 5,
+                exprs: vec![named("count", 3)],
+                schema: schema(&["count"]),
+            },
+            PlanNode::Select {
+                input: 4,
+                exprs: vec![
+                    named("weighted", 6),
+                    named("scalar", 9),
+                    named("packed", 10),
+                    named("size", 11),
+                    named("count", 13),
+                    named("sum", 14),
+                ],
+                schema: schema(&["weighted", "scalar", "packed", "size", "count", "sum"]),
+            },
+        ],
+        [
+            col("keep"),
+            col("k"),
+            col("x"),
+            agg("null_count", 2),
+            ExprNode::Literal {
+                value: "[1, 2]".into(),
+                dtype: "Int64".into(),
+                is_series: true,
+                non_null: true,
+            },
+            multiply(4),
+            agg("sum", 5),
+            literal(),
+            multiply(7),
+            agg("sum", 8),
+            agg("implode", 2),
+            ExprNode::Function {
+                name: "ListFunction.Length".into(),
+                args: vec![10],
+                height: FunctionHeight::Elementwise,
+            },
+            ExprNode::SortBy {
+                expr: 2,
+                by: vec![1],
+            },
+            agg("null_count", 12),
+            agg("sum", 12),
+        ],
+    );
+    let out = analyze(&graph).unwrap();
+    for field in ["weighted", "packed"] {
+        let fields = refs(deps(&out, field));
+        for key in ["k", "keep"] {
+            assert!(
+                fields.contains(&("dataframe_1", key)),
+                "{field}: {fields:?}"
+            );
+        }
+    }
+    for field in ["scalar", "size", "count", "sum"] {
+        assert!(
+            refs(deps(&out, field))
+                .iter()
+                .all(|(dataset, _)| *dataset == "dataframe_0"),
+            "{field}: {:?}",
+            refs(deps(&out, field))
+        );
+    }
+    graph.root = 6;
+    let out = analyze(&graph).unwrap();
+    let fields = refs(deps(&out, "count"));
+    for key in ["k", "keep"] {
+        assert!(fields.contains(&("dataframe_1", key)), "{fields:?}");
+    }
+}
+
+#[test]
+fn strict_concat_group_and_join_keys_report_invalid_expressions() {
+    let mut graph = plan(
+        [
+            memory(0, &["x"]),
+            memory(1, &["y"]),
+            PlanNode::HConcat {
+                inputs: vec![0, 1],
+                strict: true,
+                schema: schema(&["x", "y"]),
+            },
+            PlanNode::GroupBy {
+                input: 2,
+                kind: GroupKind::Keys,
+                keys: vec![named("x", 1)],
+                aggs: vec![],
+                schema: schema(&["x"]),
+            },
+            PlanNode::Join {
+                input_left: 2,
+                input_right: 0,
+                left_on: vec![named("x", 1)],
+                right_on: vec![named("x", 0)],
+                join_type: JoinKind::Inner,
+                validation: JoinValidation::Unknown,
+                suffix: "_right".into(),
+                predicate: None,
+                coalesce: Some(true),
+                schema: schema(&["x", "y"]),
+            },
+        ],
+        [col("x")],
+    );
+    for root in [3, 4] {
+        graph.root = root;
+        assert_eq!(analyze(&graph), Err(LineageError::MissingExpression(1)));
+    }
+    graph.exprs.insert(
+        1,
+        ExprNode::Alias {
+            expr: 1,
+            name: "x".into(),
+        },
+    );
+    for root in [3, 4] {
+        graph.root = root;
+        assert_eq!(analyze(&graph), Err(LineageError::ExpressionCycle(1)));
+    }
+}

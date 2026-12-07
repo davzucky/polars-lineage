@@ -39,8 +39,9 @@ struct RowSources {
     // These sources can duplicate an input row, but cannot remove it.
     multiplicity: Provenance,
     ordering: Provenance,
-    // Strict horizontal concatenation preserves each operand's rows. A scoped
-    // entry can itself map struct members to their originating operands.
+    // Orders established before a horizontal concat determine which rows meet.
+    branch_order: BTreeMap<(NodeId, usize), Provenance>,
+    // Each column can keep its operand's rows and the scopes of its struct members.
     column_rows: BTreeMap<String, Rc<Self>>,
 }
 
@@ -54,6 +55,13 @@ impl RowSources {
             Rc::make_mut(rows).add_presence(value.clone());
         }
         self.presence = Provenance::merge([std::mem::take(&mut self.presence), value]);
+    }
+
+    fn add_multiplicity(&mut self, value: Provenance) {
+        for scope in self.column_rows.values_mut() {
+            Rc::make_mut(scope).add_multiplicity(value.clone());
+        }
+        self.multiplicity = Provenance::merge([std::mem::take(&mut self.multiplicity), value]);
     }
 
     fn include_multiplicity_in_presence(&mut self) {
@@ -73,6 +81,13 @@ impl RowSources {
         self.ordering = Provenance::merge([std::mem::take(&mut self.ordering), sources]);
     }
 
+    fn record_branch_order(&mut self, branch: (NodeId, usize)) {
+        self.branch_order.insert(branch, self.ordering.clone());
+        for rows in self.column_rows.values_mut() {
+            Rc::make_mut(rows).record_branch_order(branch);
+        }
+    }
+
     fn include_ordering_in_presence(&mut self) {
         for rows in self.column_rows.values_mut() {
             Rc::make_mut(rows).include_ordering_in_presence();
@@ -90,9 +105,35 @@ impl RowSources {
 
     fn activate(&mut self, rows: Option<Self>) {
         if let Some(rows) = rows {
-            // The branch's row selection and alignment now affect every column.
-            self.add_presence(rows.all());
+            self.activate_rows(&rows, &rows.all());
         }
+    }
+
+    fn activate_rows(&mut self, rows: &Self, presence: &Provenance) {
+        let order = Self::paired_order([&*self, rows]).unwrap_or_default();
+        self.presence =
+            Provenance::merge([std::mem::take(&mut self.presence), presence.clone(), order]);
+        for scope in self.column_rows.values_mut() {
+            Rc::make_mut(scope).activate_rows(rows, presence);
+        }
+    }
+
+    fn paired_order<'a>(rows: impl IntoIterator<Item = &'a Self>) -> Option<Provenance> {
+        let mut branches = BTreeMap::<NodeId, BTreeMap<usize, Vec<&Provenance>>>::new();
+        for (&(node, index), order) in rows.into_iter().flat_map(|rows| &rows.branch_order) {
+            branches
+                .entry(node)
+                .or_default()
+                .entry(index)
+                .or_default()
+                .push(order);
+        }
+        let orders: Vec<_> = branches
+            .into_values()
+            .filter(|branches| branches.len() > 1)
+            .flat_map(|branches| branches.into_values().flatten().cloned())
+            .collect();
+        (!orders.is_empty()).then(|| Provenance::merge(orders))
     }
 
     fn for_columns(&self, columns: &BTreeSet<String>) -> Option<Self> {
@@ -116,10 +157,18 @@ impl RowSources {
 
     fn combine_scopes<'a>(rows: impl IntoIterator<Item = &'a Self>) -> Option<Self> {
         let rows: Vec<_> = rows.into_iter().collect();
+        let mut branch_order = BTreeMap::<_, Provenance>::new();
+        for (&branch, order) in rows.iter().flat_map(|rows| &rows.branch_order) {
+            branch_order
+                .entry(branch)
+                .and_modify(|existing| existing.with_value_control(order.clone()))
+                .or_insert_with(|| order.clone());
+        }
         (!rows.is_empty()).then(|| Self {
             presence: Provenance::merge(rows.iter().map(|rows| rows.presence.clone())),
             multiplicity: Provenance::merge(rows.iter().map(|rows| rows.multiplicity.clone())),
             ordering: Provenance::merge(rows.iter().map(|rows| rows.ordering.clone())),
+            branch_order,
             ..Self::default()
         })
     }
@@ -188,7 +237,10 @@ pub fn analyze_with_output(
         tagged_destinations: BTreeSet::new(),
     };
     let root = analyzer.evaluate(plan.root)?;
-    let node = &plan.nodes[&plan.root];
+    let node = plan
+        .nodes
+        .get(&plan.root)
+        .ok_or(LineageError::MissingNode(plan.root))?;
     let output_id = analyzer.destination(node, output)?;
     let job = plan.job.clone().unwrap_or_else(|| JobSpec {
         namespace: output_id.namespace.clone(),
@@ -203,8 +255,13 @@ pub fn analyze_with_output(
             let by_name: BTreeMap<_, _> = schema.iter().map(|f| (f.name.as_str(), f)).collect();
             projection
                 .iter()
-                .map(|name| by_name[name.as_str()].clone())
-                .collect()
+                .map(|name| {
+                    by_name
+                        .get(name.as_str())
+                        .map(|field| (*field).clone())
+                        .ok_or_else(|| missing(plan.root, name))
+                })
+                .collect::<Result<_, _>>()?
         }
         _ => node.schema().to_vec(),
     };
@@ -419,19 +476,21 @@ impl Analyzer<'_> {
                         let padding = (!strict && inputs.len() > 1).then(|| {
                             Rc::new(value.rows.all().indirect(None, "horizontal concat padding"))
                         });
-                        let branch_rows = strict.then(|| {
-                            branches
-                                .iter()
-                                .map(|branch| {
-                                    Rc::new(RowSources {
-                                        presence: branch.rows.presence.clone(),
-                                        multiplicity: branch.rows.multiplicity.clone(),
-                                        ordering: branch.rows.ordering.clone(),
-                                        ..RowSources::default()
-                                    })
-                                })
-                                .collect::<Vec<_>>()
-                        });
+                        let branch_rows: Vec<_> = branches
+                            .iter()
+                            .enumerate()
+                            .map(|(index, branch)| {
+                                let height = if *strict { &branch.rows } else { &value.rows };
+                                let mut rows = RowSources {
+                                    presence: height.presence.clone(),
+                                    multiplicity: height.multiplicity.clone(),
+                                    ordering: branch.rows.ordering.clone(),
+                                    ..RowSources::default()
+                                };
+                                rows.record_branch_order((id, index));
+                                Rc::new(rows)
+                            })
+                            .collect();
                         for field in schema {
                             let mut matches =
                                 branches.iter().enumerate().filter_map(|(index, branch)| {
@@ -453,15 +512,20 @@ impl Analyzer<'_> {
                                 Some(control) => source.with_padding(control),
                                 None => source,
                             };
-                            if let Some(branch_rows) = &branch_rows {
-                                let rows = branch
-                                    .rows
-                                    .column_rows
-                                    .get(&field.name)
-                                    .cloned()
-                                    .unwrap_or_else(|| Rc::clone(&branch_rows[index]));
-                                value.rows.column_rows.insert(field.name.clone(), rows);
-                            }
+                            let rows = match branch
+                                .rows
+                                .column_rows
+                                .get(&field.name)
+                                .filter(|_| *strict)
+                            {
+                                Some(rows) => {
+                                    let mut rows = rows.as_ref().clone();
+                                    rows.record_branch_order((id, index));
+                                    Rc::new(rows)
+                                }
+                                None => Rc::clone(&branch_rows[index]),
+                            };
+                            value.rows.column_rows.insert(field.name.clone(), rows);
                             value.columns.insert(field.name.clone(), source);
                         }
                     }
@@ -553,9 +617,14 @@ impl Analyzer<'_> {
                 let deps =
                     Provenance::merge(deps.into_iter().map(|(_, dep)| dep.into_list_value()));
                 value.add_dataset_lineage(deps.clone(), SortEffect, "sort");
-                let order =
-                    Provenance::merge(std::iter::once(deps).chain(key_rows.map(|rows| rows.all())))
-                        .indirect(SortEffect, "sort");
+                let order = Provenance::merge(
+                    std::iter::once(deps).chain(
+                        key_rows
+                            .into_iter()
+                            .flat_map(|rows| [rows.all(), rows.ordering]),
+                    ),
+                )
+                .indirect(SortEffect, "sort");
                 value.rows.add_ordering(order);
                 value
             }
@@ -568,9 +637,9 @@ impl Analyzer<'_> {
             } => {
                 let upstream = self.get(*input);
                 let mut expressions = self.expressions(id, &upstream);
+                let key_values = expressions.named(keys)?;
                 let key_rows = expressions.referenced_rows(keys.iter().map(|key| key.expr))?;
-                let keys = expressions.named(keys)?;
-                let drop_multiplicity = expressions.evaluated_elementwise();
+                let drop_multiplicity = expressions.evaluated_elementwise()?;
                 let mut rows = upstream.rows.clone();
                 rows.activate(key_rows);
                 let mut expressions =
@@ -578,11 +647,12 @@ impl Analyzer<'_> {
                 expressions.set_nonempty_group(*kind != GroupKind::Rolling);
                 let aggs = expressions.named(aggs)?;
                 let key_deps = Provenance::merge(
-                    keys.iter()
+                    key_values
+                        .iter()
                         .map(|(_, value)| value.clone().into_list_value()),
                 );
                 let mut value = NodeLineage {
-                    columns: keys.into_iter().chain(aggs).collect(),
+                    columns: key_values.into_iter().chain(aggs).collect(),
                     dataset_lineage: upstream.dataset_lineage.clone(),
                     rows,
                 };
@@ -629,6 +699,7 @@ impl Analyzer<'_> {
                 match keep.as_deref() {
                     None | Some("any" | "first" | "last") => {
                         value.rows.clear_multiplicity();
+                        value.rows.include_ordering_in_presence();
                     }
                     Some(_) => value.rows.include_multiplicity_in_presence(),
                 }
@@ -649,7 +720,11 @@ impl Analyzer<'_> {
                     id,
                     function,
                     schema,
-                    self.plan.nodes[input].schema(),
+                    self.plan
+                        .nodes
+                        .get(input)
+                        .ok_or(LineageError::MissingNode(*input))?
+                        .schema(),
                     &upstream,
                     &mut rows,
                 )?;
@@ -756,7 +831,7 @@ impl Analyzer<'_> {
             let mut expressions = self.expressions(id, value);
             let deps = expressions.value(predicate.expr)?;
             let predicate_rows = expressions.referenced_rows([predicate.expr])?;
-            if !expressions.evaluated_elementwise() {
+            if !expressions.evaluated_elementwise()? {
                 value.rows.include_multiplicity_in_presence();
             }
             value.rows.activate(predicate_rows);

@@ -2924,9 +2924,17 @@ def test_horizontal_concat_reductions_use_the_column_rows(how: Any, validate_eve
     )
 
 
-@pytest.mark.parametrize("partitioned", [False, True])
+@pytest.mark.parametrize(
+    ("partitioned", "label_count", "copies"),
+    [(False, 23_203, 1), (False, 30_000, 1), (True, 30_000, 1), (False, 12_000, 3)],
+)
 def test_ipc_hive_enum_override_is_rejected_before_serialization(
-    partitioned: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validate_event: Any
+    partitioned: bool,
+    label_count: int,
+    copies: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    validate_event: Any,
 ) -> None:
     directory = tmp_path / "k=z" if partitioned else tmp_path
     directory.mkdir(exist_ok=True)
@@ -2935,10 +2943,14 @@ def test_ipc_hive_enum_override_is_rejected_before_serialization(
     query = pl.scan_ipc(
         path,
         hive_partitioning=True,
-        hive_schema={"k": pl.Enum(["z", *[f"label{i}" for i in range(30_000)]])},
+        hive_schema={"k": pl.Enum(["z", *[f"label{i}" for i in range(label_count)]])},
     )
-    assert query.collect()["value"].to_list() == [1]
-    assert len(query.serialize()) > 481_000
+    if copies > 1:
+        query = pl.concat([query.cache()] * copies)
+    assert query.collect()["value"].to_list() == [1] * copies
+    assert len(query.serialize()) < 1024 * 1024
+    with pytest.warns(UserWarning, match="serialization format"):
+        assert len(query.serialize(format="json").encode()) > 1024 * 1024
     calls = 0
 
     def serialize_json(_ldf: Any, _writer: Any) -> None:
@@ -3239,3 +3251,164 @@ def test_strict_concat_sort_key_can_still_change_distinct_height(
     for field in _validated_facet(query, validate_event)["fields"].values():
         refs = {(dep["name"], dep["field"]) for dep in field["inputFields"]}
         assert {("right", "keep"), ("right", control), ("left", "x")} <= refs
+
+
+@pytest.mark.parametrize("keep", [False, True])
+@pytest.mark.parametrize("extract", ["field", "unnest"])
+def test_struct_member_counts_rows_selected_by_sibling(
+    keep: bool, extract: str, validate_event: Any
+) -> None:
+    left = pl.LazyFrame({"x": [None]}, schema={"x": pl.Int64}).lineage.add_source(name="left")
+    right = pl.LazyFrame({"k": [1], "keep": [keep]}).lineage.add_source(name="right")
+    frame = pl.concat([left, right], how="horizontal")
+    struct = pl.struct("x", pl.col("k").filter("keep").alias("y"))
+    if extract == "field":
+        frame = frame.select(struct.struct.field("x"))
+    else:
+        frame = frame.select(struct.alias("s")).unnest("s")
+    query = frame.select(pl.col("x").null_count())
+    assert query.collect().item() == int(keep)
+    refs = {
+        (dep["name"], dep["field"])
+        for dep in _validated_facet(query, validate_event)["fields"]["x"]["inputFields"]
+    }
+    assert {("left", "x"), ("right", "keep")} <= refs
+    assert ("right", "k") not in refs
+
+
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("how", ["horizontal", "horizontal_extend"])
+def test_horizontal_concat_tracks_order_of_the_branches_it_pairs(
+    descending: bool, how: Any, validate_event: Any
+) -> None:
+    left = (
+        pl.LazyFrame({"x": [None, 2, 3], "l": [0, 1, 2]}).lineage.add_source(name="left").sort("l")
+    )
+    right = (
+        pl.LazyFrame(
+            {"key": [0, 0, 1], "k": [0, 1, 2], "use": [False, False, True], "y": [1, 2, 3]}
+        )
+        .lineage.add_source(name="right")
+        .sort("k", descending=descending)
+    )
+    frame = pl.concat([left, right], how=how)
+    x = pl.col("x")
+    queries = (
+        (frame.select(x.null_count().over("key")), [1, 0, 0] if descending else [1, 1, 0]),
+        (frame.filter("use").select(x.null_count()), [1] if descending else [0]),
+        (frame.select((x * pl.col("y")).sum()), [7] if descending else [13]),
+        (frame.group_by("key").agg(x.null_count()).sort("key"), [0, 1] if descending else [1, 0]),
+        (
+            frame.select(pl.struct("x", "y")),
+            [
+                {"x": value, "y": weight}
+                for value, weight in zip(
+                    [None, 2, 3], [3, 2, 1] if descending else [1, 2, 3], strict=True
+                )
+            ],
+        ),
+    )
+    for query, expected in queries:
+        assert query.collect()["x"].to_list() == expected
+        refs = {
+            (dep["name"], dep["field"])
+            for dep in _validated_facet(query, validate_event)["fields"]["x"]["inputFields"]
+        }
+        assert {("left", "l"), ("right", "k")} <= refs
+    local = frame.select(x.null_count())
+    assert {
+        dep["field"]
+        for dep in _validated_facet(local, validate_event)["fields"]["x"]["inputFields"]
+    }.isdisjoint({"k", "l"})
+
+
+@pytest.mark.parametrize("keep", [[True, True, False], [False, True, True]])
+def test_frame_sort_uses_key_branch_for_positional_operations(
+    keep: list[bool], validate_event: Any
+) -> None:
+    left = pl.LazyFrame({"x": [None, 2], "g": [0, 0]}).lineage.add_source(name="left")
+    right = (
+        pl.LazyFrame({"k": [0, 2, 1], "keep": keep}).lineage.add_source(name="right").filter("keep")
+    )
+    frame = pl.concat([left, right], how="horizontal").sort("k")
+    x = pl.col("x")
+    unique = frame.unique("g", keep="first").select(x.null_count())
+    assert unique.collect().item() == int(keep[0])
+    queries = [
+        unique,
+        frame.select((x * pl.Series([1, 2])).sum()),
+        frame.select((x * pl.lit(pl.Series([1, 2]))).sum()),
+        frame.select((x * pl.int_range(1, 3)).sum()),
+        frame.with_row_index(offset=1).select((x * pl.col("index")).sum()),
+    ]
+    for query in queries:
+        refs = {
+            (dep["name"], dep["field"])
+            for dep in _validated_facet(query, validate_event)["fields"]["x"]["inputFields"]
+        }
+        assert {("right", "k"), ("right", "keep")} <= refs
+    for query in queries[1:]:
+        assert query.collect().item() == (4 if keep[0] else 2)
+    scalar = frame.select((x * 2).sum(), v=(x * pl.lit(pl.Series([2]))).sum())
+    for field in _validated_facet(scalar, validate_event)["fields"].values():
+        assert {dep["name"] for dep in field["inputFields"]} == {"left"}
+
+
+def test_permutation_invariant_reductions_omit_sort_keys(validate_event: Any) -> None:
+    left = pl.LazyFrame({"x": [None, 2], "b": [None, True]}).lineage.add_source(name="left")
+    right = (
+        pl.LazyFrame({"k": [2, 1, 0], "keep": [True, False, True]})
+        .lineage.add_source(name="right")
+        .filter("keep")
+    )
+    frame = pl.concat([left, right], how="horizontal")
+    x = pl.col("x").sort_by("k")
+    b = pl.col("b").sort_by("k")
+    names = (
+        "null_count",
+        "count",
+        "sum",
+        "min",
+        "max",
+        "mean",
+        "median",
+        "std",
+        "var",
+        "len",
+        "has_nulls",
+        "n_unique",
+        "approx_n_unique",
+    )
+    query = frame.select(
+        *(getattr(x, name)().alias(name) for name in names), any=b.any(), all=b.all()
+    )
+    assert query.collect()["null_count"].item() == 1
+    for field in _validated_facet(query, validate_event)["fields"].values():
+        assert {dep["name"] for dep in field["inputFields"]} <= {"left"}
+
+    query = frame.sort("k").select(
+        size=pl.col("x").implode().list.len(), values=pl.col("x").implode()
+    )
+    assert query.collect().row(0) == (2, [2, None])
+    fields = _validated_facet(query, validate_event)["fields"]
+    assert {(dep["name"], dep["field"]) for dep in fields["size"]["inputFields"]} == {("left", "*")}
+    assert ("right", "k") in {
+        (dep["name"], dep["field"]) for dep in fields["values"]["inputFields"]
+    }
+
+
+@pytest.mark.parametrize("include", [False, True])
+def test_order_invariant_sort_reduction_still_tracks_key_height(
+    include: bool, validate_event: Any
+) -> None:
+    left = pl.LazyFrame({"x": [None]}, schema={"x": pl.Int64}).lineage.add_source(name="left")
+    right = pl.LazyFrame({"k": [2], "keep": [include]}).lineage.add_source(name="right")
+    frame = pl.concat([left, right], how="horizontal")
+    query = frame.select(pl.col("x").sort_by(pl.col("k").filter("keep")).null_count())
+    assert query.collect().item() == int(include)
+    refs = {
+        (dep["name"], dep["field"])
+        for dep in _validated_facet(query, validate_event)["fields"]["x"]["inputFields"]
+    }
+    assert {("left", "x"), ("right", "keep")} <= refs
+    assert ("right", "k") not in refs

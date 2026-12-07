@@ -308,14 +308,14 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
         "Column" => ExprNode::Column(attr(expr, "name")?),
         "Literal" => {
             let value = expr.getattr("value")?;
-            let is_series = kind(&value)? == "PySeries";
-            let non_null = if is_series {
+            let series = kind(&value)? == "PySeries";
+            let non_null = if series {
                 !value.call_method0("has_nulls")?.extract::<bool>()?
             } else {
                 !value.is_none()
             };
             ExprNode::Literal {
-                is_series,
+                is_series: series && value.call_method0("len")?.extract::<usize>()? != 1,
                 non_null,
                 value: string(&value)?,
                 dtype: string(&expr.getattr("dtype")?)?,

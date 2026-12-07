@@ -72,40 +72,7 @@ impl PlanWriter {
         } else {
             SCAN_BYTE_BUDGET
         };
-        // Polars 2.1/2.2 MessagePack encodes Enum strings as an IPC blob.
-        // JSON emits each byte as a decimal number and a delimiter.
-        const ENUM_STRINGS: &[u8] = b"\xa4Enum\x81\xa7strings";
-        let mut remaining = binary;
-        let mut size = binary.len();
-        while let Some(start) = remaining
-            .windows(ENUM_STRINGS.len())
-            .position(|bytes| bytes == ENUM_STRINGS)
-        {
-            remaining = &remaining[start + ENUM_STRINGS.len()..];
-            let (len, header) = match remaining {
-                [0xc4, len, ..] => (usize::from(*len), 2),
-                [0xc5, a, b, ..] => (usize::from(u16::from_be_bytes([*a, *b])), 3),
-                [0xc6, a, b, c, d, ..] => (u32::from_be_bytes([*a, *b, *c, *d]) as usize, 5),
-                _ => return false,
-            };
-            if len > remaining.len() - header {
-                return false;
-            }
-            let (dictionary, rest) = remaining[header..].split_at(len);
-            size += dictionary
-                .iter()
-                .map(|byte| match byte {
-                    0..=9 => 1,
-                    10..=99 => 2,
-                    _ => 3,
-                })
-                .sum::<usize>();
-            if size > budget {
-                return false;
-            }
-            remaining = rest;
-        }
-        true
+        BinaryPlan::fits(binary, budget)
     }
 
     pub(super) fn for_ipc() -> Self {
@@ -132,6 +99,219 @@ impl PlanWriter {
         self.parser.finish()?;
         Some(mem::take(&mut self.parser.ipc_scans))
     }
+}
+
+// Polars 2.1/2.2 store the binary DSL as MessagePack tables. JSON expands
+// each plan and frame reference in place, including repeated cache references.
+struct BinaryPlan<'a> {
+    remaining: &'a [u8],
+    budget: usize,
+    frames: Vec<usize>,
+    plans: Vec<usize>,
+}
+
+impl<'a> BinaryPlan<'a> {
+    fn fits(binary: &'a [u8], budget: usize) -> bool {
+        Self::estimate(binary, budget).is_some_and(|size| size <= budget)
+    }
+
+    fn estimate(binary: &'a [u8], budget: usize) -> Option<usize> {
+        let remaining = binary.strip_prefix(b"DSL_VERSION\x18\x00\x00\x00")?;
+        let (version, remaining) = remaining.split_at_checked(64)?;
+        if !version.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let mut plan = Self {
+            remaining,
+            budget,
+            frames: Vec::new(),
+            plans: Vec::new(),
+        };
+        plan.read(b"\x83\xa4root")?;
+        let root = plan.reference()?;
+        plan.read(b"\xaadataframes")?;
+        let frames = plan.container_len(false)?;
+        for _ in 0..frames {
+            let size = plan.slot_size()?;
+            plan.frames.push(size);
+        }
+        plan.read(b"\xa9dsl_plans")?;
+        let plans = plan.container_len(false)?;
+        for _ in 0..plans {
+            let size = plan.slot_size()?;
+            plan.plans.push(size);
+        }
+        if !plan.remaining.is_empty() {
+            return None;
+        }
+        plan.plans.get(root).copied()
+    }
+
+    fn read(&mut self, prefix: &[u8]) -> Option<()> {
+        self.remaining = self.remaining.strip_prefix(prefix)?;
+        Some(())
+    }
+
+    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        let (value, remaining) = self.remaining.split_at_checked(count)?;
+        self.remaining = remaining;
+        Some(value)
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn integer(&mut self, bytes: usize) -> Option<u64> {
+        Some(
+            self.take(bytes)?
+                .iter()
+                .fold(0, |n, &byte| n << 8 | u64::from(byte)),
+        )
+    }
+
+    fn unsigned(&mut self, marker: u8) -> Option<u64> {
+        match marker {
+            0x00..=0x7f => Some(marker.into()),
+            0xcc..=0xcf => self.integer(1 << (marker - 0xcc)),
+            _ => None,
+        }
+    }
+
+    fn reference(&mut self) -> Option<usize> {
+        self.read(b"\x82\xa3idx")?;
+        let marker = self.byte()?;
+        let index = usize::try_from(self.unsigned(marker)?).ok()?;
+        self.read(b"\xa7version")?;
+        let marker = self.byte()?;
+        self.unsigned(marker)?;
+        Some(index)
+    }
+
+    fn container_len(&mut self, map: bool) -> Option<usize> {
+        let marker = self.byte()?;
+        self.collection_size(marker, map)
+    }
+
+    fn collection_size(&mut self, marker: u8, map: bool) -> Option<usize> {
+        match (marker, map) {
+            (0x80..=0x8f, true) | (0x90..=0x9f, false) => Some(usize::from(marker & 0xf)),
+            (0xdc, false) | (0xde, true) => Some(self.integer(2)? as usize),
+            (0xdd, false) | (0xdf, true) => Some(self.integer(4)? as usize),
+            _ => None,
+        }
+    }
+
+    fn string(&mut self, marker: u8) -> Option<&'a [u8]> {
+        let len = match marker {
+            0xa0..=0xbf => usize::from(marker & 0x1f),
+            0xd9..=0xdb => self.integer(1 << (marker - 0xd9))? as usize,
+            _ => return None,
+        };
+        self.take(len)
+    }
+
+    fn slot_size(&mut self) -> Option<usize> {
+        self.read(b"\x82\xa5value")?;
+        let size = self.value_size()?;
+        self.read(b"\xa7version")?;
+        let marker = self.byte()?;
+        self.unsigned(marker)?;
+        Some(size)
+    }
+
+    fn value_size(&mut self) -> Option<usize> {
+        // Each entry tracks unconsumed elements or key-value pairs.
+        let mut pending = vec![(1usize, false)];
+        let mut size = 0usize;
+        while let Some((count, map)) = pending.last_mut() {
+            if *count == 0 {
+                pending.pop();
+                continue;
+            }
+            *count -= 1;
+            let is_frame = if *map {
+                let marker = self.byte()?;
+                let key = self.string(marker)?;
+                size += json_string_size(key) + 1;
+                key == b"df"
+            } else {
+                false
+            };
+            if self.remaining.starts_with(b"\x82\xa3idx") {
+                let index = self.reference()?;
+                let table = if is_frame { &self.frames } else { &self.plans };
+                // Reserve enough for a literal map if this is not a table reference.
+                size = size.saturating_add((*table.get(index)?).max(59));
+            } else {
+                let marker = self.byte()?;
+                match marker {
+                    0x80..=0x9f | 0xdc..=0xdf => {
+                        let map = matches!(marker, 0x80..=0x8f | 0xde..=0xdf);
+                        let count = self.collection_size(marker, map)?;
+                        if count > self.remaining.len() {
+                            return None;
+                        }
+                        size += 2 + count.saturating_sub(1);
+                        pending.push((count, map));
+                    }
+                    0xa0..=0xbf | 0xd9..=0xdb => {
+                        size += json_string_size(self.string(marker)?);
+                    }
+                    0xc4..=0xc6 => {
+                        let len = self.integer(1 << (marker - 0xc4))? as usize;
+                        let bytes = self.take(len)?;
+                        let digits: usize =
+                            bytes.iter().map(|&byte| decimal_digits(byte.into())).sum();
+                        // UUIDs and 128-bit integers can use a string or number
+                        // in JSON. Other binary payloads use a byte array.
+                        let array = digits + len.saturating_sub(1) + 2;
+                        size += if len == 16 { array.max(40) } else { array };
+                    }
+                    0xca | 0xcb => {
+                        self.take(if marker == 0xca { 4 } else { 8 })?;
+                        size += 32;
+                    }
+                    0x00..=0x7f | 0xcc..=0xcf => {
+                        size += decimal_digits(self.unsigned(marker)?);
+                    }
+                    0xd0..=0xd3 => {
+                        let bytes = 1 << (marker - 0xd0);
+                        let shift = 64 - bytes * 8;
+                        let signed = ((self.integer(bytes)? << shift) as i64) >> shift;
+                        size += decimal_digits(signed.unsigned_abs()) + usize::from(signed < 0);
+                    }
+                    0xe0..=0xff => {
+                        size += decimal_digits(i64::from(marker as i8).unsigned_abs()) + 1;
+                    }
+                    0xc0 | 0xc3 => size += 4,
+                    0xc2 => size += 5,
+                    _ => return None,
+                }
+            }
+            if size > self.budget {
+                return None;
+            }
+        }
+        Some(size)
+    }
+}
+
+fn json_string_size(bytes: &[u8]) -> usize {
+    2 + bytes
+        .iter()
+        .map(|byte| match byte {
+            b'"' | b'\\' | 8 | 9 | 10 | 12 | 13 => 2,
+            0..=31 => 6,
+            _ => 1,
+        })
+        .sum::<usize>()
+}
+
+fn decimal_digits(value: u64) -> usize {
+    value
+        .checked_ilog10()
+        .map_or(1, |digits| digits as usize + 1)
 }
 
 #[derive(Clone, Copy)]

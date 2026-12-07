@@ -634,3 +634,27 @@ def test_ipc_union_resolves_origin_per_struct_member(
     assert _dependencies(query, "origin") == (
         set() if same_file else {(str(path), "*") for path in paths}
     )
+
+
+@pytest.mark.parametrize("operation", ["json_encode", "hash", "cast"])
+def test_ipc_union_keeps_file_origins_after_struct_consumption(
+    operation: str, tmp_path: Path, validate_event: Any
+) -> None:
+    paths = [tmp_path / "a.ipc", tmp_path / "b.ipc"]
+    for path in paths:
+        pl.DataFrame({"x": [1]}).write_ipc(path)
+    struct = pl.struct("origin")
+    value = {
+        "json_encode": struct.struct.json_encode(),
+        "hash": struct.hash(),
+        "cast": struct.cast(pl.String),
+    }[operation]
+    query = pl.concat(
+        [
+            pl.scan_ipc(path, include_file_paths="origin").select(value.alias("value")).cache()
+            for path in paths
+        ]
+    )
+    assert query.collect()["value"].n_unique() == 2
+    validate_event(query.lineage.extract())
+    assert _dependencies(query, "value") == {(str(path), "*") for path in paths}
