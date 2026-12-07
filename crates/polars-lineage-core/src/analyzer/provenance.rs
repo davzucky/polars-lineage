@@ -85,6 +85,7 @@ pub(super) struct Provenance {
     // real values, but still leaves the non-null multiset unchanged.
     null_padding: Option<Rc<Self>>,
     pub(super) padding_position: NullPadPosition,
+    pub padding_base_non_null: bool,
     zero_padding: Option<Rc<Self>>,
     // Keep these controls visible when a source-less value is merged with
     // other values, and when a transformation exposes deferred nullability.
@@ -92,6 +93,11 @@ pub(super) struct Provenance {
     // A scalar numeric or Boolean value known to be zero or one on every row.
     pub zero_or_one: Option<bool>,
     pub unique_values: bool,
+    pub integer_bounds: Option<(i128, i128)>,
+    pub distinct_sum: Option<Rc<Self>>,
+    // Complete counts for the union, in null then non-null order.
+    pub union_null_counts: Option<Rc<[Self; 2]>>,
+    pub has_positional_null_mask: bool,
     pub positional_shift_nulls: bool,
     pub outer_non_null: bool,
     pub outer_all_null: bool,
@@ -684,7 +690,9 @@ impl Provenance {
     pub fn with_nullability(mut self, control: &Rc<Self>) -> Self {
         self.is_frame_constant_scalar = false;
         self.zero_or_one = None;
+        self.clear_multiset_facts();
         self.invalidate_positional_nulls();
+        self.padding_base_non_null = false;
         if self.outer_non_null {
             self.outer_nulls = Some(Rc::new(Self::default()));
         }
@@ -717,7 +725,9 @@ impl Provenance {
         self.map_members(|field| field.with_padding(control, position));
         self.is_frame_constant_scalar = false;
         self.zero_or_one = None;
+        self.clear_multiset_facts();
         self.invalidate_positional_nulls();
+        self.padding_base_non_null |= self.outer_non_null;
         if self.outer_non_null {
             self.outer_nulls = Some(Rc::new(Self::default()));
         }
@@ -784,6 +794,14 @@ impl Provenance {
 
     pub fn has_null_padding(&self) -> bool {
         self.null_padding.is_some()
+    }
+
+    pub fn padding_is_only_null_source(&self) -> bool {
+        self.padding_base_non_null
+            && self.has_null_padding()
+            && self.padding_position != NullPadPosition::Shifted
+            && self.nullability.is_none()
+            && self.exposed_nullability.is_none()
     }
 
     pub fn shares_null_padding(&self, other: &Self) -> bool {
@@ -901,9 +919,27 @@ impl Provenance {
     }
 
     pub fn invalidate_positional_nulls(&mut self) {
-        if self.positional_shift_nulls {
+        if self.has_positional_null_mask {
+            self.has_positional_null_mask = false;
             self.positional_shift_nulls = false;
             self.outer_nulls = None;
+        }
+    }
+
+    pub fn clear_multiset_facts(&mut self) {
+        self.distinct_sum = None;
+        self.union_null_counts = None;
+    }
+
+    pub fn known_null_counts(&self, height: Self) -> Option<[Self; 2]> {
+        if let Some(counts) = &self.union_null_counts {
+            Some(counts.as_ref().clone())
+        } else if self.outer_all_null {
+            Some([height, Self::default()])
+        } else if self.outer_non_null {
+            Some([Self::default(), height])
+        } else {
+            None
         }
     }
 
@@ -1052,11 +1088,21 @@ impl Provenance {
         let outer_all_null = self.outer_all_null;
         let constant = self.zero_or_one;
         let unique = self.unique_values;
+        let integer_bounds = self.integer_bounds;
+        let distinct_sum = self.distinct_sum.take();
+        let union_null_counts = self.union_null_counts.take();
+        let padding_base_non_null = self.padding_base_non_null;
         let shift_nulls = self.positional_shift_nulls;
+        let positional_mask = self.has_positional_null_mask;
         let mut value = Self::merge([self, control.clone()]);
         value.zero_or_one = constant;
         value.unique_values = unique;
+        value.integer_bounds = integer_bounds;
+        value.distinct_sum = distinct_sum;
+        value.union_null_counts = union_null_counts;
+        value.padding_base_non_null = padding_base_non_null;
         value.positional_shift_nulls = shift_nulls;
+        value.has_positional_null_mask = positional_mask;
         value.outer_non_null = outer_non_null;
         value.outer_all_null = outer_all_null;
         value.members = members.map(|fields| {
@@ -1117,7 +1163,11 @@ impl Provenance {
         self.outer_non_null = false;
         self.zero_or_one = None;
         self.unique_values = false;
+        self.integer_bounds = None;
+        self.padding_base_non_null = false;
+        self.clear_multiset_facts();
         self.positional_shift_nulls = false;
+        self.has_positional_null_mask = false;
         for (mut path, mut steps) in std::mem::take(&mut self.paths) {
             // A later value transformation only changes value paths. Control dependencies
             // inherited from upstream expressions stay indirect.

@@ -1217,12 +1217,17 @@ impl Analyzer<'_> {
                 let mut sibling_height = None;
                 let mut fixed_height = false;
                 let mut anchors_frame = retains_input;
+                let mut may_broadcast_input = false;
                 let carry_input_membership =
                     retains_input && !upstream.rows.all().without_row_counts().is_empty();
                 if !matches!(node, Reduce { .. }) {
                     let height =
                         expressions.projection_height(exprs.iter().map(|expr| expr.expr))?;
-                    if !retains_input {
+                    if retains_input {
+                        may_broadcast_input = !height.preserves_input_height()
+                            && height.exact != Some(1)
+                            && upstream.exact_height.is_none_or(|len| len == 1);
+                    } else {
                         value.rows = height.rows(&upstream.rows);
                     }
                     value.nonempty = upstream.has_rows()
@@ -1316,11 +1321,16 @@ impl Analyzer<'_> {
                                 .insert(expr.output_name.clone(), binding);
                         }
                         let height = expressions.projection_height([expr.expr])?;
-                        if (retains_input || exprs.len() > 1)
+                        let can_broadcast = (retains_input || exprs.len() > 1)
                             && !height.exact.is_some_and(|len| len > 1)
-                        {
+                            && !(height.preserves_input_height()
+                                && sibling_height.is_none()
+                                && !may_broadcast_input
+                                && (retains_input || value.exact_height == upstream.exact_height));
+                        if can_broadcast {
                             column.unique_values = false;
                             column.invalidate_positional_nulls();
+                            column.clear_multiset_facts();
                         }
                         let mut rows = expressions.projected_rows(expr.expr)?;
                         let separate_fixed_scope = fixed_height
@@ -1396,6 +1406,13 @@ impl Analyzer<'_> {
                     }
                 } else {
                     value.collected_heights.clear();
+                }
+                if may_broadcast_input {
+                    for column in value.columns.values_mut() {
+                        column.unique_values = false;
+                        column.invalidate_positional_nulls();
+                        column.clear_multiset_facts();
+                    }
                 }
                 value.columns.extend(columns);
                 value
@@ -2074,7 +2091,12 @@ impl Analyzer<'_> {
             );
             for column in value.columns.values_mut() {
                 column.unique_values &= preserves_unique;
-                column.invalidate_positional_nulls();
+                if !matches!(node, Filter { .. }) {
+                    column.invalidate_positional_nulls();
+                }
+                if !matches!(node, Union { .. } | MergeSorted { .. }) {
+                    column.clear_multiset_facts();
+                }
             }
         }
         normalize(&mut value.dataset_lineage);
@@ -2133,6 +2155,16 @@ impl Analyzer<'_> {
             return Ok(());
         }
         let mut expressions = self.expressions(id, value);
+        if expressions.is_literal_false(predicate.expr)? {
+            value.exact_height = Some(0);
+            value.nonempty = false;
+            value.rows = RowSources::default();
+            value.collected_heights.clear();
+            for column in value.columns.values_mut() {
+                *column = Provenance::default();
+            }
+            return Ok(());
+        }
         let non_null = expressions
             .non_null_column(predicate.expr)?
             .map(str::to_owned);
@@ -2200,7 +2232,22 @@ impl Analyzer<'_> {
             ),
         };
         value.exact_height = None;
+        value.nonempty = false;
         value.collected_heights.clear();
+        let frame = value.rows.frame_scope();
+        for (name, column) in &mut value.columns {
+            if column.positional_shift_nulls || column.has_positional_null_mask {
+                let rows = value.rows.column_scope(name, &frame);
+                let mut mask = column.outer_null_sources().observe_row_order();
+                mask = mask.with_control(&Provenance::merge([
+                    frame.ordering.clone(),
+                    rows.ordering.clone(),
+                ]));
+                column.outer_nulls = Some(Rc::new(mask));
+                column.positional_shift_nulls = false;
+                column.has_positional_null_mask = true;
+            }
+        }
         value.rows.activate(predicate_rows, &value.columns);
         if value
             .rows
@@ -2433,18 +2480,29 @@ fn union_columns(schema: &[FieldSchema], branches: &[Rc<NodeLineage>]) -> Column
     schema
         .iter()
         .map(|field| {
-            let sources: Vec<_> = branches
+            let mut counts = Some([Provenance::default(), Provenance::default()]);
+            let sources = branches
                 .iter()
                 .map(|branch| {
-                    branch
-                        .columns
-                        .get(&field.name)
-                        .cloned()
-                        .unwrap_or_default()
-                        .position_null_padding(NullPadPosition::Arbitrary)
+                    let mut column = branch.columns.get(&field.name).cloned().unwrap_or_default();
+                    if let Some(total) = &mut counts {
+                        let frame = branch.rows.frame_scope();
+                        let rows = branch.rows.column_scope(&field.name, &frame);
+                        if let Some(parts) = column.known_null_counts(rows.height()) {
+                            for (count, part) in total.iter_mut().zip(parts) {
+                                *count = Provenance::merge([std::mem::take(count), part]);
+                            }
+                        } else {
+                            counts = None;
+                        }
+                    }
+                    column = column.position_null_padding(NullPadPosition::Arbitrary);
+                    column
                 })
                 .collect();
-            (field.name.clone(), Provenance::merge_union(sources))
+            let mut column = Provenance::merge_union(sources);
+            column.union_null_counts = counts.map(Rc::new);
+            (field.name.clone(), column)
         })
         .collect()
 }

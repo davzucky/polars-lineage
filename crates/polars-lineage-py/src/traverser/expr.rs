@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use polars_lineage_core::ir::{StableSortOptions, WindowOrderOptions};
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use super::{
     attr, item, kind, plan_json::PlanWriter, string, ExprId, ExprNode, FieldSchema, FunctionHeight,
@@ -374,14 +374,22 @@ impl<'py> Walker<'_, 'py> {
         next: &mut ExprId,
     ) -> PyResult<()> {
         if self.explain_plan.is_none() {
-            let kwargs = PyDict::new(self.frame.py());
-            kwargs.set_item("optimized", false)?;
-            self.explain_plan = Some(
+            let current: usize = self.nt.call_method0("get_node")?.extract()?;
+            let can_describe = self.visit_plan_occurrences(self.root, |_id, node, _inputs| {
+                // The visitor already resolved a Python scan's schema. A
+                // second plan conversion would call its schema callback again.
+                Ok(!matches!(node, Ok(node) if super::kind(node)? == "PythonScan"))
+            });
+            self.nt.call_method1("set_node", (current,))?;
+            self.explain_plan = Some(if can_describe? {
                 self.frame
-                    .call_method("explain", (), Some(&kwargs))
+                    .getattr("_ldf")
+                    .and_then(|ldf| ldf.call_method0("describe_plan"))
                     .and_then(|plan| plan.extract())
-                    .unwrap_or_default(),
-            );
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            });
         }
         let markers: &[&str] = match error {
             "anonymousfunction" => &[".python_udf("],
@@ -533,7 +541,12 @@ impl<'py> Walker<'_, 'py> {
     // against the bounded serialized plan before using the displayed columns.
     fn serialized_row_encoding_orders(&self) -> Option<RowEncodingOrders> {
         let current: usize = self.nt.call_method0("get_node").ok()?.extract().ok()?;
-        let small = self.plan_serialization_preflight(false, Some("row_encode"), |_, _| Ok(()));
+        let small = self.plan_serialization_preflight(
+            false,
+            Some("row_encode"),
+            super::join_validation::SCAN_BYTE_BUDGET,
+            |_, _| Ok(()),
+        );
         self.nt.call_method1("set_node", (current,)).ok()?;
         if !small.ok()? {
             return None;
@@ -914,7 +927,9 @@ fn lossless_option(value: &Object<'_>) -> PyResult<bool> {
 fn function_options(name: &str, data: &Object<'_>, expr: &Object<'_>) -> PyResult<Option<String>> {
     if name == "RangeFunction.IntRange" {
         // The step determines whether the range preserves the frame's height.
-        return Ok(Some(item::<i64>(data, 1)?.to_string()));
+        let step: i64 = item(data, 1)?;
+        let dtype = data.get_item(2)?.str()?;
+        return Ok(Some(format!("{step}:{dtype}")));
     }
     // Polars 2.1/2.2 omit row encoding context and dynamic predicate settings.
     // Sampling and callbacks do not establish repeatable equality.

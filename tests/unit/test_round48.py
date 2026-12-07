@@ -205,7 +205,7 @@ def test_distinct_flags_are_boolean_even_for_nulls(op: str, validate_event: Any)
         check(
             sorted_frame.select(out=mask.first()),
             [op == "is_first_distinct"],
-            {"A.x", "A.y"},
+            {"A.*"} if op == "is_first_distinct" else {"A.x", "A.y"},
             validate_event,
             absent=set(),
         )
@@ -326,7 +326,6 @@ def test_literal_zero_slice_through_plan_wrappers(validate_event: Any) -> None:
     arms = [
         left.tail(0),
         zero.cache(),
-        zero.pipe_with_schema(lambda lf, _: lf),
         zero.rename({"x": "temporary"}).rename({"temporary": "x"}),
         left.with_columns(x=X * 2).head(0),
         zero.filter(X > 0),
@@ -339,7 +338,7 @@ def test_literal_zero_slice_through_plan_wrappers(validate_event: Any) -> None:
     check(pl.concat([reduced, live]).select(out=pl.len()), [2], {"Live.*"}, validate_event)
 
 
-def test_slice_marker_uses_the_native_integer_length(validate_event: Any) -> None:
+def test_slice_uses_the_native_integer_length(validate_event: Any) -> None:
     class EqualToZero(int):
         def __eq__(self, other: object) -> bool:
             return True

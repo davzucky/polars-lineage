@@ -177,9 +177,12 @@ def test_empty_join_payloads_and_preserved_side_height(flip: bool, validate_even
     check(query, [11 if flip else 0], {"A.x", "B.k", "B.v"}, validate_event, absent=set())
 
 
-def test_folded_zero_slice_beneath_opaque_map(validate_event: Any) -> None:
+def test_opaque_map_keeps_ambiguous_empty_inputs(validate_event: Any) -> None:
     empty = pl.LazyFrame(schema={"x": pl.Int64})
     folded = source(x=[1]).head(0)
-    for a, refs in [(folded, set()), (empty, {"dataframe_0.*", "dataframe_0.x"})]:
+    for a, refs in [
+        (folded, {"dataframe_2.*", "dataframe_2.x"}),
+        (empty, {"dataframe_0.*", "dataframe_0.x"}),
+    ]:
         query = a.map_batches(lambda df: pl.DataFrame({"x": [1]}), schema={"x": pl.Int64})
         check(query.select(out=X.sum()), [1], refs, validate_event, confidence="inferred")

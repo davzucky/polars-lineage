@@ -20,18 +20,14 @@ pub(super) struct PlanWriter {
     failed: bool,
     bytes_seen: usize,
     buffer: Option<Vec<u8>>,
+    byte_budget: Option<usize>,
 }
 
 #[pymethods]
 impl PlanWriter {
     fn write(&mut self, data: &[u8]) -> PyResult<usize> {
         self.bytes_seen = self.bytes_seen.saturating_add(data.len());
-        let budget = if self.parser.read_scans {
-            IPC_BYTE_BUDGET
-        } else {
-            SCAN_BYTE_BUDGET
-        };
-        if self.bytes_seen > budget {
+        if self.bytes_seen > self.budget() {
             self.failed = true;
             return Err(PyValueError::new_err(
                 "Polars plan exceeds the serialization byte budget",
@@ -65,14 +61,25 @@ impl PlanWriter {
         }
     }
 
-    pub(super) fn binary_fits_budget(&self) -> bool {
-        let binary = self.buffer.as_deref().unwrap_or_default();
-        let budget = if self.parser.read_scans {
+    pub(super) fn for_plan_shape(byte_budget: usize) -> Self {
+        Self {
+            buffer: Some(Vec::new()),
+            byte_budget: Some(byte_budget),
+            ..Self::default()
+        }
+    }
+
+    fn budget(&self) -> usize {
+        self.byte_budget.unwrap_or(if self.parser.read_scans {
             IPC_BYTE_BUDGET
         } else {
             SCAN_BYTE_BUDGET
-        };
-        BinaryPlan::fits(binary, budget)
+        })
+    }
+
+    pub(super) fn binary_fits_budget(&self) -> bool {
+        let binary = self.buffer.as_deref().unwrap_or_default();
+        BinaryPlan::fits(binary, self.budget())
     }
 
     pub(super) fn buffered_json(&self) -> Option<serde_json::Value> {

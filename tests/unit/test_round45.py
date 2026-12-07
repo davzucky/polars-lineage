@@ -207,11 +207,14 @@ def test_empty_join_height(empty_side: str, how: Any, validate_event: Any) -> No
 
 
 @pytest.mark.parametrize("pipe_first", [False, True])
-def test_zero_slice_union_beside_identity_schema_pipe(
+def test_zero_slice_union_beside_identity_schema_pipe_keeps_ambiguous_scan(
     pipe_first: bool, validate_event: Any
 ) -> None:
     a = source(x=[0]).slice(0, 0)
     b = source("B", x=[11], blob=["q" * 300_000]).select(X)
     piped = b.pipe_with_schema(lambda lf, schema: lf)
     arms = [piped, a] if pipe_first else [a, piped]
-    check(pl.concat(arms).select(out=X.sum()), [11], {"B.x"}, validate_event)
+    # The callback prevents serialization of the DSL. Its sibling scan is
+    # retained because the IR alone cannot prove that it came from a slice.
+    folded = "dataframe_5.x" if pipe_first else "dataframe_2.x"
+    check(pl.concat(arms).select(out=X.sum()), [11], {"B.x", folded}, validate_event)

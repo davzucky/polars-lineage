@@ -2755,7 +2755,13 @@ fn float_functions_keep_divisors_non_null_without_assuming_non_null_inputs() {
 
 #[test]
 fn equal_group_filters_preserve_pairing_across_a_joint_explode() {
-    for shared in [true, false] {
+    let not = |arg| ExprNode::Function {
+        name: "BooleanFunction.Not".into(),
+        args: vec![arg],
+        height: FunctionHeight::Elementwise,
+        options: Some("(BooleanFunction.Not,)".into()),
+    };
+    for (shared, negate) in [(true, false), (false, false), (true, true), (false, true)] {
         let out = analyze(&plan(
             [
                 memory(0, &["g", "x", "y", "a", "b"]),
@@ -2796,9 +2802,13 @@ fn equal_group_filters_preserve_pairing_across_a_joint_explode() {
                 col("b"),
                 series(3),
                 literal(),
-                binary("Gt", 3, 6),
+                if negate { not(3) } else { binary("Gt", 3, 6) },
                 col(if shared { "a" } else { "b" }),
-                binary("Gt", 8, 6),
+                if negate {
+                    function("reverse", vec![19], FunctionHeight::Preserving)
+                } else {
+                    binary("Gt", 8, 6)
+                },
                 ExprNode::Filter { input: 1, by: 7 },
                 ExprNode::Filter { input: 2, by: 9 },
                 agg("implode", 10),
@@ -2807,6 +2817,8 @@ fn equal_group_filters_preserve_pairing_across_a_joint_explode() {
                 col("ys"),
                 binary("Multiply", 14, 15),
                 agg("sum", 16),
+                function("reverse", vec![8], FunctionHeight::Preserving),
+                not(18),
             ],
         ))
         .unwrap();
@@ -3010,4 +3022,415 @@ fn distinct_masks_count_rows_without_reading_payloads() {
         assert_eq!(refs(deps(&output, "count")), [("dataframe_0", "*")]);
         assert!(deps(&output, "null_count").is_empty());
     }
+}
+
+#[test]
+fn false_filter_discards_payload_and_height_but_keeps_join_keys() {
+    use TransformationSubtype::Join as JoinEffect;
+    use TransformationType::Indirect;
+
+    let mut graph = plan(
+        [
+            memory(0, &["k"]),
+            memory(1, &["k"]),
+            PlanNode::Join {
+                input_left: 0,
+                input_right: 1,
+                join_type: JoinKind::Inner,
+                validation: JoinValidation::Unknown,
+                maintain_order: JoinOrder::None,
+                left_on: vec![named("k", 0)],
+                right_on: vec![named("k", 0)],
+                suffix: "_right".into(),
+                predicate: None,
+                coalesce: Some(true),
+                schema: schema(&["k"]),
+            },
+            filter(2, 2, &["k"]),
+            memory(4, &["k"]),
+            PlanNode::Union {
+                inputs: vec![3, 4],
+                schema: schema(&["k"]),
+            },
+            select(5, &[("sum", 3), ("len", 4)]),
+        ],
+        [
+            col("k"),
+            ExprNode::Literal {
+                value: "False".into(),
+                dtype: "Boolean".into(),
+                is_series: false,
+                known_len: None,
+                non_null: true,
+            },
+            ExprNode::Alias {
+                expr: 1,
+                name: "ordinary".into(),
+            },
+            agg("sum", 0),
+            ExprNode::Len,
+        ],
+    );
+    for alias in ["ordinary", "__polars_lineage_zero_slice__"] {
+        graph.exprs.insert(
+            2,
+            ExprNode::Alias {
+                expr: 1,
+                name: alias.into(),
+            },
+        );
+        let output = analyze(&graph).unwrap();
+        assert_eq!(refs(deps(&output, "sum")), [("dataframe_4", "k")]);
+        assert_eq!(refs(deps(&output, "len")), [("dataframe_4", "*")]);
+        let join_keys: Vec<_> = output
+            .dataset_lineage
+            .iter()
+            .filter(|dep| has(dep, Indirect, JoinEffect))
+            .map(|dep| (dep.dataset.name.as_str(), dep.field.as_str()))
+            .collect();
+        assert_eq!(join_keys, [("dataframe_0", "k"), ("dataframe_1", "k")]);
+    }
+}
+
+#[test]
+fn filters_and_window_partitions_select_shift_null_positions() {
+    use FunctionHeight::{Elementwise, Preserving};
+    let graph = plan(
+        [
+            memory(0, &["x", "keep", "g"]),
+            PlanNode::HStack {
+                input: 0,
+                exprs: vec![named("v", 4)],
+                schema: schema(&["x", "keep", "g", "v"]),
+            },
+            filter(1, 5, &["x", "keep", "g", "v"]),
+            select(2, &[("count", 7), ("null_count", 8)]),
+            select(
+                0,
+                &[
+                    ("partitioned", 13),
+                    ("single", 14),
+                    ("partition_null_count", 15),
+                ],
+            ),
+        ],
+        [
+            col("x"),
+            literal(),
+            function("fill_null", vec![0, 1], Elementwise),
+            literal(),
+            function("shift", vec![2, 3], Preserving),
+            col("keep"),
+            col("v"),
+            agg("count", 6),
+            agg("null_count", 6),
+            col("g"),
+            window(4, vec![9]),
+            window(4, vec![1]),
+            literal(),
+            agg("count", 10),
+            agg("count", 11),
+            agg("null_count", 10),
+        ],
+    );
+    let window = analyze(&graph).unwrap();
+    for field in ["partitioned", "partition_null_count"] {
+        assert_eq!(
+            refs(deps(&window, field)),
+            [("dataframe_0", "*"), ("dataframe_0", "g")]
+        );
+    }
+    assert_eq!(refs(deps(&window, "single")), [("dataframe_0", "*")]);
+    let filtered = analyze(&PlanGraph { root: 3, ..graph }).unwrap();
+    for field in ["count", "null_count"] {
+        assert_eq!(
+            refs(deps(&filtered, field)),
+            [("dataframe_0", "*"), ("dataframe_0", "keep")]
+        );
+    }
+}
+
+#[test]
+fn union_counts_separate_null_and_non_null_membership() {
+    let output = analyze(&plan(
+        [
+            memory(0, &["x"]),
+            select(0, &[("j", 1)]),
+            memory(2, &["x", "keep"]),
+            filter(2, 3, &["x", "keep"]),
+            select(3, &[("j", 2)]),
+            PlanNode::Union {
+                inputs: vec![1, 4],
+                schema: schema(&["j"]),
+            },
+            select(5, &[("nulls", 5), ("non_nulls", 6)]),
+        ],
+        [
+            col("x"),
+            ExprNode::Cast {
+                expr: 0,
+                dtype: "Null".into(),
+                options: Some(0),
+            },
+            function(
+                "BooleanFunction.IsNotNull",
+                vec![0],
+                FunctionHeight::Elementwise,
+            ),
+            col("keep"),
+            col("j"),
+            agg("null_count", 4),
+            agg("count", 4),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(refs(deps(&output, "nulls")), [("dataframe_0", "*")]);
+    assert_eq!(
+        refs(deps(&output, "non_nulls")),
+        [("dataframe_2", "*"), ("dataframe_2", "keep")]
+    );
+}
+
+#[test]
+fn preserving_trailing_padding_requires_the_original_null_mask() {
+    use FunctionHeight::{Elementwise, Generating, Preserving};
+    let literal_int = |value: &str| ExprNode::Literal {
+        value: value.into(),
+        dtype: "Int64".into(),
+        is_series: false,
+        known_len: None,
+        non_null: true,
+    };
+    let result = analyze(&plan(
+        [
+            memory(0, &["x"]),
+            select(0, &[("r", 2)]),
+            memory(2, &["keep"]),
+            filter(2, 4, &["keep"]),
+            PlanNode::HConcat {
+                inputs: vec![1, 3],
+                strict: false,
+                schema: schema(&["r", "keep"]),
+            },
+            PlanNode::HStack {
+                input: 4,
+                exprs: vec![named("v", 5)],
+                schema: schema(&["r", "keep", "v"]),
+            },
+            select(
+                5,
+                &[
+                    ("min", 7),
+                    ("back", 13),
+                    ("forward", 14),
+                    ("coalesce", 15),
+                    ("fill", 16),
+                    ("same", 18),
+                ],
+            ),
+        ],
+        [
+            literal_int("0"),
+            literal_int("3"),
+            ExprNode::Function {
+                name: "RangeFunction.IntRange".into(),
+                args: vec![0, 1],
+                height: Generating,
+                options: Some("1".into()),
+            },
+            col("r"),
+            col("keep"),
+            function("negate", vec![3], Elementwise),
+            col("v"),
+            agg("arg_min", 6),
+            ExprNode::Function {
+                name: "fill_null_with_strategy".into(),
+                args: vec![3],
+                height: Preserving,
+                options: Some("('fill_null_with_strategy', 'backward', None)".into()),
+            },
+            ExprNode::Function {
+                name: "fill_null_with_strategy".into(),
+                args: vec![3],
+                height: Preserving,
+                options: Some("('fill_null_with_strategy', 'forward', None)".into()),
+            },
+            ExprNode::Literal {
+                value: "null".into(),
+                dtype: "Null".into(),
+                is_series: false,
+                known_len: None,
+                non_null: false,
+            },
+            function("coalesce", vec![3, 10], Elementwise),
+            function("fill_null", vec![3, 10], Elementwise),
+            agg("count", 8),
+            agg("count", 9),
+            agg("count", 11),
+            agg("count", 12),
+            ExprNode::Ternary {
+                predicate: 4,
+                truthy: 3,
+                falsy: 3,
+            },
+            agg("count", 17),
+        ],
+    ))
+    .unwrap();
+    for field in ["min", "back", "coalesce", "fill", "same"] {
+        assert!(deps(&result, field).is_empty(), "{field}");
+    }
+    assert_eq!(
+        refs(deps(&result, "forward")),
+        [("dataframe_2", "*"), ("dataframe_2", "keep")]
+    );
+}
+
+#[test]
+fn grouped_range_extrema_observe_ties_after_padding() {
+    let output = analyze(&plan(
+        [
+            memory(0, &["g"]),
+            select(0, &[("r", 4)]),
+            memory(2, &["keep"]),
+            filter(2, 6, &["keep"]),
+            PlanNode::HConcat {
+                inputs: vec![1, 3],
+                strict: false,
+                schema: schema(&["r", "keep"]),
+            },
+            PlanNode::Sort {
+                input: 4,
+                by: vec![named("r", 5)],
+                nulls_last: Some(true),
+                schema: schema(&["r", "keep"]),
+            },
+            select(5, &[("min", 7), ("max", 8)]),
+        ],
+        [
+            ExprNode::Literal {
+                value: "0".into(),
+                dtype: "Int64".into(),
+                is_series: false,
+                known_len: None,
+                non_null: true,
+            },
+            ExprNode::Len,
+            ExprNode::Function {
+                name: "RangeFunction.IntRange".into(),
+                args: vec![0, 1],
+                height: FunctionHeight::Generating,
+                options: Some("1".into()),
+            },
+            col("g"),
+            window(2, vec![3]),
+            col("r"),
+            col("keep"),
+            agg("arg_min", 5),
+            agg("arg_max", 5),
+        ],
+    ))
+    .unwrap();
+    for field in ["min", "max"] {
+        let actual = refs(deps(&output, field));
+        assert!(actual.contains(&("dataframe_0", "g")));
+        assert!(actual.contains(&("dataframe_2", "keep")));
+    }
+}
+
+#[test]
+fn distinct_flag_reductions_ignore_order_only_for_the_complete_multiset_or_matching_end() {
+    let graph = plan(
+        [
+            memory(0, &["x", "y", "keep"]),
+            PlanNode::Sort {
+                input: 0,
+                by: vec![named("y", 1)],
+                nulls_last: Some(false),
+                schema: schema(&["x", "y", "keep"]),
+            },
+            PlanNode::HStack {
+                input: 1,
+                exprs: vec![named("v", 4)],
+                schema: schema(&["x", "y", "keep", "v"]),
+            },
+            filter(2, 2, &["x", "y", "keep", "v"]),
+            select(3, &[("subset", 6)]),
+            select(2, &[("sum", 6), ("first", 7), ("last", 8)]),
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("keep"),
+            function(
+                "BooleanFunction.IsFirstDistinct",
+                vec![0],
+                FunctionHeight::Preserving,
+            ),
+            ExprNode::Cast {
+                expr: 3,
+                dtype: "Int64".into(),
+                options: Some(0),
+            },
+            col("v"),
+            agg("sum", 5),
+            agg("first", 3),
+            agg("last", 3),
+        ],
+    );
+    let output = analyze(&graph).unwrap();
+    assert_eq!(refs(deps(&output, "sum")), [("dataframe_0", "x")]);
+    assert_eq!(refs(deps(&output, "first")), [("dataframe_0", "*")]);
+    assert_eq!(
+        refs(deps(&output, "last")),
+        [("dataframe_0", "x"), ("dataframe_0", "y")]
+    );
+    let subset = analyze(&PlanGraph { root: 4, ..graph }).unwrap();
+    let subset = refs(deps(&subset, "subset"));
+    assert!(subset.contains(&("dataframe_0", "y")));
+    assert!(subset.contains(&("dataframe_0", "keep")));
+}
+
+#[test]
+fn non_null_float_arithmetic_can_make_nan_without_making_nulls() {
+    let result = analyze(&plan(
+        [
+            memory(0, &["x"]),
+            select(
+                0,
+                &[("float_mod", 7), ("float_floor", 8), ("integer_mod", 10)],
+            ),
+        ],
+        [
+            col("x"),
+            function(
+                "BooleanFunction.IsNotNull",
+                vec![0],
+                FunctionHeight::Elementwise,
+            ),
+            ExprNode::Cast {
+                expr: 1,
+                dtype: "Float64".into(),
+                options: Some(0),
+            },
+            ExprNode::Literal {
+                value: "1.0".into(),
+                dtype: "Float64".into(),
+                is_series: false,
+                known_len: None,
+                non_null: true,
+            },
+            binary("Minus", 2, 3),
+            binary("Modulus", 4, 4),
+            binary("FloorDivide", 4, 4),
+            agg("null_count", 5),
+            agg("null_count", 6),
+            binary("Modulus", 1, 1),
+            agg("null_count", 9),
+        ],
+    ))
+    .unwrap();
+    assert!(deps(&result, "float_mod").is_empty());
+    assert!(deps(&result, "float_floor").is_empty());
+    assert!(refs(deps(&result, "integer_mod")).contains(&("dataframe_0", "x")));
 }

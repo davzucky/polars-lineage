@@ -37,18 +37,19 @@ impl Walker<'_, '_> {
     fn read_join_validations(&self) -> PyResult<BTreeMap<NodeId, JoinValidation>> {
         // Polars 2.1 and 2.2 omit validation from the Join visitor's options.
         let mut outer_joins = Vec::new();
-        let complete = self.plan_serialization_preflight(false, None, |id, node| {
-            if kind(node)? == "Join" {
-                let options = node.getattr("options")?;
-                if let Ok(how) = item::<String>(&options, 0) {
-                    if matches!(how.as_str(), "Left" | "Right") {
-                        let suffix = item(&options, 3)?;
-                        outer_joins.push((id, JoinOptions { how, suffix }));
+        let complete =
+            self.plan_serialization_preflight(false, None, SCAN_BYTE_BUDGET, |id, node| {
+                if kind(node)? == "Join" {
+                    let options = node.getattr("options")?;
+                    if let Ok(how) = item::<String>(&options, 0) {
+                        if matches!(how.as_str(), "Left" | "Right") {
+                            let suffix = item(&options, 3)?;
+                            outer_joins.push((id, JoinOptions { how, suffix }));
+                        }
                     }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
         if !complete || outer_joins.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -85,9 +86,11 @@ impl Walker<'_, '_> {
         &self,
         ipc_recovery: bool,
         allowed_opaque_expr: Option<&str>,
+        byte_budget: usize,
         mut visit: impl FnMut(NodeId, &Object<'_>) -> PyResult<()>,
     ) -> PyResult<bool> {
         let mut bytes = 0usize;
+        let mut frame_bytes = 0usize;
         let mut has_ipc = false;
         let complete = self.visit_plan_occurrences(self.root, |id, node, inputs| {
             match node {
@@ -101,8 +104,8 @@ impl Walker<'_, '_> {
                             let width: usize = df.call_method0("width")?.extract()?;
                             // Serialized rows have overhead even when their values are empty.
                             let floor = height.saturating_mul(width.max(1)).saturating_mul(16);
-                            bytes = bytes.saturating_add(size.max(floor));
-                            if bytes > SCAN_BYTE_BUDGET
+                            frame_bytes = frame_bytes.saturating_add(size.max(floor));
+                            if frame_bytes.saturating_add(bytes) > byte_budget
                                 || !charge_enum_dictionaries(
                                     df.call_method0("dtypes")?.extract::<Vec<_>>()?,
                                     &mut bytes,
@@ -116,11 +119,13 @@ impl Walker<'_, '_> {
                                 return Ok(false);
                             }
                         }
+                        // Serializing an IO plugin would invoke Python pickling.
+                        "PythonScan" => return Ok(false),
                         "Scan" => {
                             // Scan options include overrides but no footer schema.
                             let options = node.getattr("scan_type")?.get_item(1)?;
                             bytes = bytes.saturating_add(options.len()?);
-                            if bytes > SCAN_BYTE_BUDGET {
+                            if frame_bytes.saturating_add(bytes) > byte_budget {
                                 return Ok(false);
                             }
                             let hive = node.getattr("file_options")?.getattr("hive_options")?;
@@ -146,7 +151,15 @@ impl Walker<'_, '_> {
                     }
                     has_ipc = true;
                 }
-                Err(_) => {}
+                Err(error) => {
+                    let description = error.value(self.nt.py()).str()?;
+                    let description = description.to_str()?;
+                    if description.contains("opaque python mapfunction")
+                        || description.starts_with("apply inside GroupBy")
+                    {
+                        return Ok(false);
+                    }
+                }
             }
             if let Ok(node) = node {
                 if kind(node)? == "Join" {
@@ -198,8 +211,11 @@ impl Walker<'_, '_> {
                 allowed_opaque_expr,
             )
         })?;
-        if !complete || !has_ipc {
-            return Ok(complete);
+        if !complete || frame_bytes.saturating_add(bytes) > byte_budget {
+            return Ok(false);
+        }
+        if !has_ipc {
+            return Ok(true);
         }
         // IPC's visitor hides scan options. An unused hive override can be large
         // even when absent from the output schema. Footer dictionaries add no

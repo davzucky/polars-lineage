@@ -197,7 +197,7 @@ def test_export_keeps_pickling_intact_during_plan_inspection(validate_event: Any
     previous = sys.getprofile()
     sys.setprofile(profile)
     try:
-        check(query, [9], set(), validate_event, confidence="inferred")
+        check(query, [9], {"dataframe_2.*", "dataframe_2.x"}, validate_event, confidence="inferred")
     finally:
         sys.setprofile(previous)
     assert inspected
@@ -233,4 +233,4 @@ def test_empty_scan_identity_beside_schema_and_runtime_callbacks(
         empty_inputs = [
             source for source in result["inputs"] if source["id"]["name"].startswith("dataframe_")
         ]
-        assert len(empty_inputs) == 1
+        assert len(empty_inputs) == 2

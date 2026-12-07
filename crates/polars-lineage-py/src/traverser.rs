@@ -4,6 +4,7 @@ mod expr;
 mod join_validation;
 mod plan_json;
 mod scan;
+mod zero_slice;
 
 use self::scan::IpcScan;
 
@@ -204,14 +205,6 @@ impl<'py> Walker<'_, 'py> {
                                 continue;
                             }
                         }
-                        if kind == "Filter" {
-                            if let Some(scan_id) = self.marked_zero_slice(node)? {
-                                self.nodes
-                                    .insert(id, PlanNode::EmptySliceScan { scan_id, schema });
-                                visited.insert(id);
-                                continue;
-                            }
-                        }
                         let label = match kind.as_str() {
                             "Select" => Some("SELECT ["),
                             "HStack" => Some("WITH_COLUMNS:"),
@@ -253,6 +246,21 @@ impl<'py> Walker<'_, 'py> {
         // Opaque expressions can refer to the whole explain plan. Find all
         // tagged cache boundaries before matching expressions by position.
         self.ipc_scans = self.read_ipc_scans(root, &postorder).unwrap_or_default();
+        let mut empty_scans = BTreeSet::new();
+        for pending in &postorder {
+            if let Ok(node) = &pending.node {
+                if kind(node)? == "DataFrameScan"
+                    && node
+                        .getattr("df")?
+                        .call_method0("height")?
+                        .extract::<usize>()?
+                        == 0
+                {
+                    empty_scans = self.zero_slice_scans().unwrap_or_default();
+                    break;
+                }
+            }
+        }
         for PendingNode {
             id,
             schema,
@@ -264,34 +272,16 @@ impl<'py> Walker<'_, 'py> {
             self.explain_scope = explain_scope;
             self.nt.call_method1("set_node", (id,))?;
             let plan = match node {
+                Ok(_) if empty_scans.contains(&id) => PlanNode::EmptySliceScan {
+                    scan_id: id,
+                    schema,
+                },
                 Ok(node) => self.plan_node(id, &node, schema, inputs)?,
                 Err(error) => self.opaque_node(id, &error, inputs, schema)?,
             };
             self.nodes.insert(id, plan);
         }
         Ok(())
-    }
-
-    fn marked_zero_slice(&self, node: &Object<'py>) -> PyResult<Option<NodeId>> {
-        let predicate = node.getattr("predicate")?;
-        if attr::<String>(&predicate, "output_name")? != "__polars_lineage_zero_slice__" {
-            return Ok(None);
-        }
-        let Ok(expression) = self
-            .nt
-            .call_method1("view_expression", (attr::<ExprId>(&predicate, "node")?,))
-        else {
-            return Ok(None);
-        };
-        // A literal false predicate is sufficient even if a caller uses the
-        // same alias manually. An ordinary empty scan never has this proof.
-        if !matches!(expr::read_expr(&expression)?, Some(ExprNode::Literal {
-            dtype, value, is_series: false, ..
-        }) if dtype == "Boolean" && value == "False")
-        {
-            return Ok(None);
-        }
-        Ok(Some(attr(node, "input")?))
     }
 
     fn input_schema(&self, inputs: &[NodeId]) -> Vec<FieldSchema> {
