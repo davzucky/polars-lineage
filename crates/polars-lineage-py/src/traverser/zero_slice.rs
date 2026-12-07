@@ -41,10 +41,15 @@ impl Walker<'_, '_> {
     fn match_empty_scans(&self, empty_scans: &BTreeSet<NodeId>) -> Option<BTreeMap<NodeId, bool>> {
         let py = self.frame.py();
         let writer = Py::new(py, PlanWriter::for_plan_shape()).ok()?;
-        self.frame
+        let serialize = self
+            .frame
             .getattr("_ldf")
             .ok()?
-            .call_method1("serialize_binary", (writer.bind(py),))
+            .getattr("serialize_binary")
+            .ok()?;
+        py.import("polars_lineage._plan_shape")
+            .ok()?
+            .call_method1("_serialize_plan_shape", (serialize, writer.bind(py)))
             .ok()?;
         let writer = writer.borrow(py);
         let (root, plan) = writer.plan_shape()?;
@@ -92,6 +97,11 @@ impl Walker<'_, '_> {
                 GroupBy { input, .. } => (b"GroupBy", std::slice::from_ref(input)),
                 Distinct { input, .. } => (b"Distinct", std::slice::from_ref(input)),
                 MapFunction { input, .. } => (b"MapFunction", std::slice::from_ref(input)),
+                Opaque {
+                    description,
+                    inputs,
+                    ..
+                } if description == "opaque_udf:map_batches" => (b"MapFunction", inputs),
                 Sink { input, .. } => (b"Sink", std::slice::from_ref(input)),
                 Cache {
                     input, cache_id, ..

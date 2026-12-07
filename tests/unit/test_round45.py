@@ -1,4 +1,3 @@
-import importlib.util
 import math
 from typing import Any
 
@@ -32,7 +31,7 @@ def test_padding_after_sort_shift_and_zero_fill(extra: bool, validate_event: Any
         (p.select(out=(X + X.shift(-1)).sum()), 24, set()),
         (p.select(out=(X.reverse() + X.reverse().shift(-1)).sum()), 24, set()),
         (p.select(out=X.shift(1).sum()), 24 if extra else 11, PAD),
-        (p.select(out=X.shift(-1).sum()), 13, PAD),
+        (p.select(out=X.shift(-1).sum()), 13, set()),
         (p.select(out=(-zero).sum()), -24, set()),
         (p.select(out=zero.abs().sum()), 24, set()),
         (p.select(out=(zero * 2).sum()), 48, set()),
@@ -43,7 +42,7 @@ def test_padding_after_sort_shift_and_zero_fill(extra: bool, validate_event: Any
         check(query, [expected], refs | {"A.x"}, validate_event)
     for z in [zero, zero.cast(pl.Int64)]:
         check(p.select(out=z.is_not_null().sum()), [2 + extra], PAD, validate_event, absent=set())
-        check(p.select(out=z.is_null().sum()), [0], PAD, validate_event, absent=set())
+        check(p.select(out=z.is_null().sum()), [0], set(), validate_event)
     check(p.select(out=X.drop_nulls().null_count()), [0], set(), validate_event)
 
 
@@ -207,10 +206,12 @@ def test_empty_join_height(empty_side: str, how: Any, validate_event: Any) -> No
     )
 
 
-@pytest.mark.skipif(
-    importlib.util.find_spec("cloudpickle") is None, reason="Polars callback serialization"
-)
-def test_zero_slice_union_beside_identity_schema_pipe(validate_event: Any) -> None:
-    a = source(x=[0]).head(0)
-    b = source("B", x=[11]).pipe_with_schema(lambda lf, schema: lf)
-    check(pl.concat([a, b]).select(out=X.sum()), [11], {"B.x"}, validate_event)
+@pytest.mark.parametrize("pipe_first", [False, True])
+def test_zero_slice_union_beside_identity_schema_pipe(
+    pipe_first: bool, validate_event: Any
+) -> None:
+    a = source(x=[0]).slice(0, 0)
+    b = source("B", x=[11], blob=["q" * 300_000]).select(X)
+    piped = b.pipe_with_schema(lambda lf, schema: lf)
+    arms = [piped, a] if pipe_first else [a, piped]
+    check(pl.concat(arms).select(out=X.sum()), [11], {"B.x"}, validate_event)

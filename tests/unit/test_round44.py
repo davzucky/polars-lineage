@@ -39,7 +39,7 @@ def test_padding_position_and_pairing(flip: bool, validate_event: Any) -> None:
         (padded.select(out=x.is_not_null().cast(pl.Int32).sum()), 2, 2, stable),
         (padded.select(v=x.is_not_null()).select(out=v.sum()), 2, 2, stable),
         (padded.select(out=x.fill_null(0).sum()), 24, 24, stable),
-        (padded.select(out=x.fill_null(0).count()), 2, 3, stable | padding | {"A.*"}),
+        (padded.select(out=x.fill_null(0).count()), 2, 3, padding),
         (padded.with_columns(v=x.fill_null(0)).select(out=v.min()), 11, 0, stable | padding),
         (padded.with_columns(v=x.is_not_null()).select(out=v.len()), 2, 3, padding),
     ]:

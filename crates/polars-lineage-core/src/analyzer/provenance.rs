@@ -68,6 +68,8 @@ pub(super) struct Provenance {
     pub fixed_list_len: Option<usize>,
     // Permutations change positions without changing the multiset.
     pub row_order: Option<Rc<Self>>,
+    // Carried on deferred order provenance for a known permutation.
+    pub order_identity: Option<Rc<super::expr::SortScope>>,
     // Sorting a scalar window by its partition keys restores the same sequence
     // when the only deferred order comes from assigning values to partitions.
     pub window_order_keys: Option<Rc<[(super::NodeId, String)]>>,
@@ -88,6 +90,7 @@ pub(super) struct Provenance {
     // other values, and when a transformation exposes deferred nullability.
     exposed_nullability: Option<Rc<Self>>,
     pub outer_non_null: bool,
+    pub outer_all_null: bool,
     pub is_frame_constant_scalar: bool,
 }
 
@@ -261,7 +264,9 @@ impl Provenance {
 
     pub fn renew_list_order(&mut self) {
         for order in &mut self.list_order {
-            *order = Rc::new(order.as_ref().clone());
+            let mut renewed = order.as_ref().clone();
+            renewed.order_identity = None;
+            *order = Rc::new(renewed);
         }
     }
 
@@ -484,6 +489,7 @@ impl Provenance {
             }
         }
         let outer_non_null = !parts.is_empty() && parts.iter().all(|part| part.outer_non_null);
+        let outer_all_null = !parts.is_empty() && parts.iter().all(|part| part.outer_all_null);
         // A branch can contribute a different element sequence even when it
         // has no order dependencies of its own.
         let common_order = parts.first().is_none_or(|first| {
@@ -501,6 +507,7 @@ impl Provenance {
             value.renew_list_order();
         }
         value.outer_non_null = outer_non_null;
+        value.outer_all_null = outer_all_null;
         value.fixed_list_len = width;
         value.outer_nulls = outer_nulls.map(Rc::new);
         value
@@ -831,6 +838,7 @@ impl Provenance {
         self.fixed_list_len = element.fixed_list_len;
         self.list_length = element.list_length.clone();
         self.outer_non_null = element.outer_non_null;
+        self.outer_all_null = element.outer_all_null;
         self.outer_nulls = element.outer_nulls.clone();
         self
     }
@@ -844,6 +852,7 @@ impl Provenance {
         }
         // The outer container's null mask does not describe its elements.
         self.outer_non_null = false;
+        self.outer_all_null = false;
         self.outer_nulls = None;
         self.observe_nulls()
             .transform_values(TransformationSubtype::Transformation, "explode")
@@ -874,11 +883,19 @@ impl Provenance {
 
     pub fn with_non_null_outer(mut self) -> Self {
         self.outer_non_null = true;
+        self.outer_all_null = false;
         self
     }
 
+    pub fn all_null() -> Self {
+        Self {
+            outer_all_null: true,
+            ..Self::default()
+        }
+    }
+
     pub fn outer_null_sources(&self) -> Self {
-        if self.outer_non_null {
+        if self.outer_non_null || self.outer_all_null {
             return Self {
                 inferred: self.inferred,
                 ..Self::default()
@@ -1012,8 +1029,10 @@ impl Provenance {
         let width = self.fixed_list_len.take();
         let outer_nulls = self.outer_nulls.take();
         let outer_non_null = self.outer_non_null;
+        let outer_all_null = self.outer_all_null;
         let mut value = Self::merge([self, control.clone()]);
         value.outer_non_null = outer_non_null;
+        value.outer_all_null = outer_all_null;
         value.members = members.map(|fields| {
             Rc::new(
                 fields

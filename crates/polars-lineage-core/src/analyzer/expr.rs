@@ -13,7 +13,7 @@ use crate::LineageError;
 use super::provenance::{Columns, NullPadPosition, Provenance};
 use super::{
     broadcast_height, multiplied_height, postorder, slice_height, sliced_height, CollectedHeight,
-    CollectedHeights, OrderEpoch, ReverseDomain, RowSources, SortDomain,
+    CollectedHeights, ElementOrder, OrderEpoch, ReverseDomain, RowSources, SortDomain,
 };
 
 #[derive(Default)]
@@ -188,7 +188,7 @@ pub(super) struct GroupCollection {
     pub element: Provenance,
     pub filter: Option<Provenance>,
     pub multiset: bool,
-    pub element_order: Option<ExprId>,
+    pub element_order: Option<ElementOrder>,
 }
 
 struct StructRows {
@@ -566,6 +566,22 @@ impl<'a> Expressions<'a> {
             }
         }
         Ok(rows)
+    }
+
+    fn permutation_identity(rows: &RowSources) -> Option<Rc<SortScope>> {
+        // Self-sorts of different values can share a positional epoch without
+        // applying the same permutation to their original rows.
+        let mut canonical = false;
+        for epoch in rows.epochs.keys() {
+            match epoch {
+                OrderEpoch::StableExprSort(_) | OrderEpoch::Reversed(..) => canonical = true,
+                OrderEpoch::IndependentSeries { .. } | OrderEpoch::ExprPermutation(..) => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        canonical.then(|| Rc::new(SortScope::from(rows)))
     }
 
     fn struct_rows(&self, id: ExprId, fields: &[NamedExpr]) -> Result<StructRows, LineageError> {
@@ -1462,7 +1478,9 @@ impl<'a> Expressions<'a> {
                     if !matches!(
                         behavior,
                         FunctionHeight::Elementwise | FunctionHeight::Preserving
-                    ) {
+                    ) && !matches!((name.as_str(), args.as_slice()),
+                        ("drop_nulls", [arg]) if self.get(*arg).outer_non_null)
+                    {
                         height.may_drop_rows = true;
                         height.order_sensitive |= uses_rows
                             && !self.frame_order_independent(args)?
@@ -1819,7 +1837,15 @@ impl<'a> Expressions<'a> {
                 Some(Function { name, args, .. }) if !args.is_empty() => {
                     let next = match list_operation(name) {
                         Some("Get" | "First" | "Last") => (args[0], depth + 1, kind),
-                        Some("Sum") if depth == 0 => (args[0], 1, ExactDtype::Summable),
+                        Some("Sum") if depth == 0 => (
+                            args[0],
+                            1,
+                            if kind == ExactDtype::Float {
+                                kind
+                            } else {
+                                ExactDtype::Summable
+                            },
+                        ),
                         Some("Min" | "Max") => (args[0], depth + 1, kind),
                         Some("Sort" | "Unique" | "Unique(stable)")
                             if depth > 0 || kind == ExactDtype::Ordered =>
@@ -1834,10 +1860,17 @@ impl<'a> Expressions<'a> {
                             pending.extend(args.iter().map(|&arg| child(arg, depth, kind)));
                             continue;
                         }
-                        _ if matches!(
-                            name.as_str(),
-                            "negate" | "BooleanFunction.Not" | "abs" | "sign"
-                        ) && kind != ExactDtype::Float =>
+                        _ if matches!(name.as_str(), "negate" | "abs") => (
+                            args[0],
+                            depth,
+                            if kind == ExactDtype::Float {
+                                kind
+                            } else {
+                                ExactDtype::Integer
+                            },
+                        ),
+                        _ if matches!(name.as_str(), "BooleanFunction.Not" | "sign")
+                            && kind != ExactDtype::Float =>
                         {
                             (args[0], depth, ExactDtype::Integer)
                         }
@@ -1859,9 +1892,8 @@ impl<'a> Expressions<'a> {
                             )) => {}
                 Some(Agg { name, args }) if args.len() == 1 => {
                     let next = match name.as_str() {
-                        "sum" if depth == 0 && kind != ExactDtype::Float => {
-                            (0, ExactDtype::Summable)
-                        }
+                        "sum" | "product" if depth == 0 && kind == ExactDtype::Float => (0, kind),
+                        "sum" if depth == 0 => (0, ExactDtype::Summable),
                         "product" if depth == 0 => (0, ExactDtype::Integer),
                         "min" | "max" | "nan_min" | "nan_max" | "first" | "last"
                         | "first_non_null" | "last_non_null" => (depth, kind),
@@ -2849,7 +2881,7 @@ impl<'a> Expressions<'a> {
                 element,
                 filter,
                 multiset: true,
-                element_order: Some(*arg),
+                element_order: Some(ElementOrder::Expression(*arg)),
             }));
         }
         if !self.projection_height([*arg])?.preserves_input_height()
@@ -2862,53 +2894,119 @@ impl<'a> Expressions<'a> {
             element,
             filter: None,
             multiset,
-            element_order: (multiset && !self.group_row_local([*arg], true)?).then_some(*arg),
+            element_order: if multiset && !self.group_row_local([*arg], true)? {
+                let rows = self.alignment_scope(*arg)?;
+                Some(
+                    rows.as_ref()
+                        .and_then(Self::permutation_identity)
+                        .map_or(ElementOrder::Expression(*arg), ElementOrder::Permutation),
+                )
+            } else {
+                None
+            },
         }))
     }
 
-    // In the multiset case, only peel permutations from the outside. Pairing
-    // independently permuted operands inside an elementwise op can see groups.
-    fn group_collection_shape(&self, mut id: ExprId, multiset: bool) -> Result<bool, LineageError> {
+    fn group_collection_shape(&self, id: ExprId, multiset: bool) -> Result<bool, LineageError> {
         use ExprNode::*;
-        loop {
-            id = match self.unaliased(id)? {
-                Sort { expr, .. } => *expr,
+        let mut pending = vec![id];
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let expr = self.unaliased(id)?;
+            match expr {
+                Column(_)
+                | Literal {
+                    is_series: false, ..
+                } => {}
+                Sort { expr, .. } => pending.push(*expr),
                 SortBy { expr, by, .. } if self.group_row_local(by.iter().copied(), false)? => {
-                    *expr
+                    pending.push(*expr);
                 }
                 Function {
                     name,
                     args,
                     height: FunctionHeight::Preserving,
                     ..
-                } if args.len() == 1 && name == "reverse" => args[0],
+                } if args.len() == 1 && name == "reverse" => {
+                    pending.push(args[0]);
+                }
                 Function {
                     name,
                     args,
-                    height: FunctionHeight::Preserving,
+                    height: FunctionHeight::Preserving | FunctionHeight::Elementwise,
                     ..
                 } if !multiset
                     && !args.is_empty()
-                    && matches!(
-                        name.as_str(),
-                        "shift"
-                            | "shift_and_fill"
-                            | "rank"
-                            | "diff"
-                            | "cum_sum"
-                            | "cum_prod"
-                            | "cum_min"
-                            | "cum_max"
-                            | "cum_count"
-                            | "fill_null_with_strategy"
-                    )
+                    && (is_equivariant_uniqueness(name)
+                        || matches!(
+                            name.as_str(),
+                            "shift"
+                                | "shift_and_fill"
+                                | "rank"
+                                | "diff"
+                                | "cum_sum"
+                                | "cum_prod"
+                                | "cum_min"
+                                | "cum_max"
+                                | "cum_count"
+                                | "fill_null_with_strategy"
+                        ))
                     && self.group_row_local(args[1..].iter().copied(), false)? =>
                 {
-                    args[0]
+                    pending.push(args[0]);
                 }
-                _ => return self.group_row_local([id], true),
-            };
+                _ if is_group_row_local_op(expr) => {
+                    let children = self.children(self.unaliased_id(id)?)?;
+                    if multiset && !self.aligned_group_operands(&children)? {
+                        return Ok(false);
+                    }
+                    pending.extend(children);
+                }
+                _ => return Ok(false),
+            }
         }
+        Ok(true)
+    }
+
+    fn aligned_group_operands(&self, children: &[ExprId]) -> Result<bool, LineageError> {
+        let mut operands = Vec::new();
+        for &child in children {
+            let child = self.unaliased_id(child)?;
+            if !matches!(
+                self.expression(child)?,
+                ExprNode::Literal {
+                    is_series: false,
+                    ..
+                }
+            ) {
+                operands.push(child);
+            }
+        }
+        if operands.len() <= 1 {
+            return Ok(true);
+        }
+        let mut alignments = BTreeSet::new();
+        for input in operands {
+            if !self.projection_height([input])?.inherits_input {
+                continue;
+            }
+            let scope = self.alignment_scope(input)?;
+            // A shared rank order is insufficient. Both operands must move the
+            // same source rows together for pairing to be group-independent.
+            if !self.group_row_local([input], true)?
+                && scope
+                    .as_ref()
+                    .and_then(Self::permutation_identity)
+                    .is_none()
+            {
+                return Ok(false);
+            }
+            alignments.insert(scope.as_ref().map(SortScope::from));
+        }
+        Ok(alignments.len() <= 1)
     }
 
     fn group_row_local(
@@ -2929,28 +3027,37 @@ impl<'a> Expressions<'a> {
                 Literal {
                     is_series: false, ..
                 } => {}
-                Alias { .. }
-                | Cast { .. }
-                | BinaryExpr { .. }
-                | Ternary { .. }
-                | Struct { .. }
-                | StructField { .. }
-                | ConcatList { .. }
-                | ConcatArray { .. } => {
-                    pending.extend(self.children(id)?);
-                }
-                Function {
-                    name,
-                    height: FunctionHeight::Elementwise,
-                    options,
-                    ..
-                } if is_row_local_function(name, options.as_deref()) => {
-                    pending.extend(self.children(id)?);
-                }
+                expr if is_group_row_local_op(expr) => pending.extend(self.children(id)?),
                 _ => return Ok(false),
             }
         }
         Ok(!require_column || reads_column)
+    }
+
+    // A known null mask reduces to either zero or the number of input rows.
+    fn constant_null_mask(&self, mut id: ExprId) -> Result<Option<bool>, LineageError> {
+        while let ExprNode::Cast { expr, dtype, .. } = self.unaliased(id)? {
+            // These casts preserve both values of a Boolean mask as zero or one.
+            if !dtype_is_exact(dtype, 0, ExactDtype::Integer)
+                && !dtype_is_exact(dtype, 0, ExactDtype::Float)
+            {
+                return Ok(None);
+            }
+            id = *expr;
+        }
+        if let ExprNode::Function { name, args, .. } = self.unaliased(id)? {
+            if let [arg] = args.as_slice() {
+                let source = self.get(*arg);
+                return Ok(match name.as_str() {
+                    "BooleanFunction.IsNotNull" if source.outer_non_null => Some(true),
+                    "BooleanFunction.IsNull" if source.outer_non_null => Some(false),
+                    "BooleanFunction.IsNotNull" if source.outer_all_null => Some(false),
+                    "BooleanFunction.IsNull" if source.outer_all_null => Some(true),
+                    _ => None,
+                });
+            }
+        }
+        Ok(None)
     }
 
     fn collected_list_length(&self, id: ExprId) -> Option<&CollectedHeight> {
@@ -2981,8 +3088,7 @@ impl<'a> Expressions<'a> {
         if !matches!(
             source.padding_position,
             NullPadPosition::Trailing | NullPadPosition::Leading
-        ) || shifted_value.padding_position != NullPadPosition::Shifted
-            || !source.shares_null_padding(&shifted_value)
+        ) || !source.shares_null_padding(&shifted_value)
         {
             return Ok(false);
         }
@@ -3317,8 +3423,12 @@ impl<'a> Expressions<'a> {
                     .with_non_null_outer()
                 }
                 ("coalesce" | "fill_null", _) => {
-                    Provenance::merge_choices(args.iter().map(|&arg| self.get(arg).observe_nulls()))
-                        .transform_struct(name)
+                    let mut value = Provenance::merge_choices(
+                        args.iter().map(|&arg| self.get(arg).observe_nulls()),
+                    )
+                    .transform_struct(name);
+                    value.outer_non_null = args.iter().any(|&arg| self.get(arg).outer_non_null);
+                    value
                 }
                 ("ListFunction.Concat", _) => {
                     Provenance::merge_choices(args.iter().map(|&arg| self.get(arg)))
@@ -3415,9 +3525,11 @@ impl<'a> Expressions<'a> {
                     let mut value = self.get(*expr).into_list_value().expose_zero_padding();
                     let amount = self.integer_literal(*amount)?.unwrap_or_default();
                     if amount != 0 {
-                        // Moving leading padding further to the right always
-                        // discards the same suffix of the unpadded values.
-                        if !(amount > 0 && value.padding_position == NullPadPosition::Leading) {
+                        // Moving padding toward its own end always discards
+                        // the same prefix or suffix of the unpadded values.
+                        let toward_padding =
+                            value.padding_position == NullPadPosition::sorted(amount < 0);
+                        if !toward_padding {
                             value = value.position_null_padding(NullPadPosition::Shifted);
                         }
                         value.outer_non_null = false;
@@ -3547,6 +3659,13 @@ impl<'a> Expressions<'a> {
                     if let Some((non_null, sources)) = nulls {
                         values.outer_non_null = non_null;
                         values.outer_nulls = Some(Rc::new(sources));
+                    } else if let [arg] = args.as_slice() {
+                        if matches!(name.as_str(), "abs" | "negate") {
+                            let source = self.get(*arg);
+                            values.outer_non_null = source.outer_non_null;
+                            values.outer_all_null = source.outer_all_null;
+                            values.outer_nulls = Some(Rc::new(source.outer_null_sources()));
+                        }
                     }
                     let values = if matches!(
                         name.as_str(),
@@ -3581,20 +3700,35 @@ impl<'a> Expressions<'a> {
                     let rows = self.struct_rows(id, fields)?;
                     self.struct_rows.insert((id, self.nonempty_group), rows);
                 }
-                let fields: Columns = fields
-                    .iter()
-                    .map(|field| {
-                        (
-                            field.output_name.clone(),
-                            self.get(field.expr).transform_struct("as_struct"),
-                        )
-                    })
-                    .collect();
-                Provenance::from_members(fields)
+                let mut members = Columns::new();
+                for field in fields {
+                    let mut value = self.get(field.expr).transform_struct("as_struct");
+                    if let Some(order) = &mut value.row_order {
+                        if let Some(rows) = self.alignment_scope(field.expr)? {
+                            Rc::make_mut(order).order_identity = Self::permutation_identity(&rows);
+                        }
+                    }
+                    members.insert(field.output_name.clone(), value);
+                }
+                Provenance::from_members(members)
             }
             ExprNode::StructField { expr, name } => self
                 .get(*expr)
                 .struct_field(name, &format!("StructFunction.FieldByName({name})")),
+            ExprNode::Agg { name, args }
+                if name == "count"
+                    && args.len() == 1
+                    && (self.get(args[0]).outer_non_null || self.get(args[0]).outer_all_null) =>
+            {
+                let mut value = Provenance::default().with_non_null_outer();
+                let operand = self.get(args[0]);
+                value.inferred = operand.inferred;
+                if operand.outer_non_null {
+                    self.with_operand_height(value, "len", [args[0]], true)?
+                } else {
+                    value
+                }
+            }
             ExprNode::Agg { name, args }
                 if matches!(name.as_str(), "null_count" | "BooleanFunction.HasNulls")
                     && args.len() == 1 =>
@@ -3613,7 +3747,9 @@ impl<'a> Expressions<'a> {
                     let rows = self
                         .projection_height([args[0]])?
                         .operand_rows(&self.row_sources);
-                    let controls = if name == "null_count" {
+                    let controls = if name == "null_count" && operand.outer_all_null {
+                        rows.height()
+                    } else if name == "null_count" {
                         rows.all()
                     } else {
                         rows.presence
@@ -3630,7 +3766,18 @@ impl<'a> Expressions<'a> {
                 }
             }
             ExprNode::Agg { name, args } => {
-                if let Some(collected) = args.first().and_then(|&arg| {
+                let constant_mask = match (name.as_str(), args.as_slice()) {
+                    ("sum", [arg]) => self.constant_null_mask(*arg)?,
+                    _ => None,
+                };
+                if let Some(is_one) = constant_mask {
+                    let value = Provenance::default().with_non_null_outer();
+                    if is_one {
+                        self.with_operand_height(value, "len", args.iter().copied(), true)?
+                    } else {
+                        value
+                    }
+                } else if let Some(collected) = args.first().and_then(|&arg| {
                     (name == "sum")
                         .then(|| self.collected_list_length(arg))
                         .flatten()
@@ -3656,7 +3803,13 @@ impl<'a> Expressions<'a> {
                         [arg] => self.get(*arg),
                         _ => self.many(args),
                     };
-                    let order = values.row_order.take().unwrap_or_default();
+                    let mut order = values.row_order.take().unwrap_or_default();
+                    if let [arg] = args.as_slice() {
+                        if let Some(rows) = self.alignment_scope(*arg)? {
+                            Rc::make_mut(&mut order).order_identity =
+                                Self::permutation_identity(&rows);
+                        }
+                    }
                     let membership = rows
                         .all()
                         .without_covered_row_counts(&values)
@@ -4532,9 +4685,10 @@ impl<'a> Expressions<'a> {
                         scope.add_epoch(&OrderEpoch::Reversed(domain, Rc::new(base)), &input_order);
                     }
                 } else {
-                    let epoch = if matches!(expr, ExprNode::Function { name, .. } if name == "shift")
+                    let epoch = if matches!(expr, ExprNode::Function { name, args, .. }
+                        if name == "shift" && args.len() == 2
+                            && self.integer_literal(args[1])?.is_some_and(|amount| amount != 0))
                         && value.has_null_padding()
-                        && value.padding_position == NullPadPosition::Shifted
                     {
                         OrderEpoch::PaddedShift(self.node, id, self.nonempty_group)
                     } else {
@@ -4625,8 +4779,38 @@ fn is_comparison(op: &str) -> bool {
     )
 }
 
+fn is_group_row_local_op(expr: &ExprNode) -> bool {
+    use ExprNode::*;
+    match expr {
+        Alias { .. }
+        | Cast { .. }
+        | BinaryExpr { .. }
+        | Ternary { .. }
+        | Struct { .. }
+        | StructField { .. }
+        | ConcatList { .. }
+        | ConcatArray { .. } => true,
+        Function {
+            name,
+            height: FunctionHeight::Elementwise,
+            options,
+            ..
+        } => is_row_local_function(name, options.as_deref()),
+        _ => false,
+    }
+}
+
 fn is_row_local_function(name: &str, options: Option<&str>) -> bool {
-    is_exact_function_output(name, options, ExactDtype::Ordered)
+    (!is_equivariant_uniqueness(name)
+        && !matches!(
+            name,
+            "BooleanFunction.IsFirstDistinct"
+                | "BooleanFunction.IsLastDistinct"
+                | "BooleanFunction.IsIn"
+                | "StringFunction.ContainsAny"
+                | "StringFunction.ReplaceMany"
+        )
+        && is_exact_function_output(name, options, ExactDtype::Ordered))
         || matches!(
             name,
             "abs"
@@ -4658,6 +4842,7 @@ fn is_row_local_function(name: &str, options: Option<&str>) -> bool {
                 | "radians"
                 | "fill_null"
                 | "coalesce"
+                | "clip"
                 | "BooleanFunction.Not"
                 | "BooleanFunction.AllHorizontal"
                 | "BooleanFunction.AnyHorizontal"

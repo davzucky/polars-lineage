@@ -36,8 +36,14 @@ struct CollectedHeight {
     order: Provenance,
     element: Provenance,
     may_have_empty_lists: bool,
-    element_order: Option<ExprId>,
+    element_order: Option<ElementOrder>,
     value_controls: Provenance,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ElementOrder {
+    Expression(ExprId),
+    Permutation(Rc<expr::SortScope>),
 }
 
 impl CollectedHeight {
@@ -153,11 +159,13 @@ enum OrderEpoch {
     OrderedJoin(NodeId),
     ExprPermutation(NodeId, ExprId, bool),
     ExplodedColumn(NodeId, usize),
+    ExplodedPermutation(NodeId, Rc<expr::SortScope>),
     StructMember(NodeId, Vec<String>),
+    StructMemberPermutation(NodeId, Vec<String>, Rc<expr::SortScope>),
     IndependentSeries { descending: bool, nulls_last: bool },
     PaddedShift(NodeId, ExprId, bool),
     GroupExplode(NodeId),
-    GroupElementOrder(NodeId, ExprId),
+    GroupElementOrder(NodeId, ElementOrder),
     GeneratedSeries(NodeId, ExprId, bool),
     StableExprSort(usize),
     Reversed(ReverseDomain, Rc<expr::SortScope>),
@@ -540,7 +548,16 @@ impl RowSources {
                     .as_deref()
                     .filter(|order| !order.is_empty())
                 {
-                    rows.add_epoch(&OrderEpoch::StructMember(node, path.clone()), order);
+                    let epoch = if let Some(identity) = &order.order_identity {
+                        OrderEpoch::StructMemberPermutation(
+                            node,
+                            path[..path.len() - 1].to_vec(),
+                            Rc::clone(identity),
+                        )
+                    } else {
+                        OrderEpoch::StructMember(node, path.clone())
+                    };
+                    rows.add_epoch(&epoch, order);
                 }
                 rows
             };
@@ -1761,9 +1778,9 @@ impl Analyzer<'_> {
                             *exploded = collected.exploded_value(std::mem::take(exploded));
                             let mut rows = collected.exploded_rows(existing);
                             rows.add_epoch(&OrderEpoch::GroupExplode(id), &collected.order);
-                            if let Some(expr) = collected.element_order {
+                            if let Some(order) = &collected.element_order {
                                 rows.add_epoch(
-                                    &OrderEpoch::GroupElementOrder(id, expr),
+                                    &OrderEpoch::GroupElementOrder(id, order.clone()),
                                     &collected.order,
                                 );
                             }
@@ -1772,11 +1789,16 @@ impl Analyzer<'_> {
                             existing.clone()
                         };
                         if let Some(order) = order {
-                            // Aliases share the immutable list order. Assign indices in
-                            // column order so pointer values never affect exported lineage.
-                            let next_index = list_orders.len();
-                            let index = *list_orders.entry(Rc::as_ptr(order)).or_insert(next_index);
-                            rows.add_epoch(&OrderEpoch::ExplodedColumn(id, index), order);
+                            let epoch = if let Some(identity) = &order.order_identity {
+                                OrderEpoch::ExplodedPermutation(id, Rc::clone(identity))
+                            } else {
+                                // Aliases share the immutable list order.
+                                let next_index = list_orders.len();
+                                let index =
+                                    *list_orders.entry(Rc::as_ptr(order)).or_insert(next_index);
+                                OrderEpoch::ExplodedColumn(id, index)
+                            };
+                            rows.add_epoch(&epoch, order);
                         }
                         rows.restore_member_order(id, std::slice::from_ref(name), list);
                         rows.share_height(&frame);
@@ -1949,7 +1971,7 @@ impl Analyzer<'_> {
         value
             .collected_heights
             .retain(|name, _| value.columns.contains_key(name));
-        if matches!(node, Slice { .. }) && is_provably_empty(&value) {
+        if matches!(node, Slice { .. } | Join { .. }) && is_provably_empty(&value) {
             value.rows = RowSources::default();
             for column in value.columns.values_mut() {
                 *column = Provenance::default();

@@ -1642,3 +1642,79 @@ fn proved_empty_join_arms_determine_output_height() {
         }
     }
 }
+
+#[test]
+fn empty_join_payloads_read_neither_keys_nor_values() {
+    let reduce = |name: &str, arg| ExprNode::Agg {
+        name: name.into(),
+        args: vec![arg],
+    };
+    for (kind, empty, null_side) in [
+        (JoinKind::Inner, 0, None),
+        (JoinKind::Inner, 1, None),
+        (JoinKind::Semi, 0, None),
+        (JoinKind::Semi, 1, None),
+        (JoinKind::Anti, 0, None),
+        (JoinKind::Left, 0, None),
+        (JoinKind::Left, 1, Some(("y", "dataframe_0"))),
+        (JoinKind::Right, 0, Some(("x", "dataframe_1"))),
+    ] {
+        let left_only = matches!(kind, JoinKind::Semi | JoinKind::Anti);
+        let observed = null_side.map_or(
+            if left_only || empty == 1 { "x" } else { "y" },
+            |(field, _)| field,
+        );
+        let output = if left_only {
+            vec!["id", "x"]
+        } else {
+            vec!["id", "x", "y"]
+        };
+        let mut graph = plan(
+            [
+                memory(0, &["id", "x"]),
+                memory(1, &["id", "y"]),
+                join(kind, Some(true), &output),
+                PlanNode::Select {
+                    input: 2,
+                    exprs: vec![
+                        named("sum", 2),
+                        named("count", 3),
+                        named("nulls", 4),
+                        named("len", 5),
+                    ],
+                    schema: schema(&["sum", "count", "nulls", "len"]),
+                },
+            ],
+            [
+                col("id"),
+                col(observed),
+                reduce("sum", 1),
+                reduce("count", 1),
+                reduce("null_count", 1),
+                reduce("len", 1),
+            ],
+        );
+        graph.nodes.insert(
+            empty,
+            PlanNode::EmptySliceScan {
+                scan_id: empty,
+                schema: graph.nodes[&empty].schema().to_vec(),
+            },
+        );
+        let result = analyze(&graph).unwrap();
+        assert!(deps(&result, "count").is_empty());
+        if null_side.is_none() {
+            assert!(deps(&result, "sum").is_empty());
+        }
+        for field in ["nulls", "len"] {
+            assert_eq!(
+                refs(deps(&result, field)),
+                null_side
+                    .map(|(_, dataset)| (dataset, "*"))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                "{field}",
+            );
+        }
+    }
+}

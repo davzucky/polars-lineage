@@ -214,6 +214,46 @@ impl Analyzer<'_> {
             }
         }
 
+        let empty_left = is_provably_empty(&left);
+        let empty_right = is_provably_empty(&right);
+        if predicate.is_none() {
+            let preserved = match join_type {
+                JoinKind::Left if empty_right => Some((&left, &dropped_left, false)),
+                JoinKind::Right if empty_left => Some((&right, &dropped_right, true)),
+                _ => None,
+            };
+            if let Some((input, dropped, is_right)) = preserved {
+                let mut columns: Columns = schema
+                    .iter()
+                    .map(|field| (field.name.clone(), Provenance::all_null()))
+                    .collect();
+                let mut rows = input.rows.clone();
+                rows.column_rows.clear();
+                for (name, source) in &input.columns {
+                    if dropped.contains(name.as_str()) {
+                        continue;
+                    }
+                    let output = if is_right {
+                        right_output_name(name, suffix, &left.columns, &dropped_left)
+                    } else {
+                        Cow::Borrowed(name.as_str())
+                    };
+                    columns.insert(output.to_string(), source.clone());
+                    if let Some(scope) = input.rows.column_rows.get(name) {
+                        rows.column_rows
+                            .insert(output.into_owned(), Rc::clone(scope));
+                    }
+                }
+                return Ok(NodeLineage {
+                    columns,
+                    rows,
+                    exact_height: input.exact_height,
+                    dataset_lineage: input.dataset_lineage.clone(),
+                    ..NodeLineage::default()
+                });
+            }
+        }
+
         for column in value.columns.values_mut() {
             *column = std::mem::take(column).expose_null_padding();
         }
@@ -513,8 +553,6 @@ impl Analyzer<'_> {
             // Polars can fold a filter into a cross join.
             self.filter_rows(id, &mut value, predicate, Join, "join predicate")?;
         }
-        let empty_left = is_provably_empty(&left);
-        let empty_right = is_provably_empty(&right);
         let known_height = match join_type {
             JoinKind::Inner | JoinKind::Semi | JoinKind::Cross | JoinKind::IeJoin
                 if empty_left || empty_right =>

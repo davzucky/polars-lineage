@@ -2021,6 +2021,11 @@ fn sorted_padding_and_zero_masks_survive_materialization() {
                     ("multiplied_zero", 36),
                     ("nonzero", 38),
                     ("drop_null_count", 40),
+                    ("trailing_shift", 42),
+                    ("trailing_wrong_shift", 44),
+                    ("zero_count", 46),
+                    ("double_fill_mask", 48),
+                    ("arithmetic_count", 50),
                 ],
             ),
         ],
@@ -2074,6 +2079,20 @@ fn sorted_padding_and_zero_masks_survive_materialization() {
             agg("sum", 37),
             function("drop_nulls", vec![0], FunctionHeight::Changing),
             agg("null_count", 39),
+            function("shift", vec![8, 6], FunctionHeight::Preserving),
+            agg("sum", 41),
+            function("shift", vec![8, 5], FunctionHeight::Preserving),
+            agg("sum", 43),
+            function("fill_null", vec![11, 23], FunctionHeight::Elementwise),
+            agg("count", 45),
+            function(
+                "BooleanFunction.IsNotNull",
+                vec![45],
+                FunctionHeight::Elementwise,
+            ),
+            agg("sum", 47),
+            binary("Plus", 45, 5),
+            agg("count", 49),
         ],
     );
     let result = analyze(&graph).unwrap();
@@ -2081,8 +2100,7 @@ fn sorted_padding_and_zero_masks_survive_materialization() {
         "opposed",
         "shifted_alone",
         "leading_wrong_shift",
-        "zero_mask",
-        "zero_is_null",
+        "trailing_wrong_shift",
         "nonzero",
     ] {
         assert!(
@@ -2094,6 +2112,7 @@ fn sorted_padding_and_zero_masks_survive_materialization() {
         "arg_max",
         "shifted_pair",
         "leading_shift",
+        "trailing_shift",
         "negated_zero",
         "absolute_zero",
         "multiplied_zero",
@@ -2104,7 +2123,21 @@ fn sorted_padding_and_zero_masks_survive_materialization() {
             "{field}"
         );
     }
-    assert!(deps(&result, "drop_null_count").is_empty());
+    for field in ["drop_null_count", "zero_is_null"] {
+        assert!(deps(&result, field).is_empty(), "{field}");
+    }
+    for field in [
+        "zero_mask",
+        "zero_count",
+        "double_fill_mask",
+        "arithmetic_count",
+    ] {
+        assert_eq!(
+            refs(deps(&result, field)),
+            [("dataframe_1", "*"), ("dataframe_1", "keep")],
+            "{field}",
+        );
+    }
 
     // Older IR did not record where the sort put nulls.
     graph
@@ -2178,12 +2211,32 @@ fn grouped_permutations_and_filters_keep_their_distinct_dependencies() {
             agg("sum", 20),
             agg("mean", 1),
             binary("Gt", 1, 22),
+            function("reverse", vec![1], FunctionHeight::Preserving),
+            binary("Plus", 24, 4),
+            agg("implode", 25),
+            function("cum_sum", vec![1], FunctionHeight::Preserving),
+            function("abs", vec![27], FunctionHeight::Elementwise),
+            agg("implode", 28),
+            function(
+                "BooleanFunction.IsDuplicated",
+                vec![1],
+                FunctionHeight::Preserving,
+            ),
+            agg("implode", 30),
+            function("clip", vec![2, 4, 4], FunctionHeight::Elementwise),
+            binary("Gt", 32, 4),
+            ExprNode::Filter { input: 1, by: 33 },
+            agg("implode", 34),
         ],
     );
     for (agg, options, height_deps, value_observes_group) in [
         (11, (false, true), vec![], false),
         (12, (false, true), vec![], false),
         (13, (false, true), vec![], true),
+        (26, (false, true), vec![], false),
+        (29, (false, true), vec![], true),
+        (31, (false, true), vec![], true),
+        (35, (false, true), vec![("dataframe_0", "w")], false),
         (14, (false, true), vec![("dataframe_0", "x")], false),
         (
             14,
@@ -2221,11 +2274,13 @@ fn grouped_permutations_and_filters_keep_their_distinct_dependencies() {
                 value_observes_group,
                 "{agg} {name}"
             );
-            if agg == 11 || agg == 12 {
+            if matches!(agg, 11 | 12 | 26) {
                 assert_eq!(actual, [("dataframe_0", "x")]);
             }
         }
-        assert!(refs(deps(&result, "indexed")).contains(&("dataframe_0", "g")));
+        if agg != 35 {
+            assert!(refs(deps(&result, "indexed")).contains(&("dataframe_0", "g")));
+        }
     }
 }
 
@@ -2394,4 +2449,153 @@ fn sorting_on_plain_partition_key_does_not_use_a_tie_breaker_for_count() {
     by.reverse();
     let result = analyze(&graph).unwrap();
     assert!(refs(deps(&result, "first")).contains(&("dataframe_0", "b")));
+}
+
+#[test]
+fn zero_divisors_depend_on_proven_operand_dtype() {
+    let cast = |expr, dtype: &str| ExprNode::Cast {
+        expr,
+        dtype: dtype.into(),
+        options: Some(0),
+    };
+    for op in ["FloorDivide", "Modulus"] {
+        let result = analyze(&plan(
+            [
+                memory(0, &["x", "y"]),
+                select(
+                    0,
+                    &[("product", 8), ("list", 11), ("abs", 14), ("negated", 17)],
+                ),
+            ],
+            [
+                col("x"),
+                col("y"),
+                literal(),
+                function(
+                    "BooleanFunction.IsNotNull",
+                    vec![1],
+                    FunctionHeight::Elementwise,
+                ),
+                cast(3, "Int64"),
+                agg("product", 0),
+                binary(op, 2, 5),
+                ExprNode::ConcatList {
+                    args: vec![2],
+                    length_args: vec![],
+                },
+                agg("null_count", 6),
+                function("ListFunction.Sum", vec![7], FunctionHeight::Elementwise),
+                binary(op, 9, 4),
+                agg("null_count", 10),
+                cast(3, "Float32"),
+                binary(op, 2, 15),
+                agg("null_count", 13),
+                function("abs", vec![12], FunctionHeight::Elementwise),
+                binary(op, 2, 19),
+                agg("null_count", 16),
+                cast(12, "Float64"),
+                function("negate", vec![18], FunctionHeight::Elementwise),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(refs(deps(&result, "product")), [("dataframe_0", "x")]);
+        assert_eq!(refs(deps(&result, "list")), [("dataframe_0", "y")]);
+        assert!(deps(&result, "abs").is_empty());
+        assert!(deps(&result, "negated").is_empty());
+    }
+}
+
+#[test]
+fn grouped_and_independent_lists_share_only_canonical_permutations() {
+    let stable = StableSortOptions {
+        descending: vec![false],
+        nulls_last: vec![false],
+    };
+    let sort = |expr, key, stable| ExprNode::SortBy {
+        expr,
+        by: vec![key],
+        stable,
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["g", "x", "y", "w"]),
+            select(0, &[("a", 8), ("b", 9)]),
+            PlanNode::MapFunction {
+                input: 1,
+                function: MapFunctionKind::Explode {
+                    columns: vec!["a".into(), "b".into()],
+                    preserves_rows: false,
+                    options: Some((false, true)),
+                },
+                schema: schema(&["a", "b"]),
+            },
+            select(2, &[("out", 13)]),
+        ],
+        [
+            col("g"),
+            col("x"),
+            col("y"),
+            col("w"),
+            sort(1, 3, Some(stable.clone())),
+            // Equivalent keys can have different expression IDs.
+            sort(2, 6, Some(stable)),
+            col("w"),
+            function("reverse", vec![1], FunctionHeight::Preserving),
+            agg("implode", 4),
+            agg("implode", 5),
+            col("a"),
+            col("b"),
+            binary("Multiply", 10, 11),
+            agg("sum", 12),
+            function("reverse", vec![2], FunctionHeight::Preserving),
+            agg("implode", 7),
+            agg("implode", 14),
+            agg("implode", 2),
+            sort(2, 3, None),
+            agg("implode", 18),
+        ],
+    );
+    for grouped in [false, true] {
+        for (a, b, needs_w, needs_g) in [
+            (8, 9, false, false),
+            (15, 16, false, false),
+            (15, 17, false, grouped),
+            (8, 19, true, grouped),
+        ] {
+            let aggs = vec![named("a", a), named("b", b)];
+            graph.nodes.insert(
+                1,
+                if grouped {
+                    PlanNode::GroupBy {
+                        input: 0,
+                        kind: GroupKind::Keys,
+                        maintain_order: true,
+                        keys: vec![named("g", 0)],
+                        aggs,
+                        schema: schema(&["g", "a", "b"]),
+                    }
+                } else {
+                    PlanNode::Select {
+                        input: 0,
+                        exprs: aggs,
+                        schema: schema(&["a", "b"]),
+                    }
+                },
+            );
+            let result = analyze(&graph).unwrap();
+            let fields = refs(deps(&result, "out"));
+            assert!(fields.contains(&("dataframe_0", "x")));
+            assert!(fields.contains(&("dataframe_0", "y")));
+            assert_eq!(
+                fields.contains(&("dataframe_0", "w")),
+                needs_w,
+                "{grouped} {a} {b}"
+            );
+            assert_eq!(
+                fields.contains(&("dataframe_0", "g")),
+                needs_g,
+                "{grouped} {a} {b}"
+            );
+        }
+    }
 }
