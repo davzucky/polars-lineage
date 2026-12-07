@@ -38,7 +38,9 @@ struct RowSources {
     presence: Provenance,
     // These sources can duplicate an input row, but cannot remove it.
     multiplicity: Provenance,
-    // Strict horizontal concatenation preserves each operand's rows.
+    ordering: Provenance,
+    // Strict horizontal concatenation preserves each operand's rows. A scoped
+    // entry can itself map struct members to their originating operands.
     column_rows: BTreeMap<String, Rc<Self>>,
 }
 
@@ -64,6 +66,28 @@ impl RowSources {
         ]);
     }
 
+    fn add_ordering(&mut self, sources: Provenance) {
+        for rows in self.column_rows.values_mut() {
+            Rc::make_mut(rows).add_ordering(sources.clone());
+        }
+        self.ordering = Provenance::merge([std::mem::take(&mut self.ordering), sources]);
+    }
+
+    fn include_ordering_in_presence(&mut self) {
+        for rows in self.column_rows.values_mut() {
+            Rc::make_mut(rows).include_ordering_in_presence();
+        }
+        self.presence =
+            Provenance::merge([std::mem::take(&mut self.presence), self.ordering.clone()]);
+    }
+
+    fn clear_multiplicity(&mut self) {
+        self.multiplicity = Provenance::default();
+        for rows in self.column_rows.values_mut() {
+            Rc::make_mut(rows).clear_multiplicity();
+        }
+    }
+
     fn activate(&mut self, rows: Option<Self>) {
         if let Some(rows) = rows {
             // The branch's row selection and alignment now affect every column.
@@ -79,9 +103,23 @@ impl RowSources {
             .iter()
             .map(|name| self.column_rows.get(name))
             .collect::<Option<_>>()?;
-        Some(Self {
+        Self::combine_scopes(rows.into_iter().map(Rc::as_ref))
+    }
+
+    fn member_scope(self: &Rc<Self>, name: &str) -> Option<Rc<Self>> {
+        if self.column_rows.is_empty() {
+            Some(Rc::clone(self))
+        } else {
+            self.column_rows.get(name).cloned()
+        }
+    }
+
+    fn combine_scopes<'a>(rows: impl IntoIterator<Item = &'a Self>) -> Option<Self> {
+        let rows: Vec<_> = rows.into_iter().collect();
+        (!rows.is_empty()).then(|| Self {
             presence: Provenance::merge(rows.iter().map(|rows| rows.presence.clone())),
             multiplicity: Provenance::merge(rows.iter().map(|rows| rows.multiplicity.clone())),
+            ordering: Provenance::merge(rows.iter().map(|rows| rows.ordering.clone())),
             ..Self::default()
         })
     }
@@ -97,6 +135,7 @@ impl NodeLineage {
         self.rows = RowSources {
             presence: Provenance::merge(inputs.iter().map(|s| s.rows.presence.clone())),
             multiplicity: Provenance::merge(inputs.iter().map(|s| s.rows.multiplicity.clone())),
+            ordering: Provenance::merge(inputs.iter().map(|s| s.rows.ordering.clone())),
             ..RowSources::default()
         };
     }
@@ -387,6 +426,7 @@ impl Analyzer<'_> {
                                     Rc::new(RowSources {
                                         presence: branch.rows.presence.clone(),
                                         multiplicity: branch.rows.multiplicity.clone(),
+                                        ordering: branch.rows.ordering.clone(),
                                         ..RowSources::default()
                                     })
                                 })
@@ -479,8 +519,7 @@ impl Analyzer<'_> {
                 }
                 if !upstream.rows.column_rows.is_empty() && !matches!(node, Reduce { .. }) {
                     for expr in exprs {
-                        let height = expressions.projection_height([expr.expr])?;
-                        if let Some(rows) = height.scoped_rows(&upstream.rows) {
+                        if let Some(rows) = expressions.projected_rows(expr.expr)? {
                             value
                                 .rows
                                 .column_rows
@@ -511,9 +550,13 @@ impl Analyzer<'_> {
                 let mut expressions = self.expressions(id, &value);
                 let deps = expressions.named(by)?;
                 let key_rows = expressions.referenced_rows(by.iter().map(|key| key.expr))?;
-                value.rows.activate(key_rows);
-                let deps = deps.into_iter().map(|(_, dep)| dep.into_list_value());
-                value.add_dataset_lineage(Provenance::merge(deps), SortEffect, "sort");
+                let deps =
+                    Provenance::merge(deps.into_iter().map(|(_, dep)| dep.into_list_value()));
+                value.add_dataset_lineage(deps.clone(), SortEffect, "sort");
+                let order =
+                    Provenance::merge(std::iter::once(deps).chain(key_rows.map(|rows| rows.all())))
+                        .indirect(SortEffect, "sort");
+                value.rows.add_ordering(order);
                 value
             }
             PlanNode::GroupBy {
@@ -585,10 +628,7 @@ impl Analyzer<'_> {
                 };
                 match keep.as_deref() {
                     None | Some("any" | "first" | "last") => {
-                        value.rows.multiplicity = Provenance::default();
-                        for rows in value.rows.column_rows.values_mut() {
-                            Rc::make_mut(rows).multiplicity = Provenance::default();
-                        }
+                        value.rows.clear_multiplicity();
                     }
                     Some(_) => value.rows.include_multiplicity_in_presence(),
                 }
@@ -604,17 +644,19 @@ impl Analyzer<'_> {
                 input, function, ..
             } => {
                 let upstream = self.get(*input);
+                let mut rows = upstream.rows.clone();
                 let columns = map::map_columns(
                     id,
                     function,
                     schema,
                     self.plan.nodes[input].schema(),
                     &upstream,
+                    &mut rows,
                 )?;
                 let mut value = NodeLineage {
                     columns,
                     dataset_lineage: upstream.dataset_lineage.clone(),
-                    rows: upstream.rows.clone(),
+                    rows,
                 };
                 if let MapFunctionKind::Explode {
                     columns,
@@ -673,6 +715,7 @@ impl Analyzer<'_> {
             Slice { input, .. } => {
                 let mut value = self.get(*input).as_ref().clone();
                 value.rows.include_multiplicity_in_presence();
+                value.rows.include_ordering_in_presence();
                 value
             }
         };
@@ -931,19 +974,7 @@ fn union_columns(schema: &[FieldSchema], branches: &[Rc<NodeLineage>]) -> Column
                 .iter()
                 .map(|branch| branch.columns.get(&field.name).cloned().unwrap_or_default())
                 .collect();
-            let constant = sources
-                .first()
-                .and_then(|source| source.file_origin.clone());
-            let same_origin =
-                constant.is_some() && sources.iter().all(|source| source.file_origin == constant);
-            let value = Provenance::merge_choices(sources.into_iter().map(|source| {
-                if same_origin {
-                    source
-                } else {
-                    source.materialize_file_origin()
-                }
-            }));
-            (field.name.clone(), value)
+            (field.name.clone(), Provenance::merge_union(sources))
         })
         .collect()
 }

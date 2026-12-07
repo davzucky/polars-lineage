@@ -1,7 +1,7 @@
 use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 use std::path::Path;
 
-use polars_lineage_core::uri::parse_dataset_uri;
+use percent_encoding::percent_decode_str;
 use pyo3::exceptions::PyNotImplementedError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -55,10 +55,31 @@ fn decoded_ipc_path(path: &str) -> String {
 }
 
 fn local_file_uri_path(uri: &str) -> Option<String> {
-    // Polars decodes percent escapes in scan URIs and allows literal path delimiters.
-    let uri = uri.replace('#', "%23").replace('?', "%3F");
-    let dataset = parse_dataset_uri(Some(&uri), "", None);
-    (dataset.namespace == "file").then_some(dataset.name)
+    let (scheme, path) = uri.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let path = if path.starts_with('/') {
+        path
+    } else {
+        let (host, rest) = path.split_at(path.find('/')?);
+        if !host.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        rest
+    };
+    // Scan URIs are filesystem paths. URL parsing would normalize their characters.
+    let path = percent_decode_str(path).decode_utf8().ok()?;
+    #[cfg(windows)]
+    let path = match path.as_bytes() {
+        [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => {
+            path[1..].replace('/', "\\")
+        }
+        _ => path.replace('/', "\\"),
+    };
+    #[cfg(not(windows))]
+    let path = path.into_owned();
+    Some(path)
 }
 
 fn expand_local_paths(py: Python<'_>, scan: &IpcScan) -> PyResult<Vec<String>> {
@@ -169,7 +190,9 @@ impl<'py> Walker<'_, 'py> {
             }
         }
 
-        if sizes[&root] > MAX_EXPANDED_NODES || !self.plan_serialization_preflight(|_, _| Ok(()))? {
+        if sizes[&root] > MAX_EXPANDED_NODES
+            || !self.plan_serialization_preflight(true, |_, _| Ok(()))?
+        {
             return Ok(BTreeMap::new());
         }
         // Only a clean serialization rules out PipeWithSchema before another

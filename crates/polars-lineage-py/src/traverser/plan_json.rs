@@ -19,7 +19,7 @@ pub(super) struct PlanWriter {
     parser: Parser,
     failed: bool,
     bytes_seen: usize,
-    size_only: bool,
+    binary: Option<Vec<u8>>,
 }
 
 #[pymethods]
@@ -37,7 +37,8 @@ impl PlanWriter {
                 "Polars plan exceeds the serialization byte budget",
             ));
         }
-        if self.size_only {
+        if let Some(binary) = &mut self.binary {
+            binary.extend_from_slice(data);
             return Ok(data.len());
         }
         if !self.failed {
@@ -53,11 +54,58 @@ impl PlanWriter {
 }
 
 impl PlanWriter {
-    pub(super) fn for_size() -> Self {
+    pub(super) fn for_binary(ipc_recovery: bool) -> Self {
         Self {
-            size_only: true,
-            ..Self::default()
+            binary: Some(Vec::new()),
+            ..if ipc_recovery {
+                Self::for_ipc()
+            } else {
+                Self::default()
+            }
         }
+    }
+
+    pub(super) fn binary_fits_budget(&self) -> bool {
+        let binary = self.binary.as_deref().unwrap_or_default();
+        let budget = if self.parser.read_scans {
+            IPC_BYTE_BUDGET
+        } else {
+            SCAN_BYTE_BUDGET
+        };
+        // Polars 2.1/2.2 MessagePack encodes Enum strings as an IPC blob.
+        // JSON emits each byte as a decimal number and a delimiter.
+        const ENUM_STRINGS: &[u8] = b"\xa4Enum\x81\xa7strings";
+        let mut remaining = binary;
+        let mut size = binary.len();
+        while let Some(start) = remaining
+            .windows(ENUM_STRINGS.len())
+            .position(|bytes| bytes == ENUM_STRINGS)
+        {
+            remaining = &remaining[start + ENUM_STRINGS.len()..];
+            let (len, header) = match remaining {
+                [0xc4, len, ..] => (usize::from(*len), 2),
+                [0xc5, a, b, ..] => (usize::from(u16::from_be_bytes([*a, *b])), 3),
+                [0xc6, a, b, c, d, ..] => (u32::from_be_bytes([*a, *b, *c, *d]) as usize, 5),
+                _ => return false,
+            };
+            if len > remaining.len() - header {
+                return false;
+            }
+            let (dictionary, rest) = remaining[header..].split_at(len);
+            size += dictionary
+                .iter()
+                .map(|byte| match byte {
+                    0..=9 => 1,
+                    10..=99 => 2,
+                    _ => 3,
+                })
+                .sum::<usize>();
+            if size > budget {
+                return false;
+            }
+            remaining = rest;
+        }
+        true
     }
 
     pub(super) fn for_ipc() -> Self {

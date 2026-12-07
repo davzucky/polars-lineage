@@ -37,7 +37,7 @@ impl Walker<'_, '_> {
     fn read_join_validations(&self) -> PyResult<BTreeMap<NodeId, JoinValidation>> {
         // Polars 2.1 and 2.2 omit validation from the Join visitor's options.
         let mut outer_joins = Vec::new();
-        let complete = self.plan_serialization_preflight(|id, node| {
+        let complete = self.plan_serialization_preflight(false, |id, node| {
             if kind(node)? == "Join" {
                 let options = node.getattr("options")?;
                 if let Ok(how) = item::<String>(&options, 0) {
@@ -83,6 +83,7 @@ impl Walker<'_, '_> {
 
     pub(super) fn plan_serialization_preflight(
         &self,
+        ipc_recovery: bool,
         mut visit: impl FnMut(NodeId, &Object<'_>) -> PyResult<()>,
     ) -> PyResult<bool> {
         let mut bytes = 0usize;
@@ -192,12 +193,13 @@ impl Walker<'_, '_> {
         // IPC's visitor hides scan options. An unused hive override can be large
         // even when absent from the output schema. Footer dictionaries add no
         // bytes to the serialized plan. Serializing the DSL runs no callbacks.
-        let writer = Py::new(self.nt.py(), PlanWriter::for_size())?;
-        Ok(self
+        let py = self.nt.py();
+        let writer = Py::new(py, PlanWriter::for_binary(ipc_recovery))?;
+        let result = self
             .frame
             .getattr("_ldf")?
-            .call_method1("serialize_binary", (writer,))
-            .is_ok())
+            .call_method1("serialize_binary", (writer.bind(py),));
+        Ok(result.is_ok() && writer.borrow(py).binary_fits_budget())
     }
 
     fn charge_exprs(

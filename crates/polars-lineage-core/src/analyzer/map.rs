@@ -7,7 +7,7 @@ use crate::LineageError;
 
 use super::expr::column;
 use super::provenance::{Columns, Provenance};
-use super::{opaque_columns, NodeLineage};
+use super::{opaque_columns, NodeLineage, RowSources};
 
 pub(super) fn map_columns(
     id: NodeId,
@@ -15,6 +15,7 @@ pub(super) fn map_columns(
     schema: &[FieldSchema],
     input_schema: &[FieldSchema],
     input: &Rc<NodeLineage>,
+    rows: &mut RowSources,
 ) -> Result<Columns, LineageError> {
     let columns = &input.columns;
     let lookup = |name: &str| column(columns, id, name).cloned();
@@ -69,30 +70,49 @@ pub(super) fn map_columns(
             columns: unnested,
             separator,
         } => {
-            let mut children: BTreeMap<String, Vec<Provenance>> = BTreeMap::new();
+            let mut children = BTreeMap::<String, Vec<_>>::new();
             let mut unspecified = Vec::new();
-            for name in unnested {
-                let value = lookup(name)?;
-                let field = input_schema.iter().find(|field| &field.name == name);
-                let prefix = separator
-                    .as_ref()
-                    .map_or_else(String::new, |separator| format!("{name}{separator}"));
+            for unnested_name in unnested {
+                let value = lookup(unnested_name)?;
+                let field = input_schema
+                    .iter()
+                    .find(|field| &field.name == unnested_name);
+                let prefix = separator.as_ref().map_or_else(String::new, |separator| {
+                    format!("{unnested_name}{separator}")
+                });
                 match field {
                     Some(field) if !field.children.is_empty() => {
                         for child in &field.children {
+                            let scope = rows
+                                .column_rows
+                                .get(unnested_name)
+                                .and_then(|scope| scope.member_scope(&child.name));
                             children
                                 .entry(format!("{prefix}{}", child.name))
                                 .or_default()
-                                .push(value.struct_field(&child.name, "unnest"));
+                                .push((value.struct_field(&child.name, "unnest"), scope));
                         }
                     }
                     _ => unspecified.push((prefix, value.direct(Transformation, "unnest", false))),
                 }
-                output.remove(name);
+                output.remove(unnested_name);
+                rows.column_rows.remove(unnested_name);
             }
             for field in schema {
-                if let Some(values) = children.remove(&field.name) {
+                if let Some(children) = children.remove(&field.name) {
+                    let (values, scopes): (Vec<_>, Vec<_>) = children.into_iter().unzip();
                     output.insert(field.name.clone(), Provenance::merge_choices(values));
+                    let scope = match scopes.as_slice() {
+                        [scope] => scope.clone(),
+                        scopes if scopes.iter().all(Option::is_some) => {
+                            RowSources::combine_scopes(scopes.iter().filter_map(Option::as_deref))
+                                .map(Rc::new)
+                        }
+                        _ => None,
+                    };
+                    if let Some(scope) = scope {
+                        rows.column_rows.insert(field.name.clone(), scope);
+                    }
                 } else if !output.contains_key(&field.name) {
                     let mut parents = unspecified
                         .iter()

@@ -1069,3 +1069,62 @@ fn ranked_reduction_in_nonempty_groups_can_nullify_lists_and_structs() {
         }
     }
 }
+
+#[test]
+fn nonnull_ranked_window_lists_keep_nonnull_lengths() {
+    for name in ["min_by", "max_by"] {
+        let ranked = |by| ExprNode::MinMaxBy {
+            name: name.into(),
+            expr: 3,
+            by,
+        };
+        let window = |function| ExprNode::Window {
+            function,
+            partition_by: vec![1],
+            order_by: vec![],
+            join_mapping: false,
+            explode_mapping: false,
+            rolling: false,
+        };
+        let function = |name: &str, arg| ExprNode::Function {
+            name: name.into(),
+            args: vec![arg],
+            height: FunctionHeight::Elementwise,
+        };
+        let out = analyze(&plan(
+            [
+                memory(0, &["x", "g", "k"]),
+                PlanNode::Select {
+                    input: 0,
+                    exprs: vec![named("nonnull", 9), named("nullable", 13)],
+                    schema: schema(&["nonnull", "nullable"]),
+                },
+            ],
+            [
+                col("x"),
+                col("g"),
+                col("k"),
+                ExprNode::ConcatList {
+                    args: vec![0],
+                    length_args: vec![],
+                },
+                function("BooleanFunction.IsNull", 2),
+                ranked(4),
+                window(5),
+                function("ListFunction.Length", 6),
+                ranked(2),
+                function("BooleanFunction.IsNull", 7),
+                window(8),
+                function("ListFunction.Length", 10),
+                literal(),
+                function("BooleanFunction.IsNull", 11),
+            ],
+        ))
+        .unwrap();
+        assert!(deps(&out, "nonnull").is_empty());
+        assert_eq!(
+            refs(deps(&out, "nullable")),
+            [("dataframe_0", "g"), ("dataframe_0", "k")]
+        );
+    }
+}

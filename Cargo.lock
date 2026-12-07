@@ -271,6 +271,7 @@ name = "polars-lineage-py"
 version = "2.0.1"
 dependencies = [
  "chrono",
+ "percent-encoding",
  "polars-lineage-core",
  "pyo3",
  "serde_json",

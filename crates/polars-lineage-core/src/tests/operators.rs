@@ -1471,3 +1471,353 @@ fn strict_concat_reductions_include_rows_used_by_cross_branch_filter() {
         }
     }
 }
+
+#[test]
+fn nested_concat_keeps_all_file_origins() {
+    let files = [
+        ("a", "/data/a"),
+        ("b", "/data/b"),
+        ("c", "/data/c"),
+        ("d", "/data/d"),
+    ];
+    for count in [3, 4] {
+        let names: Vec<_> = files[..count].iter().map(|(name, _)| *name).collect();
+        let scans = files[..count].iter().map(|(name, path)| PlanNode::Scan {
+            paths: vec![(*path).into()],
+            scan_type: "ipc".into(),
+            schema: schema(&[name]),
+            predicate: None,
+            row_index: None,
+            include_file_paths: Some((*name).into()),
+        });
+        let mut exprs: Vec<_> = names.iter().map(|name| col(name)).collect();
+        let mut left = 0;
+        for right in 1..count {
+            exprs.push(ExprNode::BinaryExpr {
+                left,
+                op: "Operator.Plus".into(),
+                right,
+            });
+            left = exprs.len() - 1;
+        }
+        let out = analyze(&PlanGraph {
+            root: count + 1,
+            nodes: scans
+                .chain([
+                    PlanNode::HConcat {
+                        inputs: (0..count).collect(),
+                        strict: true,
+                        schema: schema(&names),
+                    },
+                    PlanNode::Select {
+                        input: count,
+                        exprs: vec![named("origin", left)],
+                        schema: schema(&["origin"]),
+                    },
+                ])
+                .enumerate()
+                .collect(),
+            exprs: exprs.into_iter().enumerate().collect(),
+            source_tags: Default::default(),
+            destination: None,
+            job: None,
+        })
+        .unwrap();
+        let expected: Vec<_> = files[..count]
+            .iter()
+            .map(|(_, path)| (*path, "*"))
+            .collect();
+        assert_eq!(refs(deps(&out, "origin")), expected);
+    }
+}
+
+#[test]
+fn union_resolves_file_origins_only_for_the_struct_member_that_emits_them() {
+    let scan = |path: &str| PlanNode::Scan {
+        paths: vec![path.into()],
+        scan_type: "ipc".into(),
+        schema: schema(&["origin", "x"]),
+        predicate: None,
+        row_index: None,
+        include_file_paths: Some("origin".into()),
+    };
+    let members = schema(&["origin", "x", "two"]);
+    let struct_schema = vec![FieldSchema {
+        name: "s".into(),
+        dtype: "Struct".into(),
+        children: members.clone(),
+    }];
+    let select = |input| PlanNode::Select {
+        input,
+        exprs: vec![named("s", 3)],
+        schema: struct_schema.clone(),
+    };
+    let cache = |input| PlanNode::Cache {
+        input,
+        cache_id: input as u128,
+        schema: struct_schema.clone(),
+    };
+    let out = analyze(&plan(
+        [
+            scan("/data/a"),
+            scan("/data/b"),
+            select(0),
+            select(1),
+            cache(2),
+            cache(3),
+            PlanNode::Union {
+                inputs: vec![4, 5],
+                schema: struct_schema.clone(),
+            },
+            PlanNode::MapFunction {
+                input: 6,
+                function: MapFunctionKind::Unnest {
+                    columns: vec!["s".into()],
+                    separator: None,
+                },
+                schema: members,
+            },
+        ],
+        [
+            col("origin"),
+            col("x"),
+            literal(),
+            ExprNode::Struct {
+                fields: vec![named("origin", 0), named("x", 1), named("two", 2)],
+            },
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        refs(deps(&out, "origin")),
+        [("/data/a", "*"), ("/data/b", "*")]
+    );
+    assert_eq!(refs(deps(&out, "x")), [("/data/a", "x"), ("/data/b", "x")]);
+    assert!(deps(&out, "two").is_empty());
+}
+
+#[test]
+fn strict_concat_window_and_filter_track_the_struct_member_branch() {
+    let mut branch = schema(&["x", "k", "keep"]);
+    let mut stacked = branch.clone();
+    stacked.push(FieldSchema {
+        name: "s".into(),
+        dtype: "Struct".into(),
+        children: schema(&["x", "k"]),
+    });
+    branch.extend(schema(&["s_x", "s_k"]));
+    let mut graph = plan(
+        [
+            memory(0, &["x"]),
+            memory(1, &["k", "keep"]),
+            PlanNode::Filter {
+                input: 1,
+                predicate: named("keep", 0),
+                schema: schema(&["k", "keep"]),
+            },
+            PlanNode::HConcat {
+                inputs: vec![0, 2],
+                strict: true,
+                schema: schema(&["x", "k", "keep"]),
+            },
+            PlanNode::HStack {
+                input: 3,
+                exprs: vec![named("s", 3)],
+                schema: stacked,
+            },
+            PlanNode::MapFunction {
+                input: 4,
+                function: MapFunctionKind::Unnest {
+                    columns: vec!["s".into()],
+                    separator: Some("_".into()),
+                },
+                schema: branch.clone(),
+            },
+            PlanNode::Filter {
+                input: 5,
+                predicate: named("s_k", 6),
+                schema: branch,
+            },
+            PlanNode::Select {
+                input: 6,
+                exprs: vec![named("filtered", 4)],
+                schema: schema(&["filtered"]),
+            },
+            PlanNode::Select {
+                input: 5,
+                exprs: vec![named("plain", 7), named("unnested", 8)],
+                schema: schema(&["plain", "unnested"]),
+            },
+        ],
+        [
+            col("keep"),
+            col("x"),
+            col("k"),
+            ExprNode::Struct {
+                fields: vec![named("x", 1), named("k", 2)],
+            },
+            ExprNode::Agg {
+                name: "null_count".into(),
+                args: vec![1],
+            },
+            literal(),
+            col("s_k"),
+            ExprNode::Window {
+                function: 4,
+                partition_by: vec![2],
+                order_by: vec![],
+                join_mapping: false,
+                explode_mapping: false,
+                rolling: false,
+            },
+            ExprNode::Window {
+                function: 4,
+                partition_by: vec![6],
+                order_by: vec![],
+                join_mapping: false,
+                explode_mapping: false,
+                rolling: false,
+            },
+        ],
+    );
+    let out = analyze(&graph).unwrap();
+    for name in ["plain", "unnested"] {
+        assert_eq!(
+            refs(deps(&out, name)),
+            [
+                ("dataframe_0", "*"),
+                ("dataframe_0", "x"),
+                ("dataframe_1", "k"),
+                ("dataframe_1", "keep")
+            ]
+        );
+    }
+    graph.root = 7;
+    let out = analyze(&graph).unwrap();
+    assert_eq!(
+        refs(deps(&out, "filtered")),
+        [
+            ("dataframe_0", "*"),
+            ("dataframe_0", "x"),
+            ("dataframe_1", "*"),
+            ("dataframe_1", "k"),
+            ("dataframe_1", "keep")
+        ]
+    );
+}
+
+#[test]
+fn strict_concat_sorts_only_activate_key_rows_for_order_or_height() {
+    let agg = |name: &str, args| ExprNode::Agg {
+        name: name.into(),
+        args,
+    };
+    let out_names = [
+        "count", "first", "len", "unique", "approx", "filtered", "exploded",
+    ];
+    let mut graph = plan(
+        [
+            memory(0, &["x"]),
+            memory(1, &["k", "keep", "keep2", "items"]),
+            PlanNode::Filter {
+                input: 1,
+                predicate: named("keep", 0),
+                schema: schema(&["k", "keep", "keep2", "items"]),
+            },
+            PlanNode::HConcat {
+                inputs: vec![0, 2],
+                strict: true,
+                schema: schema(&["x", "k", "keep", "keep2", "items"]),
+            },
+            PlanNode::Sort {
+                input: 3,
+                by: vec![named("k", 2)],
+                schema: schema(&["x", "k", "keep", "keep2", "items"]),
+            },
+            PlanNode::Select {
+                input: 4,
+                exprs: vec![
+                    named("count", 3),
+                    named("first", 4),
+                    named("len", 7),
+                    named("unique", 8),
+                    named("approx", 9),
+                    named("filtered", 13),
+                    named("exploded", 17),
+                ],
+                schema: schema(&out_names),
+            },
+            PlanNode::Slice {
+                input: 4,
+                offset: 0,
+                len: Some(1),
+                schema: schema(&["x", "k", "keep", "keep2", "items"]),
+            },
+            PlanNode::Select {
+                input: 6,
+                exprs: vec![named("count", 3)],
+                schema: schema(&["count"]),
+            },
+        ],
+        [
+            col("keep"),
+            col("x"),
+            col("k"),
+            agg("null_count", vec![1]),
+            agg("first", vec![1]),
+            ExprNode::SortBy {
+                expr: 1,
+                by: vec![2],
+            },
+            ExprNode::Function {
+                name: "unique".into(),
+                args: vec![5],
+                height: FunctionHeight::Changing,
+            },
+            agg("len", vec![6]),
+            agg("n_unique", vec![5]),
+            agg("approx_n_unique", vec![5]),
+            col("keep2"),
+            ExprNode::Filter { input: 2, by: 10 },
+            ExprNode::SortBy {
+                expr: 1,
+                by: vec![11],
+            },
+            agg("n_unique", vec![12]),
+            col("items"),
+            ExprNode::Explode {
+                expr: 14,
+                preserves_rows: false,
+            },
+            ExprNode::SortBy {
+                expr: 1,
+                by: vec![15],
+            },
+            agg("approx_n_unique", vec![16]),
+        ],
+    );
+    graph.root = 5;
+    let out = analyze(&graph).unwrap();
+    assert!(refs(deps(&out, "count"))
+        .iter()
+        .all(|(dataset, _)| *dataset == "dataframe_0"));
+    for key in ["k", "keep"] {
+        assert!(refs(deps(&out, "first")).contains(&("dataframe_1", key)));
+    }
+    for field in ["len", "unique", "approx"] {
+        assert!(refs(deps(&out, field))
+            .iter()
+            .all(|(dataset, _)| *dataset == "dataframe_0"));
+    }
+    for (field, control) in [("filtered", "keep2"), ("exploded", "items")] {
+        let deps = refs(deps(&out, field));
+        for key in [control, "keep"] {
+            assert!(deps.contains(&("dataframe_1", key)), "{field}: {deps:?}");
+        }
+    }
+    graph.root = 7;
+    let out = analyze(&graph).unwrap();
+    for key in ["k", "keep"] {
+        assert!(refs(deps(&out, "count")).contains(&("dataframe_1", key)));
+    }
+}

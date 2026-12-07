@@ -1,4 +1,5 @@
 import json
+import sys
 from datetime import date, datetime, time
 from io import BytesIO
 from pathlib import Path
@@ -1767,6 +1768,9 @@ def test_coalesced_ipc_union_recovers_each_serialized_path(
     }
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows forbids ?, \\, and control characters in filenames"
+)
 def test_ipc_scan_stays_opaque_next_to_unsized_buffers(tmp_path: Path, validate_event: Any) -> None:
     path = tmp_path / "orders\n2026.ipc"
     pl.DataFrame({"k": [1], "amount": [2]}).write_ipc(path)
@@ -3061,3 +3065,177 @@ def test_strict_horizontal_concat_activates_predicate_branch_rows(
             assert refs == {("left", "*"), ("left", "x")} | (
                 {("right", "*"), ("right", "use"), ("right", "keep")} if filtered else set()
             )
+
+
+def test_ipc_recovers_path_with_many_repeated_sources(tmp_path: Path, validate_event: Any) -> None:
+    path = tmp_path / "repeated_ipc_source_paths.ipc"
+    pl.DataFrame({"x": [1]}).write_ipc(path)
+    query = pl.scan_ipc([path] * 4_100)
+    assert 256 * 1024 < len(query.serialize()) < 1024 * 1024
+    event = query.lineage.extract()
+    validate_event(event)
+    assert [(source["namespace"], source["name"]) for source in event["inputs"]] == [
+        ("file", str(path))
+    ]
+
+
+@pytest.mark.parametrize("name", ["min_by", "max_by"])
+def test_ranked_window_with_nonnull_key_keeps_list_nonnull(name: str, validate_event: Any) -> None:
+    frame = pl.LazyFrame({"x": [7, 8, 9], "g": [0, 0, 1], "k": [1, None, None]})
+    ranked = getattr(pl.concat_list("x"), name)
+    query = frame.select(
+        boolean=ranked(pl.col("k").is_null()).over("g").list.len().is_null(),
+        integer=ranked(pl.lit(1)).over("g").list.len().is_null(),
+        nan=ranked(pl.lit(float("nan"))).over("g").list.len().is_null(),
+        nullable=ranked("k").over("g").list.len().is_null(),
+    )
+    assert query.collect().rows() == [
+        (False, False, False, False),
+        (False, False, False, False),
+        (False, False, False, True),
+    ]
+    facet = _validated_facet(query, validate_event)
+    for field in ("boolean", "integer", "nan"):
+        assert not facet["fields"][field]["inputFields"]
+    assert {step[0] for step in _steps(facet, "nullable")} == {"g", "k"}
+
+
+@pytest.mark.parametrize("keep", [[True, True, False], [False, True, True]])
+@pytest.mark.parametrize("key", ["k", "s_k", "extracted"])
+def test_strict_concat_window_keys_activate_branch_rows(
+    keep: list[bool], key: str, validate_event: Any
+) -> None:
+    left = pl.LazyFrame({"x": [None, 2]}).lineage.add_source(name="left")
+    right = (
+        pl.LazyFrame({"k": [1, 1, 2], "keep": keep}).lineage.add_source(name="right").filter("keep")
+    )
+    frame = pl.concat([left, right], how="horizontal")
+    if key != "k":
+        frame = frame.with_columns(s=pl.struct("x", "k"))
+        if key == "s_k":
+            frame = frame.unnest("s", separator="_")
+        else:
+            frame = frame.with_columns(extracted=pl.col("s").struct.field("k"))
+    x = pl.col("x")
+    query = frame.select(
+        grouped=x.null_count().over(key),
+        ordered=x.first().over(pl.lit(0), order_by=key, descending=True),
+        count=x.null_count().over(pl.lit(0), order_by=key),
+    )
+    assert query.collect().rows() == (
+        [(1, None, 1), (1, None, 1)] if keep[0] else [(1, 2, 1), (0, 2, 1)]
+    )
+    fields = _validated_facet(query, validate_event)["fields"]
+    for name in ("grouped", "ordered"):
+        refs = {(dep["name"], dep["field"]) for dep in fields[name]["inputFields"]}
+        assert {("left", "x"), ("right", "k"), ("right", "keep")} <= refs
+    assert ("right", "keep") not in {
+        (dep["name"], dep["field"]) for dep in fields["count"]["inputFields"]
+    }
+
+
+@pytest.mark.parametrize("keep", [[True, True, False], [False, True, True]])
+def test_strict_concat_unnested_filter_activates_member_rows(
+    keep: list[bool], validate_event: Any
+) -> None:
+    left = pl.LazyFrame({"x": [None, 2]}).lineage.add_source(name="left")
+    right = (
+        pl.LazyFrame({"use": [True, False, True], "keep": keep})
+        .lineage.add_source(name="right")
+        .filter("keep")
+    )
+    frame = pl.concat([left, right], how="horizontal")
+    query = (
+        frame.with_columns(s=pl.struct("x", "use"))
+        .unnest("s", separator="_")
+        .filter("s_use")
+        .select(pl.col("x").null_count())
+    )
+    assert query.collect().item() == int(keep[0])
+    refs = {
+        (dep["name"], dep["field"])
+        for dep in _validated_facet(query, validate_event)["fields"]["x"]["inputFields"]
+    }
+    assert refs == {
+        ("left", "*"),
+        ("left", "x"),
+        ("right", "*"),
+        ("right", "use"),
+        ("right", "keep"),
+    }
+
+
+def test_strict_concat_sorts_only_use_needed_key_rows(validate_event: Any) -> None:
+    left = pl.LazyFrame({"x": [None, 2]}).lineage.add_source(name="left")
+    right = (
+        pl.LazyFrame({"k": [3, 2, 1], "keep": [True, False, True]})
+        .lineage.add_source(name="right")
+        .filter("keep")
+    )
+    frame = pl.concat([left, right], how="horizontal")
+    x = pl.col("x")
+    ordered = x.sort_by("k")
+    distinct = frame.select(
+        length=ordered.unique().len(),
+        unique=ordered.n_unique(),
+        approx=ordered.approx_n_unique(),
+    )
+    assert distinct.collect().row(0) == (2, 2, 2)
+    for field in _validated_facet(distinct, validate_event)["fields"].values():
+        assert {dep["name"] for dep in field["inputFields"]} == {"left"}
+
+    sorted_frame = frame.sort("k")
+    query = sorted_frame.select(count=x.null_count(), first=x.first(), get=x.get(0))
+    assert query.collect().row(0) == (1, 2, 2)
+    fields = _validated_facet(query, validate_event)["fields"]
+    assert {(dep["name"], dep["field"]) for dep in fields["count"]["inputFields"]} == {
+        ("left", "*"),
+        ("left", "x"),
+    }
+    for field in ("first", "get"):
+        assert {("right", "k"), ("right", "keep")} <= {
+            (dep["name"], dep["field"]) for dep in fields[field]["inputFields"]
+        }
+    for query, expected in (
+        (sorted_frame.select(x.shift(1)), [None, 2]),
+        (sorted_frame.head(1).select(x.null_count()), [0]),
+    ):
+        assert query.collect()["x"].to_list() == expected
+        assert {("right", "k"), ("right", "keep")} <= {
+            (dep["name"], dep["field"])
+            for dep in _validated_facet(query, validate_event)["fields"]["x"]["inputFields"]
+        }
+
+
+@pytest.mark.parametrize("include", [False, True])
+@pytest.mark.parametrize("key_kind", ["filtered", "exploded"])
+def test_strict_concat_sort_key_can_still_change_distinct_height(
+    include: bool, key_kind: str, validate_event: Any
+) -> None:
+    left = pl.LazyFrame({"x": [1]}).lineage.add_source(name="left")
+    right = (
+        pl.LazyFrame(
+            {
+                "k": [2, 3],
+                "keep": [True, False],
+                "keep2": [include, True],
+                "items": [[2] if include else [], [3]],
+            }
+        )
+        .lineage.add_source(name="right")
+        .filter("keep")
+    )
+    frame = pl.concat([left, right], how="horizontal")
+    key, control = (
+        (pl.col("k").filter("keep2"), "keep2")
+        if key_kind == "filtered"
+        else (pl.col("items").explode(empty_as_null=False), "items")
+    )
+    expr = pl.col("x").sort_by(key)
+    query = frame.select(
+        length=expr.unique().len(), count=expr.n_unique(), approx=expr.approx_n_unique()
+    )
+    assert query.collect().row(0) == (int(include),) * 3
+    for field in _validated_facet(query, validate_event)["fields"].values():
+        refs = {(dep["name"], dep["field"]) for dep in field["inputFields"]}
+        assert {("right", "keep"), ("right", control), ("left", "x")} <= refs

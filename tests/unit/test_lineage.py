@@ -1,6 +1,6 @@
 import gc
 import json
-import os
+import sys
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, tzinfo
@@ -16,6 +16,10 @@ import pytest
 from polars.io.plugins import register_io_source
 from polars.testing import assert_frame_equal
 from polars_lineage import _native, namespace
+
+_WINDOWS_FILENAME_SKIP = pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows forbids ?, \\, and control characters in filenames"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -419,6 +423,7 @@ def test_partitioned_sink_uses_written_schema(
         assert {field for _, field in _dependencies(sink, "partition")} == {"key"}
 
 
+@_WINDOWS_FILENAME_SKIP
 @pytest.mark.parametrize("file_format", ["ipc", "parquet"])
 def test_file_uri_glob_preserves_literal_path_delimiters(
     file_format: str, tmp_path: Path, validate_event: Any
@@ -460,7 +465,7 @@ def test_explicit_file_source_uri_strips_query_and_fragment() -> None:
     assert _dependencies(query, "x") == {("/data/input.parquet", "x")}
 
 
-@pytest.mark.skipif(os.name != "posix", reason="backslash is a path separator on Windows")
+@_WINDOWS_FILENAME_SKIP
 @pytest.mark.parametrize("file_format", ["ipc", "parquet"])
 def test_file_uri_glob_preserves_posix_backslashes(
     tmp_path: Path, file_format: str, validate_event: Any
@@ -494,7 +499,16 @@ def test_union_compares_emitted_origin_strings(
         assert _dependencies(query, "origin") == {(str(a), "*"), (str(a if same_file else b), "*")}
 
 
-@pytest.mark.parametrize("delimiter", ["#", "?"])
+@pytest.mark.parametrize(
+    "delimiter",
+    [
+        "#",
+        *(
+            pytest.param(char, marks=_WINDOWS_FILENAME_SKIP)
+            for char in ("?", "\\", "\t", "\n", "\r")
+        ),
+    ],
+)
 @pytest.mark.parametrize("glob", [False, True])
 def test_ipc_file_uri_decodes_scan_path_and_preserves_delimiter(
     delimiter: str, glob: bool, tmp_path: Path, validate_event: Any
@@ -507,7 +521,14 @@ def test_ipc_file_uri_decodes_scan_path_and_preserves_delimiter(
     assert _dependencies(query, "x") == {(str(path), "x")}
 
 
-@pytest.mark.parametrize("filename", ["report#final", "report?final", "report%20final#v1"])
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "report#final",
+        pytest.param("report?final", marks=_WINDOWS_FILENAME_SKIP),
+        "report%20final#v1",
+    ],
+)
 def test_lazy_file_uri_sink_uses_written_filename(
     filename: str, tmp_path: Path, validate_event: Any
 ) -> None:
@@ -567,4 +588,49 @@ def test_expression_combines_single_file_origins(
     validate_event(query.lineage.extract())
     assert _dependencies(query, "origin") == (
         set() if same_file else {(str(a), "*"), (str(b), "*")}
+    )
+
+
+@pytest.mark.parametrize("names", ["abc", "abcd"])
+def test_nested_concat_keeps_all_file_origins(
+    names: str, tmp_path: Path, validate_event: Any
+) -> None:
+    paths = [tmp_path / f"{name}.ipc" for name in names]
+    for path in paths:
+        pl.DataFrame({"x": [1]}).write_ipc(path)
+    branches = [
+        pl.scan_ipc(path, include_file_paths=name).select(name)
+        for name, path in zip(names, paths, strict=True)
+    ]
+    origin = pl.col(names[0])
+    for name in names[1:]:
+        origin = origin + pl.col(name)
+    query = pl.concat(branches, how="horizontal").select(origin=origin)
+    assert query.collect().item() == "".join(map(str, paths))
+    validate_event(query.lineage.extract())
+    assert _dependencies(query, "origin") == {(str(path), "*") for path in paths}
+
+
+@pytest.mark.parametrize("same_file", [False, True])
+def test_ipc_union_resolves_origin_per_struct_member(
+    tmp_path: Path, same_file: bool, validate_event: Any
+) -> None:
+    a, b = tmp_path / "a.ipc", tmp_path / "b.ipc"
+    for path in (a, b):
+        pl.DataFrame({"x": [1]}).write_ipc(path)
+    members = pl.struct("origin", "x", pl.lit(2).alias("two")).alias("s")
+    paths = [a, a if same_file else b]
+    query = pl.concat(
+        [pl.scan_ipc(path, include_file_paths="origin").select(members).cache() for path in paths]
+    )
+    assert _dependencies(query, "s") == {(str(path), "x") for path in paths} | (
+        set() if same_file else {(str(path), "*") for path in paths}
+    )
+    query = query.unnest("s")
+    assert query.collect().rows() == [(str(path), 1, 2) for path in paths]
+    validate_event(query.lineage.extract())
+    assert _dependencies(query, "two") == set()
+    assert _dependencies(query, "x") == {(str(path), "x") for path in paths}
+    assert _dependencies(query, "origin") == (
+        set() if same_file else {(str(path), "*") for path in paths}
     )

@@ -11,10 +11,18 @@ use TransformationType::{Direct, Indirect};
 pub(super) type Columns = BTreeMap<String, Provenance>;
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct FileOrigin {
+struct SingleFileOrigin {
     raw: String,
     dataset: DatasetId,
     transforms: Vec<Transformation>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+enum FileOrigin {
+    #[default]
+    None,
+    Single(Rc<SingleFileOrigin>),
+    Mixed,
 }
 
 // The current masking state is independent of earlier steps on the same path.
@@ -31,7 +39,7 @@ pub(super) struct Provenance {
     paths: BTreeMap<Path, BTreeSet<Transformation>>,
     pub inferred: bool,
     // A single-file path is constant until a union combines it with another value.
-    pub file_origin: Option<Rc<FileOrigin>>,
+    file_origin: FileOrigin,
     pub members: Option<Rc<Columns>>,
     // An opaque choice can contribute to any field, even one introduced later.
     opaque_members: Option<Rc<Self>>,
@@ -81,7 +89,7 @@ impl Provenance {
     pub fn file_paths(paths: &[String], datasets: &[DatasetId]) -> Self {
         if paths.iter().all(|path| path == &paths[0]) {
             Self {
-                file_origin: Some(Rc::new(FileOrigin {
+                file_origin: FileOrigin::Single(Rc::new(SingleFileOrigin {
                     raw: paths[0].clone(),
                     dataset: datasets[0].clone(),
                     transforms: Vec::new(),
@@ -91,6 +99,7 @@ impl Provenance {
             }
         } else {
             let mut value = Self::file_path_source(datasets);
+            value.file_origin = FileOrigin::Mixed;
             value.outer_non_null = true;
             value
         }
@@ -109,8 +118,8 @@ impl Provenance {
         )
     }
 
-    pub fn materialize_file_origin(mut self) -> Self {
-        if let Some(origin) = self.file_origin.take() {
+    fn materialize_file_origin(mut self) -> Self {
+        if let FileOrigin::Single(origin) = &self.file_origin {
             let mut source = Self::file_path_source([&origin.dataset]);
             for step in &origin.transforms {
                 source = source.apply(
@@ -120,6 +129,7 @@ impl Provenance {
                     step.masking,
                 );
             }
+            self.file_origin = FileOrigin::Mixed;
             self = self.with_control(&source);
         }
         self
@@ -144,7 +154,10 @@ impl Provenance {
     }
 
     pub fn from_members(fields: Columns) -> Self {
-        let mut value = Self::merge(fields.values().map(Self::value_paths));
+        let mut value = Self::merge(fields.values().map(|field| Self {
+            file_origin: FileOrigin::None,
+            ..field.value_paths()
+        }));
         value.members = Some(Rc::new(fields));
         value.outer_non_null = true;
         value
@@ -239,33 +252,35 @@ impl Provenance {
     }
 
     pub fn merge(parts: impl IntoIterator<Item = Self>) -> Self {
+        Self::merge_values(parts, false)
+    }
+
+    fn merge_values(parts: impl IntoIterator<Item = Self>, union: bool) -> Self {
         let mut result = Self::default();
-        let mut mixed_origins = false;
         for mut part in parts {
-            if let Some(origin) = &part.file_origin {
-                match &mut result.file_origin {
-                    _ if mixed_origins => part = part.materialize_file_origin(),
-                    None => result.file_origin = Some(Rc::clone(origin)),
-                    Some(previous)
-                        if previous.raw == origin.raw && previous.dataset == origin.dataset =>
-                    {
-                        if previous.transforms != origin.transforms {
-                            let previous = Rc::make_mut(previous);
-                            for step in &origin.transforms {
-                                if !previous.transforms.contains(step) {
-                                    previous.transforms.push(step.clone());
-                                }
+            match (&mut result.file_origin, &part.file_origin) {
+                (_, FileOrigin::None) => {}
+                (state @ FileOrigin::None, origin) => *state = origin.clone(),
+                (FileOrigin::Mixed, _) => part = part.materialize_file_origin(),
+                (_, FileOrigin::Mixed) => result = result.materialize_file_origin(),
+                (FileOrigin::Single(previous), FileOrigin::Single(origin))
+                    if previous.raw == origin.raw && previous.dataset == origin.dataset =>
+                {
+                    if previous.transforms != origin.transforms {
+                        let previous = Rc::make_mut(previous);
+                        for step in &origin.transforms {
+                            if !previous.transforms.contains(step) {
+                                previous.transforms.push(step.clone());
                             }
                         }
                     }
-                    Some(_) => {
-                        result = result.materialize_file_origin();
-                        part = part.materialize_file_origin();
-                        mixed_origins = true;
-                    }
+                }
+                (FileOrigin::Single(_), FileOrigin::Single(_)) => {
+                    result = result.materialize_file_origin();
+                    part = part.materialize_file_origin();
                 }
             }
-            result.members = result.merge_members(&part);
+            result.members = result.merge_members(&part, union);
             if result.members.is_some() {
                 Self::merge_nullability(&mut result.opaque_members, part.opaque_members);
             } else {
@@ -278,12 +293,42 @@ impl Provenance {
             }
             result.inferred |= part.inferred;
         }
+        // Resolving a member origin can add paths that were absent on both containers.
+        if let Some(members) = &result.members {
+            for field in members.values() {
+                for (path, steps) in &field.paths {
+                    result
+                        .paths
+                        .entry(path.clone())
+                        .or_default()
+                        .extend(steps.iter().cloned());
+                }
+            }
+        }
         result
+    }
+
+    pub fn merge_union(sources: Vec<Self>) -> Self {
+        Self::merge_value_choices(sources, true)
     }
 
     // A value chosen from several inputs can take its length from any choice.
     pub fn merge_choices(parts: impl IntoIterator<Item = Self>) -> Self {
-        let mut parts: Vec<_> = parts.into_iter().collect();
+        Self::merge_value_choices(parts.into_iter().collect(), false)
+    }
+
+    fn merge_value_choices(mut parts: Vec<Self>, union: bool) -> Self {
+        if union
+            && parts.first().is_some_and(|first| {
+                parts
+                    .iter()
+                    .any(|part| part.file_origin != first.file_origin)
+            })
+        {
+            for part in &mut parts {
+                *part = std::mem::take(part).materialize_file_origin();
+            }
+        }
         let length = Self::combine_list_length(&parts);
         let outer_nulls = parts
             .iter()
@@ -300,7 +345,7 @@ impl Provenance {
             }
         }
         let outer_non_null = !parts.is_empty() && parts.iter().all(|part| part.outer_non_null);
-        let mut value = Self::merge(parts).with_list_length(length);
+        let mut value = Self::merge_values(parts, union).with_list_length(length);
         value.outer_non_null = outer_non_null;
         value.outer_nulls = outer_nulls.map(Rc::new);
         value
@@ -343,7 +388,7 @@ impl Provenance {
         }
     }
 
-    fn merge_members(&self, other: &Self) -> Option<Rc<Columns>> {
+    fn merge_members(&self, other: &Self, union: bool) -> Option<Rc<Columns>> {
         let (left, right) = match (&self.members, &other.members) {
             (Some(left), Some(right)) => (left, right),
             (None, _) if self.is_empty() => return other.members.clone(),
@@ -361,10 +406,13 @@ impl Provenance {
             names
                 .into_iter()
                 .map(|name| {
-                    let value = Self::merge_choices([
-                        self.member_choice(left, name),
-                        other.member_choice(right, name),
-                    ]);
+                    let value = Self::merge_value_choices(
+                        vec![
+                            self.member_choice(left, name),
+                            other.member_choice(right, name),
+                        ],
+                        union,
+                    );
                     (name.clone(), value)
                 })
                 .collect(),
@@ -552,7 +600,7 @@ impl Provenance {
     }
 
     pub fn with_control(mut self, control: &Self) -> Self {
-        if control.is_empty() && control.file_origin.is_none() {
+        if control.is_empty() && control.file_origin == FileOrigin::None {
             return self;
         }
         let members = self.members.take();
@@ -572,8 +620,11 @@ impl Provenance {
         });
         value.opaque_members =
             opaque_members.map(|fallback| Rc::new(fallback.as_ref().clone().with_control(control)));
-        value.outer_nulls = outer_nulls
-            .map(|nulls| Rc::new(Self::merge([nulls.as_ref().clone(), control.clone()])));
+        value.outer_nulls = if outer_non_null {
+            outer_nulls
+        } else {
+            outer_nulls.map(|nulls| Rc::new(Self::merge([nulls.as_ref().clone(), control.clone()])))
+        };
         value.with_list_length(
             length.map(|length| Self::merge([length.as_ref().clone(), control.clone()])),
         )
@@ -588,7 +639,7 @@ impl Provenance {
     ) -> Self {
         self.members = None;
         self.opaque_members = None;
-        if let Some(origin) = &mut self.file_origin {
+        if let FileOrigin::Single(origin) = &mut self.file_origin {
             Rc::make_mut(origin).transforms.push(Transformation {
                 r#type: kind,
                 subtype: subtype.clone(),
