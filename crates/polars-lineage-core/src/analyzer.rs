@@ -209,6 +209,14 @@ impl RowSources {
         }
     }
 
+    fn clear_height(&mut self) {
+        self.presence = Provenance::default();
+        self.multiplicity = Provenance::default();
+        for rows in self.column_rows.values_mut() {
+            Rc::make_mut(rows).clear_height();
+        }
+    }
+
     fn is_opposite_cartesian_side(&self, node: NodeId, right: bool) -> bool {
         self.cartesian_sides.contains(&(node, !right))
             && !self.cartesian_sides.contains(&(node, right))
@@ -896,20 +904,28 @@ impl Analyzer<'_> {
                     }
                 };
                 let mut sibling_height = None;
+                let mut fixed_height = false;
+                let mut anchors_frame = false;
                 if matches!(node, Select { .. }) {
                     let height =
                         expressions.projection_height(exprs.iter().map(|expr| expr.expr))?;
-                    value
-                        .dataset_lineage
-                        .extend(height.effects.all().dependencies());
+                    fixed_height =
+                        expressions.select_has_fixed_height(exprs.iter().map(|expr| expr.expr))?;
                     value.rows = height.rows(&upstream.rows);
-                    sibling_height = height.sibling_height();
+                    if fixed_height {
+                        value.rows.clear_height();
+                    } else {
+                        value
+                            .dataset_lineage
+                            .extend(height.effects.all().dependencies());
+                        sibling_height = height.sibling_height();
+                    }
                     if !height.effects.ordering.is_empty() {
                         value.rows.record_position_order(id);
                     }
-                    // A frame-height operand fixes the row sequence. A singleton
-                    // can still broadcast, so height controls are retained above.
-                    let mut anchors_frame = height.preserves_input_height();
+                    // A frame-height operand anchors alignment, even when a
+                    // fixed-length sibling determines the output height.
+                    anchors_frame = height.preserves_input_height();
                     if !anchors_frame {
                         for expr in exprs {
                             if expressions
@@ -947,9 +963,19 @@ impl Analyzer<'_> {
                         }
                         if let Some(mut rows) = expressions.projected_rows(expr.expr)? {
                             // All projected columns share the height of the Select.
-                            if let Some((presence, multiplicity)) = &sibling_height {
-                                rows.add_presence(presence.clone());
-                                rows.add_multiplicity(multiplicity.clone());
+                            if fixed_height {
+                                rows.clear_height();
+                            } else {
+                                if let Some((presence, multiplicity)) = &sibling_height {
+                                    rows.add_presence(presence.clone());
+                                    rows.add_multiplicity(multiplicity.clone());
+                                }
+                                if anchors_frame
+                                    && !expressions.projection_height([expr.expr])?.inherits_input
+                                {
+                                    rows.add_presence(upstream.rows.presence.clone());
+                                    rows.add_multiplicity(upstream.rows.multiplicity.clone());
+                                }
                             }
                             value
                                 .rows
@@ -1054,7 +1080,7 @@ impl Analyzer<'_> {
                         .map(|(_, value)| value.clone().into_list_value().without_row_order()),
                 );
                 let mut agg_values = expressions.named(aggs)?;
-                if *kind == GroupKind::Keys && !key_scopes.is_empty() {
+                if !key_scopes.is_empty() {
                     for (agg, (_, value)) in aggs.iter().zip(&mut agg_values) {
                         let inputs = expressions.group_inputs(agg.expr, &upstream.rows)?;
                         if let Some(alignment) = inputs.alignment(&key_scopes) {

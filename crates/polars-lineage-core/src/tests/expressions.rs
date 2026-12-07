@@ -5436,6 +5436,12 @@ fn literal_list_bodies_distinguish_broadcasts_from_fixed_outer_height() {
                 name: "len".into(),
                 args: vec![14],
             },
+            ExprNode::Function {
+                name: "repeat".into(),
+                args: vec![1, 8],
+                height: FunctionHeight::Generating,
+                options: None,
+            },
         ],
     );
     for (body, expected) in [
@@ -5443,7 +5449,8 @@ fn literal_list_bodies_distinguish_broadcasts_from_fixed_outer_height() {
         (7, &["*"][..]),
         (6, &["*", "x"][..]),
         (9, &["*"][..]),
-        (11, &["*", "x"][..]),
+        (11, &["*"][..]),
+        (16, &["*"][..]),
         (12, &["*"][..]),
     ] {
         graph.exprs.insert(10, list_agg(0, body));
@@ -5453,7 +5460,10 @@ fn literal_list_bodies_distinguish_broadcasts_from_fixed_outer_height() {
         unreachable!()
     };
     exprs[0].expr = 15;
-    assert_output_fields(&graph, &["*", "x"]);
+    for body in [11, 12, 16] {
+        graph.exprs.insert(10, list_agg(0, body));
+        assert_output_fields(&graph, &["*", "x"]);
+    }
 }
 
 fn assert_output_fields(graph: &PlanGraph, expected: &[&str]) {
@@ -5558,6 +5568,60 @@ fn group_reductions_only_observe_order_that_pairs_payloads_with_keys() {
         assert_output_fields(&graph, expected);
     }
 
+    for kind in [GroupKind::Dynamic, GroupKind::Rolling] {
+        let PlanNode::GroupBy { kind: current, .. } = graph.nodes.get_mut(&3).unwrap() else {
+            unreachable!()
+        };
+        *current = kind;
+        for (input_node, payload) in [(0, 5), (1, 7)] {
+            let PlanNode::HStack { input, exprs, .. } = graph.nodes.get_mut(&2).unwrap() else {
+                unreachable!()
+            };
+            *input = input_node;
+            *exprs = vec![named("z", payload), named("key", 1)];
+            graph.exprs.insert(8, agg("sum", 3));
+            assert_output_fields(&graph, &["g", "w", "x"]);
+        }
+    }
+
+    let PlanNode::GroupBy { kind, .. } = graph.nodes.get_mut(&3).unwrap() else {
+        unreachable!()
+    };
+    *kind = GroupKind::Keys;
+    let PlanNode::HStack { input, exprs, .. } = graph.nodes.get_mut(&2).unwrap() else {
+        unreachable!()
+    };
+    *input = 0;
+    *exprs = vec![named("z", 5), named("key", 1)];
+    graph.exprs.insert(
+        16,
+        ExprNode::Cast {
+            expr: 0,
+            dtype: "Float64".into(),
+            options: Some(0),
+        },
+    );
+    for (name, receiver, expected) in [
+        ("sum", 0, &["x"][..]),
+        ("first", 0, &["g", "w", "x"][..]),
+        ("sum", 16, &["g", "w", "x"][..]),
+    ] {
+        graph.exprs.insert(
+            17,
+            ExprNode::SortBy {
+                expr: receiver,
+                by: vec![3],
+                stable: None,
+            },
+        );
+        graph.exprs.insert(8, agg(name, 17));
+        assert_output_fields(&graph, expected);
+    }
+
+    let PlanNode::HStack { input, .. } = graph.nodes.get_mut(&2).unwrap() else {
+        unreachable!()
+    };
+    *input = 1;
     graph.nodes.insert(
         4,
         PlanNode::MapFunction {
@@ -5577,5 +5641,187 @@ fn group_reductions_only_observe_order_that_pairs_payloads_with_keys() {
     for expr in [15, 10, 9] {
         graph.exprs.insert(8, agg("null_count", expr));
         assert_output_fields(&graph, &[]);
+    }
+
+    graph.nodes.insert(
+        3,
+        PlanNode::Select {
+            input: 4,
+            exprs: vec![named("out", 18)],
+            schema: schema(&["out"]),
+        },
+    );
+    graph.exprs.insert(
+        18,
+        ExprNode::Window {
+            function: 8,
+            partition_by: vec![1, 15],
+            order_by: vec![],
+            order_options: None,
+            explode_mapping: false,
+            join_mapping: false,
+            rolling: false,
+        },
+    );
+    for (name, arg, expected) in [
+        ("null_count", 15, &[][..]),
+        ("BooleanFunction.HasNulls", 15, &[][..]),
+        ("sum", 11, &[][..]),
+        ("null_count", 0, &["*", "g", "w", "x"][..]),
+    ] {
+        graph.exprs.insert(8, agg(name, arg));
+        assert_output_fields(&graph, expected);
+    }
+}
+
+#[test]
+fn select_height_broadcasts_singletons_and_is_fixed_by_non_singletons() {
+    let range = |end| ExprNode::Function {
+        name: "RangeFunction.IntRange".into(),
+        args: vec![3, end],
+        height: FunctionHeight::Generating,
+        options: Some("1".into()),
+    };
+    let scalar = |value: i64| ExprNode::Literal {
+        value: value.to_string(),
+        dtype: "Int64".into(),
+        is_series: false,
+        non_null: true,
+    };
+    let cols = ["x", "keep", "n"];
+    let mut graph = plan(
+        [
+            memory(0, &cols),
+            PlanNode::Filter {
+                input: 0,
+                predicate: named("keep", 1),
+                schema: schema(&cols),
+            },
+            PlanNode::Select {
+                input: 1,
+                exprs: vec![],
+                schema: schema(&["v", "r"]),
+            },
+            PlanNode::Select {
+                input: 2,
+                exprs: vec![],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("keep"),
+            col("n"),
+            scalar(0),
+            scalar(1),
+            scalar(3),
+            range(4),
+            range(5),
+            range(3),
+            ExprNode::Literal {
+                value: "[1, 2, 3]".into(),
+                dtype: "Int64".into(),
+                is_series: true,
+                non_null: true,
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![2],
+            },
+            ExprNode::Function {
+                name: "repeat".into(),
+                args: vec![3, 10],
+                height: FunctionHeight::Generating,
+                options: None,
+            },
+            col("v"),
+            ExprNode::Agg {
+                name: "len".into(),
+                args: vec![12],
+            },
+            ExprNode::Len,
+        ],
+    );
+    for (v, r, expected) in [
+        (6, 0, &["*", "keep"][..]),
+        (6, 11, &["keep", "n"][..]),
+        (0, 11, &["*", "keep", "n"][..]),
+        (7, 11, &[][..]),
+        (8, 11, &[][..]),
+        (9, 11, &[][..]),
+        (9, 0, &[][..]),
+        (4, 5, &[][..]),
+    ] {
+        let PlanNode::Select { exprs, .. } = graph.nodes.get_mut(&2).unwrap() else {
+            unreachable!()
+        };
+        *exprs = vec![named("v", v), named("r", r)];
+        for count in [13, 14] {
+            let PlanNode::Select { exprs, .. } = graph.nodes.get_mut(&3).unwrap() else {
+                unreachable!()
+            };
+            *exprs = vec![named("out", count)];
+            assert_output_fields(&graph, expected);
+        }
+    }
+}
+
+#[test]
+fn fixed_height_window_count_still_reads_partition_keys() {
+    let window = |function, key| ExprNode::Window {
+        function,
+        partition_by: vec![key],
+        order_by: vec![],
+        order_options: None,
+        explode_mapping: false,
+        join_mapping: false,
+        rolling: false,
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["n"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("g", 2), named("fixed", 1)],
+                schema: schema(&["g", "fixed"]),
+            },
+            PlanNode::Select {
+                input: 1,
+                exprs: vec![named("out", 5)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("n"),
+            ExprNode::Literal {
+                value: "[1, 2, 3, 4]".into(),
+                dtype: "Int64".into(),
+                is_series: true,
+                non_null: true,
+            },
+            ExprNode::BinaryExpr {
+                left: 1,
+                op: "Operator.Modulus".into(),
+                right: 6,
+            },
+            col("g"),
+            ExprNode::Len,
+            window(4, 3),
+            ExprNode::Agg {
+                name: "max".into(),
+                args: vec![0],
+            },
+            literal(),
+            ExprNode::Agg {
+                name: "len".into(),
+                args: vec![3],
+            },
+        ],
+    );
+    for count in [4, 8] {
+        for (key, expected) in [(3, &["n"][..]), (7, &[][..])] {
+            graph.exprs.insert(5, window(count, key));
+            assert_output_fields(&graph, expected);
+        }
     }
 }

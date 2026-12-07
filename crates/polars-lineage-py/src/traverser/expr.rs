@@ -1444,7 +1444,7 @@ fn recover_builtin(
         };
 
         match (namespace, method, arguments) {
-            ("", "int_range", arguments) => {
+            ("", "int_range" | "repeat", arguments) => {
                 let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
                 let [end] = parts.as_slice() else {
                     return None;
@@ -1453,7 +1453,11 @@ fn recover_builtin(
                     return None;
                 }
                 ExprNode::Function {
-                    name: "RangeFunction.IntRange".into(),
+                    name: if method == "int_range" {
+                        "RangeFunction.IntRange".into()
+                    } else {
+                        method.into()
+                    },
                     args: vec![expr, recover_builtin(end, scope, nodes, depth + 1, false)?],
                     height: FunctionHeight::Generating,
                     options: None,
