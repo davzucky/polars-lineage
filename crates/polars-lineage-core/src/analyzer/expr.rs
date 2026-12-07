@@ -99,8 +99,10 @@ type ScopedExpr = (ExprId, bool);
 #[derive(Clone)]
 struct ListElement {
     value: Provenance,
-    exact: Vec<BTreeSet<ExactDtype>>,
+    exact: ExactDtypes,
 }
+
+type ExactDtypes = Vec<BTreeSet<ExactDtype>>;
 
 struct WindowBody {
     height: ProjectionHeight,
@@ -154,6 +156,7 @@ enum ExactDtype {
     Integer,
     Summable,
     Ordered,
+    ScalarOrder,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -191,6 +194,7 @@ pub(super) struct Expressions<'a> {
     nonempty_group: bool,
     window_heights: BTreeMap<ScopedExpr, ProjectionHeight>,
     window_rows: BTreeMap<ScopedExpr, Rc<RowSources>>,
+    list_agg_dtypes: BTreeMap<ScopedExpr, ExactDtypes>,
     struct_rows: BTreeMap<ScopedExpr, StructRows>,
     distinct_rows: BTreeMap<ScopedExpr, (Provenance, bool)>,
     memo: BTreeMap<ScopedExpr, Rc<Provenance>>,
@@ -240,6 +244,7 @@ impl<'a> Expressions<'a> {
             nonempty_group: false,
             window_heights: BTreeMap::new(),
             window_rows: BTreeMap::new(),
+            list_agg_dtypes: BTreeMap::new(),
             struct_rows: BTreeMap::new(),
             distinct_rows: BTreeMap::new(),
             memo: BTreeMap::new(),
@@ -561,11 +566,18 @@ impl<'a> Expressions<'a> {
             } else if let Some((parent, remaining, expr, function)) = parents.pop() {
                 let inner = std::mem::replace(self, parent);
                 if let ExprNode::ListAgg { input, .. } = *self.expression(expr)? {
-                    let value = inner.list_agg_result(function, self.get(input))?;
-                    self.memo
-                        .insert((expr, self.nonempty_group), Rc::new(value));
+                    let (value, collects) = inner.list_agg_result(function, self.get(input))?;
+                    let key = (expr, self.nonempty_group);
+                    let mut exact = inner.exact_dtypes(function, 0);
+                    if collects && !exact.is_empty() {
+                        exact.insert(0, BTreeSet::from([ExactDtype::Ordered]));
+                    }
+                    self.list_agg_dtypes.insert(key, exact);
+                    self.memo.insert(key, Rc::new(value));
                 } else {
-                    self.record_value(expr, Some(inner.window_body(function, true)?))?;
+                    let body = inner.window_body(function, true)?;
+                    self.list_agg_dtypes.extend(inner.list_agg_dtypes);
+                    self.record_value(expr, Some(body))?;
                 }
                 active_scopes.remove(&expr);
                 order = remaining;
@@ -588,19 +600,7 @@ impl<'a> Expressions<'a> {
     }
 
     fn list_agg_scope(&self, id: ExprId, input: ExprId) -> (RowSources, Option<ListElement>) {
-        let mut exact = Vec::new();
-        let mut depth = 1;
-        while self.has_exact_dtype(input, depth, ExactDtype::Ordered) {
-            let mut kinds = BTreeSet::from([ExactDtype::Ordered]);
-            for kind in [ExactDtype::Integer, ExactDtype::Summable] {
-                if self.has_exact_dtype(input, depth, kind) {
-                    kinds.insert(kind);
-                }
-            }
-            exact.push(kinds);
-            depth += 1;
-        }
-
+        let exact = self.exact_dtypes(input, 1);
         let mut value = self.get(input);
         let length = value.list_length().observe_nulls().without_row_order();
         let ordering = if value.list_order.is_empty() {
@@ -632,10 +632,11 @@ impl<'a> Expressions<'a> {
         &self,
         function: ExprId,
         receiver: Provenance,
-    ) -> Result<Provenance, LineageError> {
+    ) -> Result<(Provenance, bool), LineageError> {
         let height = self.projection_height([function])?;
         let mut value = self.get(function);
-        if !height.is_fixed() || height.has_series_literal {
+        let collects = !height.is_fixed() || height.has_series_literal;
+        if collects {
             let rows = height.operand_rows(&self.row_sources);
             let order = Provenance::merge(
                 std::iter::once(rows.ordering.clone())
@@ -644,19 +645,39 @@ impl<'a> Expressions<'a> {
             value.list_order.insert(0, Rc::new(order));
             value = value.with_list_length(Some(rows.all()));
         }
-        let nulls = receiver.outer_null_sources().without_row_order();
+        let mut nulls = receiver.outer_null_sources().without_row_order();
+        if matches!(self.unaliased(function)?, ExprNode::Len) {
+            nulls = nulls.direct(Aggregation, "len", true);
+        } else {
+            let length = self
+                .row_sources
+                .all()
+                .indirect(None, "list aggregation input length");
+            value = value.with_control(&length);
+        }
         value.outer_non_null &= receiver.outer_non_null;
         value = value.with_control(&nulls);
         value.row_order = receiver.row_order;
-        Ok(value)
+        Ok((value, collects))
     }
 
     fn window_body(&self, function: ExprId, ordered: bool) -> Result<WindowBody, LineageError> {
         let height = self.projection_height([function])?;
+        let ordered_rows = if ordered {
+            let mut rows = height.operand_rows(&self.row_sources);
+            if !height.preserves_input_height() && !self.frame_order_independent(&[function])? {
+                // Distinct values and other variable-height results can
+                // still emit elements in the input's order.
+                rows.add_ordering(self.row_sources.ordering.clone());
+            }
+            Some(rows)
+        } else {
+            None
+        };
         Ok(WindowBody {
             uses_order: height.order_sensitive || self.uses_row_order(function)?,
             has_known_permutation: self.window_body_has_known_permutation(function)?,
-            ordered_rows: ordered.then(|| height.operand_rows(&self.row_sources)),
+            ordered_rows,
             height,
             value: self.get(function),
         })
@@ -686,7 +707,27 @@ impl<'a> Expressions<'a> {
                     height.inherits_input = true;
                     height.uses_frame_rows = true;
                 }
-                ListAgg { input, .. } => pending.push(*input),
+                ListAgg { input, function } => {
+                    pending.push(*input);
+                    if matches!(
+                        self.unaliased(*function)?,
+                        Literal {
+                            is_series: false,
+                            ..
+                        }
+                    ) {
+                        // Polars broadcasts a scalar literal over the elements
+                        // of all lists and returns the resulting flat series.
+                        height.may_drop_rows = true;
+                        presence.push(
+                            self.get(*input)
+                                .list_length()
+                                .observe_nulls()
+                                .without_row_order()
+                                .indirect(None, "literal list aggregation row count"),
+                        );
+                    }
+                }
                 Column(name) => {
                     height.inherits_input = true;
                     if let Some(scope) = self.row_sources.column_rows.get(name) {
@@ -1015,6 +1056,25 @@ impl<'a> Expressions<'a> {
         }
     }
 
+    fn exact_dtypes(&self, id: ExprId, start: usize) -> ExactDtypes {
+        (start..)
+            .take_while(|&depth| self.has_exact_dtype(id, depth, ExactDtype::Ordered))
+            .map(|depth| {
+                [
+                    ExactDtype::Ordered,
+                    ExactDtype::Integer,
+                    ExactDtype::Summable,
+                    ExactDtype::ScalarOrder,
+                ]
+                .into_iter()
+                .filter(|&kind| {
+                    kind == ExactDtype::Ordered || self.has_exact_dtype(id, depth, kind)
+                })
+                .collect()
+            })
+            .collect()
+    }
+
     fn has_exact_dtype(&self, id: ExprId, depth: usize, kind: ExactDtype) -> bool {
         use ExprNode::*;
 
@@ -1033,8 +1093,12 @@ impl<'a> Expressions<'a> {
                             .get(depth)
                             .is_some_and(|kinds| kinds.contains(&kind))
                     }) => {}
-                Some(ListAgg { function, .. })
-                    if depth == 0 && matches!(self.arena.get(function), Some(Len)) => {}
+                Some(ListAgg { .. })
+                    if self
+                        .list_agg_dtypes
+                        .get(&(id, grouped))
+                        .and_then(|exact| exact.get(depth))
+                        .is_some_and(|kinds| kinds.contains(&kind)) => {}
                 Some(Column(name)) => {
                     if !self.schema.iter().any(|field| {
                         field.name == *name && field_has_exact_dtype(field, depth, kind)
@@ -1052,6 +1116,9 @@ impl<'a> Expressions<'a> {
                     | SortBy { expr, .. }
                     | Filter { input: expr, .. },
                 ) => pending.push(child(*expr, depth, kind)),
+                Some(Slice { input, .. } | Gather { expr: input, .. }) => {
+                    pending.push(child(*input, depth, kind));
+                }
                 Some(ConcatList { args, length_args })
                     if depth > 0 || kind == ExactDtype::Ordered =>
                 {
@@ -1140,6 +1207,9 @@ impl<'a> Expressions<'a> {
                             (args[0], depth, kind)
                         }
                         _ if list_preserves_element_order_dependency(name) => {
+                            (args[0], depth, kind)
+                        }
+                        _ if matches!(name.as_str(), "drop_nulls" | "drop_nans") => {
                             (args[0], depth, kind)
                         }
                         _ if matches!(name.as_str(), "fill_null" | "coalesce") => {
@@ -1777,7 +1847,14 @@ impl<'a> Expressions<'a> {
                 value.outer_non_null = *non_null;
                 value
             }
-            ExprNode::Len => self.row_sources.all().with_non_null_outer(),
+            ExprNode::Len => {
+                let count = self.row_sources.all().with_non_null_outer();
+                if self.element.is_some() {
+                    count.direct(Aggregation, "len", true)
+                } else {
+                    count
+                }
+            }
             ExprNode::Alias { expr, .. } => {
                 return Ok(Rc::clone(&self.memo[&(*expr, self.nonempty_group)]));
             }
@@ -1863,11 +1940,12 @@ impl<'a> Expressions<'a> {
             } => match (name.as_str(), args.as_slice()) {
                 ("ListFunction.Length" | "ArrayFunction.Length", [expr]) => {
                     let receiver = self.get(*expr);
-                    let mut length =
-                        receiver
-                            .list_length()
-                            .observe_nulls()
-                            .direct(Transformation, name, false);
+                    let mut length = receiver.list_length().observe_nulls();
+                    length = if name == "ListFunction.Length" {
+                        length.direct(Aggregation, name, true)
+                    } else {
+                        length.direct(Transformation, name, false)
+                    };
                     length.outer_non_null = receiver.outer_non_null;
                     length.outer_nulls = Some(Rc::new(receiver.outer_null_sources()));
                     length
@@ -2456,7 +2534,19 @@ impl<'a> Expressions<'a> {
                         ),
                     );
                     scope.epochs.insert(epoch, positional_order);
-                    scope.add_ordering(order.clone());
+                    if by.is_empty()
+                        && self.has_exact_dtype(*expr, 0, ExactDtype::ScalarOrder)
+                        && scope
+                            .epochs
+                            .keys()
+                            .any(|epoch| matches!(epoch, OrderEpoch::ScopedInput(..)))
+                    {
+                        // Equal scalar values have the same representation.
+                        // Keep the input epochs for pairing with unsorted rows.
+                        scope.ordering = order.clone();
+                    } else {
+                        scope.add_ordering(order.clone());
+                    }
                     rows = Some(Rc::new(scope));
                     if !by.is_empty() {
                         if let Some(mask) = &mut values.outer_nulls {
@@ -2540,7 +2630,12 @@ impl<'a> Expressions<'a> {
                 description,
                 referenced_columns,
             } => {
-                let inputs = self.opaque_inputs(referenced_columns)?;
+                let mut inputs = self.opaque_inputs(referenced_columns)?;
+                if let Some(element) = &self.element {
+                    // A recovered list expression can reference its anonymous
+                    // element as well as any named inputs.
+                    inputs = Provenance::merge([inputs, element.value.clone().into_list_value()]);
+                }
                 // A batch can observe rows contributed by a source even when
                 // every column from that source has been projected away.
                 let controls = self.row_sources.all().without_covered_row_counts(&inputs);
@@ -2696,6 +2791,7 @@ fn is_comparison(op: &str) -> bool {
 }
 
 fn is_exact_function_output(name: &str, options: Option<&str>, kind: ExactDtype) -> bool {
+    let ordered = matches!(kind, ExactDtype::Ordered | ExactDtype::ScalarOrder);
     if let Some(operation) = name.strip_prefix("StringFunction.") {
         return matches!(
             operation,
@@ -2707,7 +2803,8 @@ fn is_exact_function_output(name: &str, options: Option<&str>, kind: ExactDtype)
                 | "LenChars"
                 | "CountMatches"
                 | "Find"
-        ) || (kind == ExactDtype::Ordered
+                | "ToInteger"
+        ) || (ordered
             && matches!(
                 operation,
                 "Uppercase"
@@ -2728,6 +2825,16 @@ fn is_exact_function_output(name: &str, options: Option<&str>, kind: ExactDtype)
                     | "ZFill"
                     | "Reverse"
                     | "Extract"
+                    | "Strptime"
+                    | "ToDecimal"
+                    | "HexEncode"
+                    | "Base64Encode"
+                    | "HexDecode"
+                    | "Base64Decode"
+                    | "EscapeRegex"
+                    | "Normalize"
+                    | "FromCodePoint"
+                    | "JsonPathMatch"
             ));
     }
     if let Some(operation) = name.strip_prefix("TemporalFunction.") {
@@ -2747,10 +2854,29 @@ fn is_exact_function_output(name: &str, options: Option<&str>, kind: ExactDtype)
                 | "IsoYear"
                 | "Week"
                 | "Quarter"
+                | "Century"
+                | "Millennium"
+                | "DaysInMonth"
                 | "TimeStamp"
                 | "IsLeapYear"
-        ) || (kind == ExactDtype::Ordered
-            && matches!(operation, "Date" | "Time" | "Datetime"))
+        ) || (ordered
+            && matches!(
+                operation,
+                "Date"
+                    | "Time"
+                    | "Datetime"
+                    | "Combine"
+                    | "ConvertTimeZone"
+                    | "ReplaceTimeZone"
+                    | "CastTimeUnit"
+                    | "MonthStart"
+                    | "MonthEnd"
+                    | "OffsetBy"
+                    | "Round"
+                    | "Truncate"
+                    | "ToString"
+            ))
+            || (kind != ExactDtype::Integer && matches!(operation, "BaseUtcOffset" | "DSTOffset"))
             || (matches!(
                 operation,
                 "TotalDays"
@@ -2763,8 +2889,22 @@ fn is_exact_function_output(name: &str, options: Option<&str>, kind: ExactDtype)
             ) && options.is_some_and(|options| options.ends_with(", False)")));
     }
     if let Some(operation) = name.strip_prefix("bin.") {
-        return matches!(operation, "contains" | "starts_with" | "ends_with" | "size")
-            || (kind == ExactDtype::Ordered && operation == "decode");
+        return matches!(
+            operation,
+            "contains" | "starts_with" | "ends_with" | "size" | "size_bytes" | "find" | "get"
+        ) || (ordered
+            && matches!(
+                operation,
+                "decode"
+                    | "encode"
+                    | "hex_decode"
+                    | "hex_encode"
+                    | "base64_decode"
+                    | "base64_encode"
+                    | "slice"
+                    | "head"
+                    | "tail"
+            ));
     }
     matches!(
         name,
@@ -2860,14 +3000,14 @@ fn dtype_is_exact(mut dtype: &str, mut depth: usize, kind: ExactDtype) -> bool {
     ) {
         return true;
     }
-    if kind != ExactDtype::Ordered {
+    if !matches!(kind, ExactDtype::Ordered | ExactDtype::ScalarOrder) {
         return kind == ExactDtype::Summable && dtype.split('(').next() == Some("Duration");
     }
     if let Some(fields) = dtype
         .strip_prefix("Struct({")
         .and_then(|s| s.strip_suffix("})"))
     {
-        return struct_dtype_is_exact(fields);
+        return kind == ExactDtype::Ordered && struct_dtype_is_exact(fields);
     }
     matches!(
         dtype.split('(').next().unwrap_or(dtype),

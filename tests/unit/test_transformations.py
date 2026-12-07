@@ -5457,8 +5457,9 @@ def test_window_order_key_on_independently_sorted_branch(
     assert _round20_refs(paired, validate_event) == {"A.g", "A.x", "B.w", "B.s"}
     first = frame.select(out=x.first().over("g", order_by="w", mapping_strategy=mapping))
     assert _round20_refs(first, validate_event) == {"A.g", "A.x", "B.w", "B.s"}
-    invariant = frame.select(out=x.sort().min().over("g", order_by="w", mapping_strategy=mapping))
-    assert _round20_refs(invariant, validate_event) == {"A.g", "A.x"}
+    for body in (x.sort().min(), x.sort().first()):
+        invariant = frame.select(out=body.over("g", order_by="w", mapping_strategy=mapping))
+        assert _round20_refs(invariant, validate_event) == {"A.g", "A.x"}
 
 
 @pytest.mark.parametrize("mapping", ["group_to_rows", "join", "explode"])
@@ -5673,3 +5674,185 @@ def test_exact_quantiles_medians_and_duration_sums_ignore_input_order(
         assert _round20_refs(query, validate_event) == refs
     float_query = frame.with_columns(x=x.cast(pl.Float64)).select(out=items.list.median())
     assert _round20_refs(float_query, validate_event) == {"A.*", "A.g", "A.w", "A.x"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_join_window_orders_elements_after_height_changes(
+    reverse: bool, validate_event: Any
+) -> None:
+    x = pl.col("x")
+    left = _round20_source("A", x=[3, 1, 3], g=[0] * 3)
+    right = _round20_source("B", w=[0, 1, 2], s=[1, 0, 2] if reverse else [0, 1, 2]).sort("s")
+    frame = pl.concat([left, right], how="horizontal")
+    for body, first, keeps_order in [
+        (x.unique(maintain_order=True), 1 if reverse else 3, True),
+        (x.unique(maintain_order=False), 1 if reverse else 3, True),
+        (x.unique_counts(), 1 if reverse else 2, True),
+        (x.drop_nulls(), 1 if reverse else 3, True),
+        (x.filter(x > 0), 1 if reverse else 3, True),
+        (x.slice(0, 2), 1 if reverse else 3, True),
+        (x.head(2), 1 if reverse else 3, True),
+        (x.tail(2), 3 if reverse else 1, True),
+        (x.reverse(), 3, True),
+        (x.shift(1, fill_value=0), 0, True),
+        (x.cum_sum(), 1 if reverse else 3, True),
+        (x + 1, 2 if reverse else 4, True),
+        (x.sort(), 1, False),
+    ]:
+        items = body.over("g", order_by="w", mapping_strategy="join")
+        query = frame.select(out=items.list.first())
+        assert query.collect()["out"].to_list() == [first] * 3, body
+        refs = _round20_refs(query, validate_event)
+        assert {"A.x", "A.g"} <= refs
+        assert refs & {"B.w", "B.s"} == ({"B.w", "B.s"} if keeps_order else set()), body
+
+
+@pytest.mark.parametrize("projected", [False, True])
+def test_joined_list_literal_aggregation_counts_elements(
+    projected: bool, validate_event: Any
+) -> None:
+    for groups, sizes in [([0, 0, 0], [3, 3, 3]), ([0, 1, 2], [1, 1, 1])]:
+        frame = _round20_source("A", x=[1, 2, 3], g=groups)
+        items = pl.col("x").over("g", mapping_strategy="join")
+        if projected:
+            frame, items = frame.select(items=items), pl.col("items")
+        literal = items.list.agg(pl.lit(1))
+        for query in [
+            frame.select(out=literal.sum()),
+            frame.select(v=literal).select(out=pl.len()),
+        ]:
+            assert query.collect(optimizations=pl.QueryOptFlags.none()).item() == sum(sizes)
+            assert _round20_refs(query, validate_event) == {"A.*", "A.g"}
+        for operation in (literal.list.len(), literal.list.sum()):
+            with pytest.raises(pl.exceptions.InvalidOperationError):
+                frame.select(out=operation).collect()
+        size = frame.select(out=items.list.agg(pl.len()))
+        assert size.collect()["out"].to_list() == sizes
+        assert _round20_refs(size, validate_event) == {"A.*", "A.g"}
+
+
+@pytest.mark.parametrize("projected", [False, True])
+def test_list_aggregation_recovers_both_slice_bounds(projected: bool, validate_event: Any) -> None:
+    e = pl.element()
+    for values, w, arg_max in [
+        ([3, 2, 1], [0, 1, 2], 0),
+        ([3, 2, 1], [2, 1, 0], 2),
+        ([1, 2, 3], [0, 1, 2], 2),
+    ]:
+        frame = _round20_source("A", x=values, g=[0] * 3, w=w)
+        items = pl.col("x").over("g", order_by="w", mapping_strategy="join")
+        if projected:
+            frame, items = frame.select(items=items), pl.col("items")
+        for body, expected in [
+            (e.slice(0, e.arg_max()).len(), arg_max),
+            (e.slice(e.arg_max(), 3).len(), 3 - arg_max),
+            (e.slice(0, e.reverse().arg_max()).len(), 2 - arg_max),
+            (e.shift(e.arg_max()).first(), values[w.index(0)] if arg_max == 0 else None),
+        ]:
+            query = frame.select(out=items.list.agg(body))
+            assert query.collect()["out"].to_list() == [expected] * 3
+            assert _round20_refs(query, validate_event) == {"A.*", "A.g", "A.w", "A.x"}
+
+
+def test_list_length_is_a_masking_aggregation(validate_event: Any) -> None:
+    frame = _round20_source("A", x=[[1, 2], None])
+    x = pl.col("x")
+    for expr in (x.list.agg(pl.len()), x.list.len()):
+        query = frame.select(out=expr)
+        assert query.collect()["out"].to_list() == [2, None]
+        deps = _validated_facet(query, validate_event)["fields"]["out"]["inputFields"]
+        assert [(dep["name"], dep["field"]) for dep in deps] == [("A", "x")]
+        assert {
+            (step["type"], step["subtype"], step["masking"]) for step in deps[0]["transformations"]
+        } == {("DIRECT", "AGGREGATION", True)}
+
+
+@pytest.mark.parametrize(
+    ("values", "operand", "reduction", "value", "keeps_order"),
+    [
+        ([[4, 2, 3], [2, 1], [2]], pl.col("x").list.agg(pl.element().min()), "sum", 5, False),
+        (
+            [[4.0, 2.0, 3.0], [2.0, 1.0], [2.0]],
+            pl.col("x").list.agg(pl.element().min()),
+            "sum",
+            5.0,
+            True,
+        ),
+        ([[4, 2, 3], [2, 1], [2]], pl.col("x").list.agg(pl.element().mean()), "sum", 6.5, True),
+        (
+            [[True], [False, True], [False]],
+            pl.col("x").list.agg(pl.element().any()),
+            "sum",
+            2,
+            False,
+        ),
+        ([[4, 2, 3], [2, 1], [2]], pl.col("x").list.agg(pl.len()), "sum", 6, False),
+        (["3", "12", "9"], pl.col("x").str.to_integer(), "sum", 24, False),
+        (["3", "12", "9"], pl.col("x").str.to_integer(dtype=pl.UInt8), "sum", 24, False),
+        (["3.0", "12.0", "9.0"], pl.col("x").str.to_decimal(scale=1), "min", 3, False),
+        (
+            ["2026-12-07", "2026-12-08", "2026-12-09"],
+            pl.col("x").str.to_date("%Y-%m-%d"),
+            "min",
+            date(2026, 12, 7),
+            False,
+        ),
+        (
+            ["2026-12-07", "2026-12-08", "2026-12-09"],
+            pl.col("x").str.to_datetime("%Y-%m-%d"),
+            "min",
+            datetime(2026, 12, 7),
+            False,
+        ),
+        (["09:00", "12:00", "15:00"], pl.col("x").str.to_time("%H:%M"), "min", time(9), False),
+        ([date(2026, 1, 1)] * 3, pl.col("x").dt.days_in_month(), "sum", 93, False),
+        ([b"a", b"b", b"c"], pl.col("x").bin.size(), "sum", 3, False),
+    ],
+)
+def test_inline_list_aggregation_and_string_conversion_match_projected_types(
+    values: Any,
+    operand: pl.Expr,
+    reduction: str,
+    value: Any,
+    keeps_order: bool,
+    validate_event: Any,
+) -> None:
+    frame = _round20_source("A", x=values, g=[0] * 3, w=[1, 0, 2])
+    for scoped, expr in [(frame, operand), (frame.with_columns(v=operand), pl.col("v"))]:
+        query = scoped.select(out=getattr(expr, reduction)().over("g", order_by="w"))
+        assert query.collect()["out"].to_list() == [value] * 3
+        assert _round20_refs(query, validate_event) == (
+            {"A.g", "A.x", "A.w"} if keeps_order else {"A.g", "A.x"}
+        )
+
+
+@pytest.mark.parametrize("mapping", ["group_to_rows", "join"])
+def test_scalar_positional_window_after_self_sort(mapping: Any, validate_event: Any) -> None:
+    x = pl.col("x")
+    for w in ([0, 1, 2], [1, 0, 2]):
+        frame = _round20_source("A", x=[3, 1, 3], y=[0] * 3, g=[0] * 3, w=w)
+        sorted_x = x.sort()
+        for body, expected, extra in [
+            (sorted_x.first(), 1, set()),
+            (sorted_x.last(), 3, set()),
+            (sorted_x.get(0), 1, set()),
+            (sorted_x.slice(0, 1).first(), 1, set()),
+            (x.sort_by("y").first(), 3 if w[0] == 0 else 1, {"A.w", "A.y"}),
+            (x.sort_by("y", maintain_order=True).first(), 3 if w[0] == 0 else 1, {"A.w", "A.y"}),
+        ]:
+            query = frame.select(out=body.over("g", order_by="w", mapping_strategy=mapping))
+            assert query.collect()["out"].to_list() == [expected] * 3
+            assert _round20_refs(query, validate_event) == {"A.g", "A.x"} | extra
+        if mapping == "group_to_rows":
+            query = frame.select(out=sorted_x.over("g", order_by="w", mapping_strategy=mapping))
+            assert query.collect()["out"].to_list() == ([1, 3, 3] if w[0] == 0 else [3, 1, 3])
+            assert _round20_refs(query, validate_event) == {"A.g", "A.x", "A.w"}
+    signs = set()
+    for w in ([0, 1], [1, 0]):
+        frame = _round20_source("A", x=[-0.0, 0.0], g=[0, 0], w=w)
+        query = frame.select(
+            out=1.0 / x.sort().first().over("g", order_by="w", mapping_strategy=mapping)
+        )
+        signs.update(query.collect()["out"].to_list())
+        assert _round20_refs(query, validate_event) == {"A.g", "A.x", "A.w"}
+    assert signs == {float("-inf"), float("inf")}

@@ -1357,13 +1357,14 @@ fn recover_builtin(
             });
         let expr = recover_builtin(receiver, scope, nodes, depth + 1, namespace == "list")?;
         let mut positional_arg = |display: &str| {
+            let start = nodes.len();
             recover_builtin(display, scope, nodes, depth + 1, false).unwrap_or_else(|| {
-                let id = nodes.len();
+                nodes.truncate(start);
                 nodes.push(ExprNode::Opaque {
                     description: "unrecognized positional argument".into(),
                     referenced_columns: named_columns(display),
                 });
-                id
+                start
             })
         };
 
@@ -1379,10 +1380,19 @@ fn recover_builtin(
             (
                 "",
                 "implode" | "first" | "last" | "min" | "max" | "sum" | "mean" | "median"
-                | "product" | "count" | "len" | "null_count" | "n_unique",
+                | "product" | "count" | "len" | "null_count" | "n_unique" | "arg_min" | "arg_max",
                 "",
             ) => ExprNode::Agg {
                 name: method.into(),
+                args: vec![expr],
+            },
+            ("", "any_ignore_nulls" | "all_ignore_nulls" | "any" | "all", "") => ExprNode::Agg {
+                name: if method.starts_with("any") {
+                    "BooleanFunction.Any"
+                } else {
+                    "BooleanFunction.All"
+                }
+                .into(),
                 args: vec![expr],
             },
             ("", "sort", "asc" | "desc") => ExprNode::Sort { expr },
@@ -1396,7 +1406,10 @@ fn recover_builtin(
                 scalar: method == "get",
             },
             ("", "slice", arguments) => {
-                let (parts, _) = split_expressions(arguments);
+                let (parts, rest) = split_expressions(arguments);
+                if !rest.is_empty() {
+                    return None;
+                }
                 let [offset, length] = parts.as_slice() else {
                     return None;
                 };
@@ -1480,21 +1493,25 @@ fn recover_builtin(
                     rolling: false,
                 }
             }
-            ("list" | "arr" | "array", "eval" | "agg", arg) if named_columns(arg).is_empty() => {
+            ("list", "agg", arg) => {
                 // Both versions serialize list.agg as Eval/ListAgg, but
                 // their visitors omit the receiver and evaluation expression.
-                if namespace == "list" && method == "agg" {
-                    let start = nodes.len();
-                    if let Some(function) = recover_builtin(arg, &[], nodes, depth + 1, false) {
-                        let id = nodes.len();
-                        nodes.push(ExprNode::ListAgg {
-                            input: expr,
-                            function,
+                let start = nodes.len();
+                let function =
+                    recover_builtin(arg, scope, nodes, depth + 1, false).unwrap_or_else(|| {
+                        nodes.truncate(start);
+                        nodes.push(ExprNode::Opaque {
+                            description: "unrecognized list aggregation".into(),
+                            referenced_columns: named_columns(arg),
                         });
-                        return Some(id);
-                    }
-                    nodes.truncate(start);
+                        start
+                    });
+                ExprNode::ListAgg {
+                    input: expr,
+                    function,
                 }
+            }
+            ("list" | "arr" | "array", "eval" | "agg", arg) if named_columns(arg).is_empty() => {
                 let operation = match arg {
                     "element().unique()" => "Unique",
                     "element().unique_stable()" => "Unique(stable)",
