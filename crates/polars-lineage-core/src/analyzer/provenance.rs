@@ -29,6 +29,8 @@ pub(super) struct Provenance {
     // Outer joins can replace these values with nulls. Keep match controls
     // available to null-sensitive expressions and keep plain field mappings direct.
     nullability: Option<Rc<Self>>,
+    // Value transformations expose deferred nullability when the field is exported.
+    export_nullability: bool,
 }
 
 impl Provenance {
@@ -94,20 +96,42 @@ impl Provenance {
     }
 
     pub fn output_value(&self) -> Self {
-        let mut fields = vec![self];
-        let mut parts = vec![self.clone()];
+        let (mut value, member_nulls) = self.clone().flatten_value();
+        let outer_nulls = value
+            .nullability
+            .take()
+            .filter(|_| self.is_empty() || self.export_nullability);
+        Self::merge(
+            [value, member_nulls]
+                .into_iter()
+                .chain(outer_nulls.as_deref().cloned()),
+        )
+    }
+
+    fn flatten_value(mut self) -> (Self, Self) {
+        if self.members.is_none() && self.list_length.is_none() {
+            return (self, Self::default());
+        }
+        let mut fields = vec![&self];
+        let mut lengths = Vec::new();
+        let mut member_nulls = Vec::new();
         while let Some(field) = fields.pop() {
-            if field.is_empty() || !std::ptr::eq(field, self) {
-                parts.extend(field.nullability.as_deref().cloned());
+            if !std::ptr::eq(field, &self) {
+                member_nulls.extend(field.nullability.as_deref().cloned());
             }
             if let Some(length) = &field.list_length {
-                parts.push(length.as_ref().clone().indirect(None, "list length"));
+                lengths.push(length.as_ref().clone().indirect(None, "list length"));
             }
             if let Some(members) = &field.members {
                 fields.extend(members.values());
             }
         }
-        Self::merge(parts)
+        self.members = None;
+        self.list_length = None;
+        (
+            Self::merge(std::iter::once(self).chain(lengths)),
+            Self::merge(member_nulls),
+        )
     }
 
     pub fn dependencies(&self) -> Vec<InputFieldDep> {
@@ -158,6 +182,7 @@ impl Provenance {
             if let Some(control) = part.nullability.take() {
                 result = result.with_nullability(&control);
             }
+            result.export_nullability |= part.export_nullability;
             for (path, steps) in part.paths {
                 result.paths.entry(path).or_default().extend(steps);
             }
@@ -172,10 +197,11 @@ impl Provenance {
         let length = Self::combine_list_length(&parts);
         if let Some(fields) = parts.iter().find_map(|part| part.members.clone()) {
             for part in &mut parts {
-                if part.members.is_none() && !part.is_empty() {
+                if part.members.is_none() && (!part.is_empty() || part.nullability.is_some()) {
                     // A branch without member detail is a possible source for
                     // every field. Keep the other branches' member metadata.
-                    let fallback = part.clone();
+                    let mut fallback = part.clone();
+                    fallback.inferred = true;
                     part.members = Some(Rc::new(
                         fields
                             .keys()
@@ -210,9 +236,10 @@ impl Provenance {
 
     pub fn into_list_value(mut self) -> Self {
         if self.members.is_some() {
-            let mut value = self.output_value();
-            value.members = None;
-            return value;
+            let (value, member_nulls) = self.flatten_value();
+            return value
+                .with_nullability(&Rc::new(member_nulls))
+                .with_value_nullability();
         }
         match self.list_length.take() {
             Some(length) => Self::merge([self, length.as_ref().clone()]),
@@ -288,10 +315,16 @@ impl Provenance {
     }
 
     pub fn observe_nulls(mut self) -> Self {
+        self.export_nullability = false;
         match self.nullability.take() {
             Some(control) => self.with_control(&control),
             None => self,
         }
+    }
+
+    pub fn with_value_nullability(mut self) -> Self {
+        self.export_nullability = self.nullability.is_some();
+        self
     }
 
     pub fn transform_struct(self, description: &str) -> Self {

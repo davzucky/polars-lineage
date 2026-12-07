@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyDict, PyList, PySet, PyTuple};
 
 use super::{
     attr,
@@ -37,88 +37,17 @@ impl Walker<'_, '_> {
     fn read_join_validations(&self) -> PyResult<BTreeMap<NodeId, JoinValidation>> {
         // Polars 2.1 and 2.2 omit validation from the Join visitor's options.
         let mut outer_joins = Vec::new();
-        let mut bytes = 0usize;
-        let complete = self.visit_plan_occurrences(self.root, |id, node, inputs| {
-            if !self.charge_expression_dictionaries(&mut bytes)? {
-                return Ok(false);
-            }
-            match node {
-                Ok(node) => match kind(node)?.as_str() {
-                    "DataFrameScan" => {
-                        let schema = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
-                        if !charge_enum_dictionaries(
-                            schema.iter().map(|(_, dtype)| dtype),
-                            &mut bytes,
-                        )? {
-                            return Ok(false);
-                        }
-                        let df = node.getattr("df")?;
-                        let size: usize = df.call_method0("estimated_size")?.extract()?;
-                        let height: usize = df.call_method0("height")?.extract()?;
-                        let width: usize = df.call_method0("width")?.extract()?;
-                        // Serialized rows have overhead even when their values are empty.
-                        let floor = height.saturating_mul(width.max(1)).saturating_mul(16);
-                        bytes = bytes.saturating_add(size.max(floor));
-                        // The frame IPC payload can contain the Enum dictionary
-                        // as well as the serialized schema.
-                        if bytes > SCAN_BYTE_BUDGET
-                            || !charge_enum_dictionaries(
-                                df.call_method0("dtypes")?.extract::<Vec<_>>()?,
-                                &mut bytes,
-                            )?
-                            || (height != 0 && !charge_nested_columns(&df, &mut bytes)?)
-                        {
-                            return Ok(false);
-                        }
-                    }
-                    "Scan" => {
-                        // The scan-specific options are already JSON in the
-                        // visitor. They contain overrides but no footer schema.
-                        let options = node.getattr("scan_type")?.get_item(1)?;
-                        bytes = bytes.saturating_add(options.len()?);
-                        if bytes > SCAN_BYTE_BUDGET {
-                            return Ok(false);
-                        }
-                        let hive = node.getattr("file_options")?.getattr("hive_options")?;
-                        if !hive.is_none() {
-                            let schema = hive.get_item("schema")?;
-                            if let Ok(schema) = schema.cast::<PyDict>() {
-                                if !charge_enum_dictionaries(
-                                    schema.iter().map(|(_, dtype)| dtype),
-                                    &mut bytes,
-                                )? {
-                                    return Ok(false);
-                                }
-                            }
-                        }
-                    }
-                    "Join" => {
-                        let options = node.getattr("options")?;
-                        if let Ok(how) = item::<String>(&options, 0) {
-                            if matches!(how.as_str(), "Left" | "Right") {
-                                let suffix = item(&options, 3)?;
-                                outer_joins.push((id, JoinOptions { how, suffix }));
-                            }
-                        }
-                    }
-                    _ => {}
-                },
-                // Path-backed IPC scans have no data payload. Byte-backed or other
-                // opaque leaves cannot be safely sized using the visitor.
-                Err(error) if inputs.is_empty() => {
-                    if error.value(self.nt.py()).str()?.to_str()? != "ipc scan" {
-                        return Ok(false);
-                    }
-                    // IPC's scan options are opaque, including hive overrides.
-                    let schema = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
-                    if !charge_enum_dictionaries(schema.iter().map(|(_, dtype)| dtype), &mut bytes)?
-                    {
-                        return Ok(false);
+        let complete = self.plan_serialization_preflight(|id, node| {
+            if kind(node)? == "Join" {
+                let options = node.getattr("options")?;
+                if let Ok(how) = item::<String>(&options, 0) {
+                    if matches!(how.as_str(), "Left" | "Right") {
+                        let suffix = item(&options, 3)?;
+                        outer_joins.push((id, JoinOptions { how, suffix }));
                     }
                 }
-                Err(_) => {}
             }
-            Ok(true)
+            Ok(())
         })?;
         if !complete || outer_joins.is_empty() {
             return Ok(BTreeMap::new());
@@ -152,13 +81,114 @@ impl Walker<'_, '_> {
         Ok(result)
     }
 
-    fn charge_expression_dictionaries(&self, bytes: &mut usize) -> PyResult<bool> {
-        let mut pending = self
-            .nt
-            .call_method0("get_exprs")?
-            .try_iter()?
-            .map(|expr| attr::<ExprId>(&expr?, "node"))
-            .collect::<PyResult<Vec<_>>>()?;
+    pub(super) fn plan_serialization_preflight(
+        &self,
+        mut visit: impl FnMut(NodeId, &Object<'_>) -> PyResult<()>,
+    ) -> PyResult<bool> {
+        let mut bytes = 0usize;
+        let enums = PySet::empty(self.nt.py())?;
+        self.visit_plan_occurrences(self.root, |id, node, inputs| {
+            match node {
+                Ok(node) => {
+                    visit(id, node)?;
+                    match kind(node)?.as_str() {
+                        "DataFrameScan" => {
+                            let df = node.getattr("df")?;
+                            let size: usize = df.call_method0("estimated_size")?.extract()?;
+                            let height: usize = df.call_method0("height")?.extract()?;
+                            let width: usize = df.call_method0("width")?.extract()?;
+                            // Serialized rows have overhead even when their values are empty.
+                            let floor = height.saturating_mul(width.max(1)).saturating_mul(16);
+                            bytes = bytes.saturating_add(size.max(floor));
+                            if bytes > SCAN_BYTE_BUDGET
+                                || !charge_enum_dictionaries(
+                                    df.call_method0("dtypes")?.extract::<Vec<_>>()?,
+                                    &enums,
+                                    &mut bytes,
+                                )?
+                                || (height != 0 && !charge_nested_columns(&df, &mut bytes)?)
+                            {
+                                return Ok(false);
+                            }
+                        }
+                        "Scan" => {
+                            // Scan options include overrides but no footer schema.
+                            let options = node.getattr("scan_type")?.get_item(1)?;
+                            bytes = bytes.saturating_add(options.len()?);
+                            if bytes > SCAN_BYTE_BUDGET {
+                                return Ok(false);
+                            }
+                            let hive = node.getattr("file_options")?.getattr("hive_options")?;
+                            if !hive.is_none() {
+                                let schema = hive.get_item("schema")?;
+                                if let Ok(schema) = schema.cast::<PyDict>() {
+                                    if !charge_enum_dictionaries(
+                                        schema.iter().map(|(_, dtype)| dtype),
+                                        &enums,
+                                        &mut bytes,
+                                    )? {
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // Byte-backed and other opaque leaves cannot be sized by the visitor.
+                Err(error) if inputs.is_empty() => {
+                    if error.value(self.nt.py()).str()?.to_str()? != "ipc scan" {
+                        return Ok(false);
+                    }
+                    // IPC's scan options are opaque, including hive overrides.
+                    let schema = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
+                    if !charge_enum_dictionaries(
+                        schema.iter().map(|(_, dtype)| dtype),
+                        &enums,
+                        &mut bytes,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                Err(_) => {}
+            }
+            if let (Ok(node), [left, right]) = (node, inputs) {
+                if kind(node)? == "Join" {
+                    let predicate = node.getattr("predicate")?;
+                    if !predicate.is_none()
+                        && !self.charge_exprs(
+                            vec![attr(&predicate, "node")?],
+                            &enums,
+                            &mut bytes,
+                        )?
+                    {
+                        return Ok(false);
+                    }
+                    for (side, input) in [("left_on", left), ("right_on", right)] {
+                        let roots = expression_roots(&node.getattr(side)?)?;
+                        self.nt.call_method1("set_node", (input,))?;
+                        if !self.charge_exprs(roots, &enums, &mut bytes)? {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+            }
+            let roots = expression_roots(&self.nt.call_method0("get_exprs")?)?;
+            if let [input] = inputs {
+                // Dtypes are resolved against the schema of the expression's input.
+                self.nt.call_method1("set_node", (input,))?;
+            }
+            self.charge_exprs(roots, &enums, &mut bytes)
+        })
+    }
+
+    fn charge_exprs(
+        &self,
+        mut pending: Vec<ExprId>,
+        enums: &Bound<'_, PySet>,
+        bytes: &mut usize,
+    ) -> PyResult<bool> {
         let mut visited = BTreeSet::new();
         while let Some(id) = pending.pop() {
             if !visited.insert(id) {
@@ -168,9 +198,15 @@ impl Walker<'_, '_> {
                 // An opaque expression can hide a nested cast or literal.
                 return Ok(false);
             };
+            if let Ok(dtype) = self.nt.call_method1("get_dtype", (id,)) {
+                // The IR can simplify a redundant Enum cast to a column.
+                if !charge_enum_dictionaries([dtype], enums, bytes)? {
+                    return Ok(false);
+                }
+            }
             match kind(&expr)?.as_str() {
                 "Cast" | "Literal" => {
-                    if !charge_enum_dictionaries([expr.getattr("dtype")?], bytes)? {
+                    if !charge_enum_dictionaries([expr.getattr("dtype")?], enums, bytes)? {
                         return Ok(false);
                     }
                 }
@@ -182,7 +218,7 @@ impl Walker<'_, '_> {
                                 data.push(child?);
                             }
                         } else if item.hasattr("base_type")?
-                            && !charge_enum_dictionaries([item], bytes)?
+                            && !charge_enum_dictionaries([item], enums, bytes)?
                         {
                             return Ok(false);
                         }
@@ -199,8 +235,13 @@ impl Walker<'_, '_> {
     }
 }
 
+fn expression_roots(exprs: &Object<'_>) -> PyResult<Vec<ExprId>> {
+    exprs.try_iter()?.map(|expr| attr(&expr?, "node")).collect()
+}
+
 fn charge_enum_dictionaries<'py>(
     dtypes: impl IntoIterator<Item = Object<'py>>,
+    enums: &Bound<'_, PySet>,
     bytes: &mut usize,
 ) -> PyResult<bool> {
     let mut dtypes: Vec<_> = dtypes.into_iter().collect();
@@ -209,9 +250,18 @@ fn charge_enum_dictionaries<'py>(
             "Enum" => {
                 let categories = dtype.getattr("categories")?;
                 let size: usize = categories.call_method0("estimated_size")?.extract()?;
-                *bytes = bytes.saturating_add(size.max(categories.len()?.saturating_mul(16)));
-                if *bytes > SCAN_BYTE_BUDGET {
+                let size = size.max(categories.len()?.saturating_mul(16));
+                // Hashing an Enum in Python iterates its labels. Reject a
+                // single oversized dictionary before hashing it.
+                if size > SCAN_BYTE_BUDGET {
                     return Ok(false);
+                }
+                if !enums.contains(&dtype)? {
+                    enums.add(&dtype)?;
+                    *bytes = bytes.saturating_add(size);
+                    if *bytes > SCAN_BYTE_BUDGET {
+                        return Ok(false);
+                    }
                 }
             }
             "List" | "Array" => dtypes.push(dtype.getattr("inner")?),

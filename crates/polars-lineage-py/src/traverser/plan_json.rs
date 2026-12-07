@@ -22,10 +22,10 @@ pub(super) struct PlanWriter {
 impl PlanWriter {
     fn write(&mut self, data: &[u8]) -> PyResult<usize> {
         self.bytes_seen = self.bytes_seen.saturating_add(data.len());
-        if !self.parser.read_scans && self.bytes_seen > MAX_SERIALIZED_BYTES {
+        if self.bytes_seen > MAX_SERIALIZED_BYTES {
             self.failed = true;
             return Err(PyValueError::new_err(
-                "Polars join plan exceeds the JSON byte budget",
+                "Polars plan exceeds the JSON byte budget",
             ));
         }
         if !self.failed {
@@ -583,14 +583,16 @@ mod tests {
     }
 
     #[test]
-    fn join_writer_enforces_total_byte_limit() {
-        let mut writer = PlanWriter::default();
+    fn plan_writers_enforce_total_byte_limit() {
         let chunk = [b' '; 8 * 1024];
-        for _ in 0..128 {
-            assert_eq!(writer.write(&chunk).unwrap(), chunk.len());
+        for mut writer in [PlanWriter::default(), PlanWriter::for_ipc()] {
+            for _ in 0..128 {
+                assert_eq!(writer.write(&chunk).unwrap(), chunk.len());
+            }
+            assert!(writer.write(b" ").is_err());
+            assert!(writer.take_joins().is_none());
+            assert!(writer.take_ipc_scans().is_none());
         }
-        assert!(writer.write(b" ").is_err());
-        assert!(writer.take_joins().is_none());
     }
 
     #[test]

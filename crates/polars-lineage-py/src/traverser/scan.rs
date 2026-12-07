@@ -5,7 +5,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use super::{
-    plan_json::PlanWriter, unoptimized_ldf, FieldSchema, NodeId, PendingNode, PlanNode, Walker,
+    plan_json::PlanWriter, string, unoptimized_ldf, FieldSchema, NodeId, PendingNode, PlanNode,
+    Walker,
 };
 
 const MAX_EXPANDED_NODES: usize = 4_096;
@@ -103,6 +104,22 @@ impl<'py> Walker<'_, 'py> {
             }
         }
 
+        let serialized = if sizes[&root] <= MAX_EXPANDED_NODES
+            && self.plan_serialization_preflight(|_, _| Ok(()))?
+        {
+            // Serialization does not run schema callbacks. A rejected DSL
+            // cannot prove the formatter would visit the same scans again.
+            let Ok(Some(serialized)) = self.serialized_ipc_scans() else {
+                return Ok(BTreeMap::new());
+            };
+            if ids.len() == serialized.len() {
+                return Ok(ids.into_iter().zip(serialized).collect());
+            }
+            serialized
+        } else {
+            Vec::new()
+        };
+
         let plan: String = unoptimized_ldf(self.frame)?
             .call_method0("describe_optimized_plan")?
             .extract()?;
@@ -114,85 +131,64 @@ impl<'py> Walker<'_, 'py> {
             if let Some(display) = scan.row_index {
                 self.nt.call_method1("set_node", (id,))?;
                 let schema = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
-                if let Some((name, _)) = schema.iter().next() {
-                    let name: String = name.extract()?;
-                    scan.row_index = display.strip_prefix(&name).and_then(|rest| {
-                        (rest.is_empty()
-                            || rest
-                                .strip_prefix(" (offset: ")
-                                .and_then(|offset| offset.strip_suffix(')'))
-                                .is_some_and(|offset| offset.parse::<u64>().is_ok()))
-                        .then_some(&display[..name.len()])
-                    });
-                }
+                let Some((name, _)) = schema.iter().next() else {
+                    return Ok(BTreeMap::new());
+                };
+                let name: String = name.extract()?;
+                let Some(row_index) = verified_row_index(display, &name, scan.indent) else {
+                    return Ok(BTreeMap::new());
+                };
+                scan.row_index = Some(row_index);
             }
         }
 
-        // A generated file-path column is always a String at the end of the
-        // scan schema. The display shows neither its name nor hidden paths.
-        let needs_json = scans
-            .iter()
-            .any(|scan| scan.count.is_some() || scan.display.contains(", "))
-            || postorder.iter().any(|node| {
-                is_ipc(&node.node, py)
-                    && node
-                        .schema
-                        .last()
-                        .is_some_and(|field| field.dtype == "String")
-            });
-        let serialized = if needs_json && sizes[&root] <= MAX_EXPANDED_NODES {
-            self.serialized_ipc_scans().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let aligned = align_ipc_scans(&scans, &serialized);
+        if let Some(aligned) = align_ipc_scans(&scans, &serialized) {
+            return Ok(ids.into_iter().zip(aligned).collect());
+        }
         let mut result = BTreeMap::new();
-        for (position, (id, scan)) in ids.into_iter().zip(scans).enumerate() {
-            if let Some(aligned) = &aligned {
-                result.insert(id, aligned[position].clone());
-            } else if scan.count.is_none() {
-                // A path list can contain comma-space inside a filename. Prefer
-                // its exact JSON spelling whenever it matches the IR display.
-                let mut matches = serialized.iter().filter(|candidate| {
-                    candidate.row_index.as_deref() == scan.row_index
-                        && candidate.paths.join(", ") == scan.display
-                });
-                let (paths, include_file_paths) = if let Some(candidate) = matches.next() {
-                    let mut include = candidate.include_file_paths.clone();
-                    let mut same_paths = true;
-                    for other in matches {
-                        same_paths &= candidate.paths == other.paths;
-                        if other.include_file_paths != include {
-                            include = None;
-                        }
-                    }
-                    if !same_paths {
+        for (id, scan) in ids.into_iter().zip(scans) {
+            if scan.count.is_some() {
+                continue;
+            }
+            let mut matches = serialized.iter().filter(|candidate| {
+                candidate.row_index.as_deref() == scan.row_index
+                    && candidate.paths.join(", ") == scan.display
+            });
+            let recovered = if let Some(candidate) = matches.next() {
+                if matches.any(|other| other != candidate) {
+                    continue;
+                }
+                candidate.clone()
+            } else {
+                if scan.display.contains(", ") {
+                    continue;
+                }
+                self.nt.call_method1("set_node", (id,))?;
+                let schema = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
+                if let Some((_, dtype)) = schema.iter().last() {
+                    // The formatter omits generated file-path columns.
+                    if string(&dtype.call_method0("base_type")?)? == "String" {
                         continue;
                     }
-                    (candidate.paths.clone(), include)
-                } else {
-                    (scan.display.split(", ").map(str::to_owned).collect(), None)
-                };
-                result.insert(
-                    id,
-                    IpcScan {
-                        paths,
-                        row_index: scan.row_index.map(str::to_owned),
-                        include_file_paths,
-                    },
-                );
-            }
+                }
+                IpcScan {
+                    paths: vec![scan.display.to_owned()],
+                    row_index: scan.row_index.map(str::to_owned),
+                    include_file_paths: None,
+                }
+            };
+            result.insert(id, recovered);
         }
         Ok(result)
     }
 
-    fn serialized_ipc_scans(&self) -> PyResult<Vec<IpcScan>> {
+    fn serialized_ipc_scans(&self) -> PyResult<Option<Vec<IpcScan>>> {
         let py = self.nt.py();
         let writer = Py::new(py, PlanWriter::for_ipc())?;
         self.frame
             .getattr("_ldf")?
             .call_method1("serialize_json", (writer.bind(py),))?;
-        let scans = writer.borrow_mut(py).take_ipc_scans().unwrap_or_default();
+        let scans = writer.borrow_mut(py).take_ipc_scans();
         Ok(scans)
     }
 }
@@ -212,6 +208,7 @@ struct DescribedScan<'a> {
     display: &'a str,
     row_index: Option<&'a str>,
     count: Option<usize>,
+    indent: &'a str,
 }
 
 fn described_ipc_scans(mut plan: &str) -> Vec<DescribedScan<'_>> {
@@ -227,16 +224,7 @@ fn described_ipc_scans(mut plan: &str) -> Vec<DescribedScan<'_>> {
         let Some((display, tail)) = rest.split_once(&project) else {
             continue;
         };
-        let row_index = tail
-            .lines()
-            .skip(1)
-            .map_while(|line| line.strip_prefix(indent))
-            .find(|line| {
-                !["PROJECT FIELDS: ", "SELECTION: ", "SLICE: "]
-                    .iter()
-                    .any(|prefix| line.starts_with(prefix))
-            })
-            .and_then(|line| line.strip_prefix("ROW_INDEX: "));
+        let row_index = described_row_index(tail, indent);
         let truncated = display.rsplit_once(", ... ").and_then(|(first, rest)| {
             let more: usize = rest.strip_suffix(" other sources")?.parse().ok()?;
             Some((first, more.checked_add(1)?))
@@ -256,12 +244,49 @@ fn described_ipc_scans(mut plan: &str) -> Vec<DescribedScan<'_>> {
                 display,
                 row_index,
                 count,
+                indent,
             });
         }
         // Resume at the closure of this scan to ignore scan-like text in paths.
         plan = tail;
     }
     scans
+}
+
+fn described_row_index<'a>(tail: &'a str, indent: &str) -> Option<&'a str> {
+    let mut metadata = tail.split_once('\n')?.1;
+    loop {
+        let line = metadata.strip_prefix(indent)?;
+        if let Some(row_index) = line.strip_prefix("ROW_INDEX: ") {
+            return Some(row_index);
+        }
+        if !["PROJECT FIELDS: ", "SELECTION: ", "SLICE: "]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        {
+            return None;
+        }
+        metadata = metadata.split_once('\n')?.1;
+    }
+}
+
+fn verified_row_index<'a>(display: &'a str, name: &str, indent: &str) -> Option<&'a str> {
+    // Consume the schema name before looking for metadata, since a multiline
+    // name can itself end with a newline or contain a metadata keyword.
+    let tail = display.strip_prefix(name)?;
+    let (offset, next) = tail.split_once('\n').unwrap_or((tail, ""));
+    let valid_offset = offset.is_empty()
+        || offset
+            .strip_prefix(" (offset: ")
+            .and_then(|offset| offset.strip_suffix(')'))
+            .is_some_and(|offset| offset.parse::<u64>().is_ok());
+    let end_of_value = next.is_empty()
+        || next.strip_prefix(indent).is_none_or(|line| {
+            ["ESTIMATED ROWS: ", "SLICE: ", "SELECTION: "]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        });
+    (valid_offset && end_of_value).then_some(&display[..name.len()])
 }
 
 fn align_ipc_scans(

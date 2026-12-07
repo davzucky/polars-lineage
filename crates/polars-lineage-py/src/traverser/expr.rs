@@ -108,10 +108,7 @@ impl<'py> Walker<'_, 'py> {
                                 let Ok(dtype) = self.nt.call_method1("get_dtype", (arg,)) else {
                                     return Ok(None);
                                 };
-                                if matches!(
-                                    string(&dtype.call_method0("base_type")?)?.as_str(),
-                                    "List" | "Array"
-                                ) {
+                                if string(&dtype.call_method0("base_type")?)? == "List" {
                                     length_args.push(arg);
                                 }
                             }

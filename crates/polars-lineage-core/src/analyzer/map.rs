@@ -40,21 +40,19 @@ pub(super) fn map_columns(
                 .into_iter()
                 .map(|name| lookup(name))
                 .collect::<Result<Vec<_>, _>>()?;
-            let length = Provenance::combine_list_length(&values);
-            let deps = Provenance::merge(values);
+            let labels = Provenance::merge(values.iter().cloned());
             output = index
                 .into_iter()
                 .map(|name| Ok((name.clone(), lookup(name)?)))
                 .collect::<Result<_, LineageError>>()?;
             output.insert(
                 variable_name.clone(),
-                deps.clone()
-                    .indirect(Transformation, "unpivot column names"),
+                labels.indirect(Transformation, "unpivot column names"),
             );
             output.insert(
                 value_name.clone(),
-                deps.direct(Transformation, "unpivot values", false)
-                    .with_list_length(length),
+                Provenance::merge_choices(values)
+                    .transform_values(Transformation, "unpivot values"),
             );
         }
         MapFunctionKind::Explode {
