@@ -4207,11 +4207,11 @@ def test_composite_key_cardinality_tracks_horizontal_alignment(
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("key_kind", ["abs", "ternary"])
+@pytest.mark.parametrize("key_kind", ["abs", "log1p", "ternary"])
 def test_shared_stable_sort_expression(reverse: bool, key_kind: str, validate_event: Any) -> None:
     frame = _round20_source("A", x=[1, 2], y=[3, 4], k=[2, 1] if reverse else [1, 2])
     k = pl.col("k")
-    key = k.abs() if key_kind == "abs" else pl.when(k > 1).then(0).otherwise(1)
+    key = pl.when(k > 1).then(0).otherwise(1) if key_kind == "ternary" else getattr(k, key_kind)()
     query = frame.select(
         a=pl.col("x").sort_by(key, maintain_order=True),
         b=pl.col("y").sort_by(key, maintain_order=True),
@@ -4251,11 +4251,16 @@ def test_cross_join_order_after_left_filter(reverse: bool, validate_event: Any) 
     right = _round20_source("R", z=[7, 8], rk=[2, 1] if reverse else [1, 2]).sort("rk")
     joined = left.join(right, how="cross", maintain_order="left_right").filter(pl.col("x") < 3)
     left_first = joined.select(out=pl.col("y").first())
-    right_first = joined.select(out=pl.col("z").first())
     assert left_first.collect().item() == 20
-    assert right_first.collect().item() == (8 if reverse else 7)
     assert _round20_refs(left_first, validate_event) == {"L.lk", "L.x", "L.y", "R.*"}
-    assert _round20_refs(right_first, validate_event) == {"L.lk", "L.x", "L.*", "R.rk", "R.z"}
+    endpoints = [
+        (pl.col("z").first(), 8 if reverse else 7),
+        (pl.col("z").last(), 7 if reverse else 8),
+    ]
+    for expression, expected in endpoints:
+        query = joined.select(out=expression)
+        assert query.collect().item() == expected
+        assert _round20_refs(query, validate_event) == {"L.x", "L.*", "R.rk", "R.z"}
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -4342,3 +4347,121 @@ def test_composite_join_cardinality_pairs_key_epochs(
     )
     assert payload.collect().item() == (4 if shared else 1)
     assert {"L.k", "L.payload"} <= _round20_refs(payload, validate_event)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("order", ["left", "left_right"])
+def test_composite_left_join_matches_payload_to_left_keys(
+    reverse: bool, order: Any, validate_event: Any
+) -> None:
+    keys = [2, 1, 0] if reverse else [0, 1, 2]
+    left = _round20_source("L", x=[1, 1, 2], y=[4, 4, 5], k=keys, p=[1, 2, 3]).select(
+        a=pl.col("x").sort_by("k", maintain_order=True),
+        b=pl.col("y").sort_by("k", maintain_order=True),
+        p=pl.col("p"),
+    )
+    right = _round20_source("R", a=[1, 2], b=[4, 5], z=[10, 20])
+    joined = left.join(right, on=["a", "b"], how="left", validate="m:1", maintain_order=order)
+    queries = [
+        (pl.col("z").first(), 20 if reverse else 10),
+        ((pl.col("p") * pl.col("z")).sum(), 70 if reverse else 90),
+    ]
+    for expression, expected in queries:
+        query = joined.select(out=expression)
+        assert query.collect().item() == expected
+        assert {"L.k", "R.z"} <= _round20_refs(query, validate_event)
+    assert "L.k" not in _round20_refs(joined.select(out=pl.col("z").sum()), validate_event)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_composite_semi_join_filters_a_sorted_payload(reverse: bool, validate_event: Any) -> None:
+    left = _round20_source("L", a=[1, 2], b=[3, 4], p=[5, 6], k=[2, 1] if reverse else [1, 2])
+    right = _round20_source("R", a=[1], b=[3])
+    joined = left.with_columns(p=pl.col("p").sort_by("k", maintain_order=True)).join(
+        right, on=["a", "b"], how="semi"
+    )
+    query = joined.select(out=pl.col("p").sum())
+    assert query.collect().item() == (6 if reverse else 5)
+    assert {"L.k", "L.p"} <= _round20_refs(query, validate_event)
+    assert "L.k" not in _round20_refs(joined.select(out=pl.len()), validate_event)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("operation", "expected"),
+    [("set_difference", 3), ("set_intersection", 1), ("set_symmetric_difference", 3)],
+)
+def test_list_set_positions_follow_the_operands_that_supply_order(
+    reverse: bool, operation: str, expected: int, validate_event: Any
+) -> None:
+    frame = _round20_source("A", x=[1, 2], k=[2, 1] if reverse else [1, 2])
+    bag = pl.col("x").sort_by("k", maintain_order=True).implode()
+    static = pl.lit([1, 2, 3])
+    query = frame.select(out=getattr(static.list, operation)(bag).list.first())
+    assert query.collect().item() == expected
+    assert _round20_refs(query, validate_event) == (
+        {"A.*", "A.x"} | ({"A.k"} if operation == "set_symmetric_difference" else set())
+    )
+
+
+@pytest.mark.parametrize("values", [[], [None, 1]])
+@pytest.mark.parametrize(
+    "operation", ["set_union", "set_difference", "set_intersection", "set_symmetric_difference"]
+)
+def test_list_set_outer_null_mask_only_observes_nullable_operands(
+    values: list[int | None], operation: str, validate_event: Any
+) -> None:
+    frame = _round20_source("A", x=pl.Series(values, dtype=pl.Int64))
+    bag = pl.col("x").implode()
+    query = frame.select(out=getattr(bag.list, operation)(pl.lit([3])).is_null())
+    assert query.collect().item() is False
+    assert _round20_refs(query, validate_event) == set()
+
+    nullable = _round20_source("A", xs=[[1], None])
+    query = nullable.select(out=getattr(pl.lit([3]).list, operation)(pl.col("xs")).is_null())
+    assert query.collect()["out"].to_list() == [False, True]
+    assert _round20_refs(query, validate_event) == {"A.xs"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_opaque_expressions_observe_frame_sort(reverse: bool, validate_event: Any) -> None:
+    left = _round20_source("A", xs=[None, [7]], x=[10, 20])
+    right = _round20_source("B", n=[1, 1], y=[1, 2], s=[2, 1] if reverse else [1, 2])
+    frame = pl.concat([left, right], how="horizontal").sort("s")
+    nulls = frame.select(out=pl.col("xs").get(pl.col("n").arg_max()).list.reverse().is_null())
+    assert nulls.collect().item() is (not reverse)
+    assert {"A.xs", "B.n", "B.s"} <= _round20_refs(nulls, validate_event)
+    opaque = pl.map_batches(
+        ["x", "y"],
+        lambda values: values[0][0] + values[1][0],
+        return_dtype=pl.Int64,
+        returns_scalar=True,
+    )
+    query = frame.select("x", "y").select(out=opaque)
+    assert query.collect().item() == (22 if reverse else 11)
+    assert {"A.x", "B.y", "B.s"} <= _round20_refs(query, validate_event)
+    assert json.loads(query.lineage.to_json())["fields"]["out"]["confidence"] == "inferred"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("operator", ["group", "window"])
+def test_group_size_positions_observe_shared_key_order(
+    reverse: bool, operator: str, validate_event: Any
+) -> None:
+    frame = _round20_source(
+        "L", x=[1, 1, 2], y=[4, 4, 5], k=[2, 1, 0] if reverse else [0, 1, 2]
+    ).select(
+        a=pl.col("x").sort_by("k", maintain_order=True),
+        b=pl.col("y").sort_by("k", maintain_order=True),
+    )
+    if operator == "group":
+        grouped = frame.group_by("a", "b", maintain_order=True).len(name="n")
+    else:
+        grouped = frame.select(n=pl.len().over(["a", "b"], mapping_strategy="explode"))
+    first = grouped.select(out=pl.col("n").first())
+    assert first.collect().item() == (1 if reverse else 2)
+    assert _round20_refs(first, validate_event) == {"L.*", "L.x", "L.y", "L.k"}
+    for expression, expected in [(pl.len(), 2), (pl.col("n").sum(), 3)]:
+        query = grouped.select(out=expression)
+        assert query.collect().item() == expected
+        assert "L.k" not in _round20_refs(query, validate_event)

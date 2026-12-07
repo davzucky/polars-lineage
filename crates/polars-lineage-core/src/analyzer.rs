@@ -134,7 +134,10 @@ impl RowSources {
         for rows in self.column_rows.values_mut() {
             Rc::make_mut(rows).filter_cartesian_order(order, primary);
         }
-        if !primary.is_some_and(|(node, right)| self.is_opposite_cartesian_side(node, !right)) {
+        if !primary.is_some_and(|(node, right)| {
+            self.is_opposite_cartesian_side(node, right)
+                || self.is_opposite_cartesian_side(node, !right)
+        }) {
             self.ordering = Provenance::merge([std::mem::take(&mut self.ordering), order.clone()]);
         }
         self.cartesian_sides
@@ -940,6 +943,7 @@ impl Analyzer<'_> {
             PlanNode::GroupBy {
                 input,
                 kind,
+                maintain_order,
                 keys,
                 aggs,
                 ..
@@ -952,6 +956,7 @@ impl Analyzer<'_> {
                     .paired_control(keys.iter().map(|key| key.expr), false)?
                     .indirect(GroupEffect, "group by key alignment");
                 let drop_multiplicity = expressions.evaluated_elementwise()?;
+                let key_order = key_rows.as_ref().map(|rows| rows.ordering.clone());
                 let mut rows = upstream.rows.clone();
                 rows.activate(key_rows, &upstream.columns);
                 if !key_alignment.is_empty() {
@@ -980,6 +985,11 @@ impl Analyzer<'_> {
                 };
                 value.dataset_lineage.extend(key_alignment.dependencies());
                 value.rows.column_rows.clear();
+                if *maintain_order {
+                    if let Some(order) = key_order {
+                        value.rows.add_ordering(order);
+                    }
+                }
                 if *kind == GroupKind::Rolling {
                     value.add_dataset_lineage(key_deps, GroupEffect, "group by");
                 } else {
@@ -1237,8 +1247,8 @@ impl Analyzer<'_> {
         if !expressions.evaluated_elementwise()? {
             value.rows.include_multiplicity_in_presence();
         }
-        // A predicate confined to the primary side still keeps that
-        // side's copies contiguous. Other columns can observe both orders.
+        // A predicate confined to the primary side keeps each factor's
+        // endpoint order independent of the other factor.
         let primary = predicate_rows.as_ref().and_then(|rows| {
             let mut epochs = value.rows.position_epochs.keys();
             let (Some(OrderEpoch::JoinPosition(join)), None) = (epochs.next(), epochs.next())

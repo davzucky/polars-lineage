@@ -233,6 +233,7 @@ fn group_by_keeps_direct_keys_and_aggregations_and_indirect_grouping() {
             memory(0, &["a", "b", "c"]),
             PlanNode::GroupBy {
                 input: 0,
+                maintain_order: false,
                 kind: GroupKind::Keys,
                 keys: vec![named("a", 0), named("computed", 3)],
                 aggs: vec![named("sum", 4)],
@@ -948,6 +949,7 @@ fn materialized_dynamic_boundaries_resolve_to_the_grouping_index() {
             memory(0, &["time", "value"]),
             PlanNode::GroupBy {
                 input: 0,
+                maintain_order: false,
                 kind: GroupKind::Keys,
                 keys: vec![
                     named("time", 0),
@@ -2026,6 +2028,7 @@ fn strict_concat_uses_branch_order_for_cross_branch_pairing() {
             },
             PlanNode::GroupBy {
                 input: 3,
+                maintain_order: false,
                 kind: GroupKind::Keys,
                 keys: vec![named("key", 3)],
                 aggs: vec![named("count", 2)],
@@ -2210,6 +2213,7 @@ fn strict_concat_group_and_join_keys_report_invalid_expressions() {
             },
             PlanNode::GroupBy {
                 input: 2,
+                maintain_order: false,
                 kind: GroupKind::Keys,
                 keys: vec![named("x", 1)],
                 aggs: vec![],
@@ -2898,6 +2902,7 @@ fn composite_group_counts_track_alignment_between_branches() {
             },
             PlanNode::GroupBy {
                 input: 3,
+                maintain_order: false,
                 kind: GroupKind::default(),
                 keys: names
                     .iter()
@@ -2972,16 +2977,26 @@ fn composite_key_counts_only_observe_different_permutations() {
                 join_mapping: false,
                 rolling: false,
             },
+            col("n"),
+            ExprNode::Agg {
+                name: "first".into(),
+                args: vec![9],
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![9],
+            },
         ],
     );
     for operator in [
         graph.nodes[&2].clone(),
         PlanNode::GroupBy {
             input: 1,
+            maintain_order: true,
             kind: GroupKind::default(),
             keys: vec![named("a", 5), named("b", 6)],
-            aggs: vec![],
-            schema: schema(keys),
+            aggs: vec![named("n", 7)],
+            schema: schema(&["a", "b", "n"]),
         },
         PlanNode::Select {
             input: 1,
@@ -3004,6 +3019,21 @@ fn composite_key_counts_only_observe_different_permutations() {
                 "{:?}",
                 graph.nodes[&2]
             );
+        }
+        if !matches!(graph.nodes[&2], PlanNode::Distinct { .. }) {
+            let count = graph.nodes[&3].clone();
+            graph.nodes.insert(
+                3,
+                PlanNode::Select {
+                    input: 2,
+                    exprs: vec![named("first", 10), named("sum", 11)],
+                    schema: schema(&["first", "sum"]),
+                },
+            );
+            let result = analyze(&graph).unwrap();
+            assert!(refs(deps(&result, "first")).contains(&("dataframe_0", "k")));
+            assert!(!refs(deps(&result, "sum")).contains(&("dataframe_0", "k")));
+            graph.nodes.insert(3, count);
         }
     }
 }

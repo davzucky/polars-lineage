@@ -384,6 +384,8 @@ impl Analyzer<'_> {
         value.rows.cartesian_sides.clear();
         let frame = value.rows.frame_scope();
         let preserved_columns = std::mem::take(&mut value.rows.column_rows);
+        let input_frames = [left.rows.frame_scope(), right.rows.frame_scope()];
+        let matched_to_left = preserves_left && *join_type == JoinKind::Left;
         let mut carry = |input: &NodeLineage, name: &str, output: &str, is_right: bool| {
             let input_scope = input.rows.column_scope(name, &input.rows);
             let preserves_input = if is_right {
@@ -397,10 +399,22 @@ impl Analyzer<'_> {
                 .map_or(&frame, Rc::as_ref);
             let mut rows =
                 input_scope.join_scope(id, is_right, cartesian, &input.rows, preserved_scope);
-            let payload_alignment = key_rows[usize::from(is_right)]
-                .as_ref()
-                .filter(|_| composite && !preserves_input)
-                .and_then(|keys| RowSources::paired_order([keys, input_scope]));
+            let side = usize::from(is_right);
+            let keys = key_rows[side].as_ref().unwrap_or(&input_frames[side]);
+            let payload_alignment = if !preserves_input && !left_on.is_empty() {
+                RowSources::paired_order([keys, input_scope])
+            } else {
+                None
+            };
+            if is_right && matched_to_left {
+                // The matched values occupy the positions of the left keys.
+                let left_keys = key_rows[0].as_ref().unwrap_or(&input_frames[0]);
+                rows.epochs.clone_from(&left_keys.epochs);
+                rows.branch_order.clone_from(&left_keys.branch_order);
+                if matches!(maintain_order, JoinOrder::Left | JoinOrder::LeftRight) {
+                    rows.add_ordering(left_keys.ordering.clone());
+                }
+            }
             let observes_alignment = payload_alignment.is_some();
             if let Some(alignment) = payload_alignment {
                 rows.add_presence(alignment.indirect(Join, "join payload alignment"));
@@ -409,6 +423,7 @@ impl Analyzer<'_> {
                 let scopes = [(previous.as_ref(), true), (&rows, true)];
                 *previous = Rc::new(RowSources::union_scopes(id, &scopes).expect("join scopes"));
             } else if cartesian
+                || (is_right && matched_to_left && key_rows[0].is_some())
                 || observes_alignment
                 || input.rows.column_rows.contains_key(name)
                 || !rows.epochs.is_empty()

@@ -205,6 +205,8 @@ pub enum PlanNode {
         input: NodeId,
         #[serde(default)]
         kind: GroupKind,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        maintain_order: bool,
         /// Include the index and any boundary expressions materialized by
         /// dynamic and rolling groups, even when Polars omits them from its keys.
         keys: Vec<NamedExpr>,

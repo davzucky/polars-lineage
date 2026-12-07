@@ -65,6 +65,7 @@ impl ProjectionHeight {
         };
         rows.add_presence(self.effects.presence.clone());
         rows.add_presence(self.value_controls.clone());
+        rows.add_ordering(self.effects.ordering.clone());
         rows.multiplicity =
             Provenance::merge([rows.multiplicity, self.effects.multiplicity.clone()]);
         if self.may_drop_rows {
@@ -468,6 +469,12 @@ impl<'a> Expressions<'a> {
                         let mut partition = self.window_partitions(partition_by)?;
                         partition.inferred |= join_mapping;
                         presence.push(partition);
+                        let keys = self.referenced_rows(partition_by.iter().copied())?;
+                        let ordering = Provenance::merge(
+                            std::iter::once(self.row_sources.ordering.clone())
+                                .chain(keys.map(|rows| rows.ordering)),
+                        );
+                        height.effects.add_ordering(ordering);
                         let inner = &self.window_heights[&(id, self.nonempty_group)];
                         if inner.ignores_input_multiplicity() {
                             // Scalar and distinct results need the groups and their
@@ -616,11 +623,8 @@ impl<'a> Expressions<'a> {
                 | ConcatList { .. } => pending.extend(self.children(id)?),
             }
         }
-        height.effects = RowSources {
-            presence: Provenance::merge(presence),
-            multiplicity: Provenance::merge(multiplicity),
-            ..RowSources::default()
-        };
+        height.effects.presence = Provenance::merge(presence);
+        height.effects.multiplicity = Provenance::merge(multiplicity);
         height.value_controls = Provenance::merge(value_controls);
         Ok(height)
     }
@@ -1076,7 +1080,9 @@ impl<'a> Expressions<'a> {
                 .iter()
                 .map(|name| self.row_sources.column_scope(name, &frame)),
         );
-        Ok(Provenance::merge(values.into_iter().chain(alignment)))
+        Ok(Provenance::merge(
+            values.into_iter().chain(alignment).chain([frame.ordering]),
+        ))
     }
 
     fn expression(&self, id: ExprId) -> Result<&'a ExprNode, LineageError> {
@@ -1219,7 +1225,10 @@ impl<'a> Expressions<'a> {
                 value
             }
             ExprNode::Function {
-                name, args, height, ..
+                name,
+                args,
+                height,
+                options,
             } => match (name.as_str(), args.as_slice()) {
                 ("ListFunction.Length" | "ArrayFunction.Length", [expr]) => {
                     let receiver = self.get(*expr);
@@ -1232,13 +1241,24 @@ impl<'a> Expressions<'a> {
                     length.outer_nulls = Some(Rc::new(receiver.outer_null_sources()));
                     length
                 }
-                ("ListFunction.SetOperation", _) => {
-                    let values = Provenance::merge(
-                        args.iter()
-                            .map(|&arg| self.get(arg).into_list_value_with_deferred_order()),
-                    );
-                    // Set operations preserve operand order. Nested lists are
-                    // compared in order, which can also change the output length.
+                ("ListFunction.SetOperation", [left, right]) => {
+                    let left = self.get(*left);
+                    let mut right = self.get(*right);
+                    let non_null = left.outer_non_null && right.outer_non_null;
+                    let nulls =
+                        Provenance::merge([left.outer_null_sources(), right.outer_null_sources()]);
+                    // Difference and intersection consult right membership only.
+                    // Keep the inner levels because nested elements compare in order.
+                    if matches!(options.as_deref(), Some("difference" | "intersection")) {
+                        if let Some(outer) = right.list_order.first_mut() {
+                            *outer = Rc::new(Provenance::default());
+                        }
+                    }
+                    let values = Provenance::merge([left, right].into_iter().map(|operand| {
+                        operand
+                            .into_list_value_with_deferred_order()
+                            .observe_nulls()
+                    }));
                     let comparisons = Provenance::merge(
                         values
                             .list_order
@@ -1246,10 +1266,13 @@ impl<'a> Expressions<'a> {
                             .skip(1)
                             .map(|order| order.as_ref().clone()),
                     );
-                    values
-                        .with_control(&comparisons)
-                        .direct(Transformation, name, false)
-                        .with_value_nullability()
+                    let mut value =
+                        values
+                            .with_control(&comparisons)
+                            .direct(Transformation, name, false);
+                    value.outer_non_null = non_null;
+                    value.outer_nulls = Some(Rc::new(nulls));
+                    value
                 }
                 ("coalesce" | "fill_null", _) => {
                     Provenance::merge_choices(args.iter().map(|&arg| self.get(arg).observe_nulls()))
@@ -1961,10 +1984,34 @@ fn has_complete_sort_key_function_identity(name: &str) -> bool {
             | "sqrt"
             | "cbrt"
             | "exp"
+            | "expm1"
+            | "erf"
+            | "erfc"
             | "log"
+            | "log1p"
             | "sin"
             | "cos"
             | "tan"
+            | "cot"
+            | "arcsin"
+            | "arccos"
+            | "arctan"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "arcsinh"
+            | "arccosh"
+            | "arctanh"
+            | "degrees"
+            | "radians"
+            | "to_physical"
+            | "BooleanFunction.Not"
+            | "BitwiseFunction.CountOnes"
+            | "BitwiseFunction.CountZeros"
+            | "BitwiseFunction.LeadingOnes"
+            | "BitwiseFunction.LeadingZeros"
+            | "BitwiseFunction.TrailingOnes"
+            | "BitwiseFunction.TrailingZeros"
             | "BooleanFunction.IsNull"
             | "BooleanFunction.IsNotNull"
             | "BooleanFunction.IsNan"
@@ -1975,7 +2022,52 @@ fn has_complete_sort_key_function_identity(name: &str) -> bool {
             | "StringFunction.LenChars"
             | "StringFunction.Lowercase"
             | "StringFunction.Uppercase"
+            | "StringFunction.Titlecase"
+            | "StringFunction.Reverse"
+            | "StringFunction.EscapeRegex"
+            | "StringFunction.FromCodePoint"
+            | "TemporalFunction.Millennium"
+            | "TemporalFunction.Century"
+            | "TemporalFunction.Year"
+            | "TemporalFunction.IsLeapYear"
+            | "TemporalFunction.IsoYear"
+            | "TemporalFunction.Quarter"
+            | "TemporalFunction.Month"
+            | "TemporalFunction.Week"
+            | "TemporalFunction.WeekDay"
+            | "TemporalFunction.Day"
+            | "TemporalFunction.DaysInMonth"
+            | "TemporalFunction.OrdinalDay"
+            | "TemporalFunction.Hour"
+            | "TemporalFunction.Minute"
+            | "TemporalFunction.Second"
+            | "TemporalFunction.Millisecond"
+            | "TemporalFunction.Microsecond"
+            | "TemporalFunction.Nanosecond"
+            | "TemporalFunction.Date"
+            | "TemporalFunction.Time"
+            | "TemporalFunction.MonthStart"
+            | "TemporalFunction.MonthEnd"
+            | "TemporalFunction.BaseUtcOffset"
+            | "TemporalFunction.DSTOffset"
             | "ListFunction.Length"
+            | "ListFunction.Min"
+            | "ListFunction.Max"
+            | "ListFunction.Mean"
+            | "ListFunction.Median"
+            | "ListFunction.Sum"
+            | "ListFunction.ArgMin"
+            | "ListFunction.ArgMax"
+            | "ListFunction.DropNulls"
+            | "ArrayFunction.Length"
+            | "ArrayFunction.Min"
+            | "ArrayFunction.Max"
+            | "ArrayFunction.Mean"
+            | "ArrayFunction.Median"
+            | "ArrayFunction.Sum"
+            | "ArrayFunction.ArgMin"
+            | "ArrayFunction.ArgMax"
+            | "ArrayFunction.ToList"
     )
 }
 

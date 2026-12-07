@@ -824,6 +824,7 @@ fn group_and_window_reductions_distinguish_nonempty_groups_from_filtered_operand
         let node = if grouped {
             PlanNode::GroupBy {
                 input: 0,
+                maintain_order: false,
                 kind: GroupKind::Keys,
                 keys: vec![named("g", 1)],
                 aggs: vec![named("plain", 5), named("filtered", 8)],
@@ -1019,6 +1020,7 @@ fn ranked_reduction_in_nonempty_groups_can_nullify_lists_and_structs() {
                     } else {
                         PlanNode::GroupBy {
                             input: 0,
+                            maintain_order: false,
                             kind: GroupKind::Keys,
                             keys: vec![named("g", 1)],
                             aggs: vec![
@@ -1738,7 +1740,13 @@ fn stable_sort_keys_keep_identity_only_when_the_ir_captures_it() {
             op: "Operator.Gt".into(),
         },
     );
-    for key in [abs, ternary] {
+    let log1p = ExprNode::Function {
+        name: "log1p".into(),
+        args: vec![2],
+        height: FunctionHeight::Elementwise,
+        options: None,
+    };
+    for key in [abs, log1p, ternary] {
         graph.exprs.insert(3, key.clone());
         graph.exprs.insert(4, key);
         let result = analyze(&graph).unwrap();
@@ -1878,13 +1886,18 @@ fn list_set_union_preserves_outer_order_from_either_operand() {
         height: FunctionHeight::Elementwise,
         options: None,
     };
-    let graph = plan(
+    let mut graph = plan(
         [
             memory(0, &["x", "k"]),
             PlanNode::Select {
                 input: 0,
-                exprs: vec![named("first", 7), named("last", 8), named("length", 9)],
-                schema: schema(&["first", "last", "length"]),
+                exprs: vec![
+                    named("first", 7),
+                    named("last", 8),
+                    named("length", 9),
+                    named("null", 10),
+                ],
+                schema: schema(&["first", "last", "length", "null"]),
             },
         ],
         [
@@ -1910,6 +1923,7 @@ fn list_set_union_preserves_outer_order_from_either_operand() {
             function("ListFunction.First", vec![5]),
             function("ListFunction.Last", vec![6]),
             function("ListFunction.Length", vec![5]),
+            function("BooleanFunction.IsNull", vec![5]),
         ],
     );
     let result = analyze(&graph).unwrap();
@@ -1918,6 +1932,26 @@ fn list_set_union_preserves_outer_order_from_either_operand() {
             refs(deps(&result, field)).contains(&("dataframe_0", "k")),
             field != "length",
             "{field}"
+        );
+    }
+    for operation in [
+        "union",
+        "difference",
+        "intersection",
+        "symmetric_difference",
+    ] {
+        for id in [5, 6] {
+            let ExprNode::Function { options, .. } = graph.exprs.get_mut(&id).unwrap() else {
+                unreachable!()
+            };
+            *options = Some(operation.into());
+        }
+        let result = analyze(&graph).unwrap();
+        assert!(deps(&result, "null").is_empty());
+        assert!(refs(deps(&result, "first")).contains(&("dataframe_0", "k")));
+        assert_eq!(
+            refs(deps(&result, "last")).contains(&("dataframe_0", "k")),
+            matches!(operation, "union" | "symmetric_difference")
         );
     }
 }

@@ -703,6 +703,7 @@ impl<'py> Walker<'_, 'py> {
         Ok(PlanNode::GroupBy {
             input,
             kind,
+            maintain_order: opt_attr(node, "maintain_order")?.unwrap_or_default(),
             keys,
             aggs: self.named_exprs(&node.getattr("aggs")?, &scope)?,
             schema,

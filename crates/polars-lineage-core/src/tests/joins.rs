@@ -946,8 +946,8 @@ fn left_filtered_cartesian_product_scopes_secondary_order() {
     *input_left = 2;
     *input_right = 3;
     *maintain_order = JoinOrder::LeftRight;
-    let first = |expr| ExprNode::Agg {
-        name: "first".into(),
+    let endpoint = |name: &str, expr| ExprNode::Agg {
+        name: name.into(),
         args: vec![expr],
     };
     let graph = plan(
@@ -972,8 +972,12 @@ fn left_filtered_cartesian_product_scopes_secondary_order() {
             },
             PlanNode::Select {
                 input: 5,
-                exprs: vec![named("left_first", 5), named("right_first", 6)],
-                schema: schema(&["left_first", "right_first"]),
+                exprs: vec![
+                    named("left_first", 5),
+                    named("right_first", 6),
+                    named("right_last", 7),
+                ],
+                schema: schema(&["left_first", "right_first", "right_last"]),
             },
         ],
         [
@@ -982,15 +986,137 @@ fn left_filtered_cartesian_product_scopes_secondary_order() {
             col("x"),
             col("y"),
             col("z"),
-            first(3),
-            first(4),
+            endpoint("first", 3),
+            endpoint("first", 4),
+            endpoint("last", 4),
         ],
     );
     let result = analyze(&graph).unwrap();
-    for (field, uses_right_order) in [("left_first", false), ("right_first", true)] {
+    for (field, uses_right_order) in [
+        ("left_first", false),
+        ("right_first", true),
+        ("right_last", true),
+    ] {
         let fields = refs(deps(&result, field));
-        assert!(fields.contains(&("dataframe_0", "lk")));
+        assert_eq!(fields.contains(&("dataframe_0", "lk")), !uses_right_order);
         assert!(fields.contains(&("dataframe_0", "x")));
         assert_eq!(fields.contains(&("dataframe_1", "rk")), uses_right_order);
     }
+}
+
+#[test]
+fn composite_join_aligns_filtered_or_matched_payloads_with_keys() {
+    let stable_sort = |expr| ExprNode::SortBy {
+        expr,
+        by: vec![2],
+        stable: Some(StableSortOptions {
+            descending: vec![false],
+            nulls_last: vec![false],
+        }),
+    };
+    let left_fields = &["a", "b", "k", "p"];
+    let mut node = join(JoinKind::Left, Some(true), &["a", "b", "k", "p", "z"]);
+    let PlanNode::Join {
+        input_left,
+        left_on,
+        right_on,
+        validation,
+        maintain_order,
+        ..
+    } = &mut node
+    else {
+        unreachable!()
+    };
+    *input_left = 2;
+    *left_on = vec![named("a", 0), named("b", 1)];
+    *right_on = left_on.clone();
+    *validation = JoinValidation::ManyToOne;
+    *maintain_order = JoinOrder::LeftRight;
+    let mut graph = plan(
+        [
+            memory(0, left_fields),
+            memory(1, &["a", "b", "z"]),
+            PlanNode::HStack {
+                input: 0,
+                exprs: vec![named("a", 5), named("b", 6)],
+                schema: schema(left_fields),
+            },
+            node,
+            PlanNode::Select {
+                input: 3,
+                exprs: vec![named("first", 8), named("paired", 10), named("sum", 11)],
+                schema: schema(&["first", "paired", "sum"]),
+            },
+        ],
+        [
+            col("a"),
+            col("b"),
+            col("k"),
+            col("p"),
+            col("z"),
+            stable_sort(0),
+            stable_sort(1),
+            stable_sort(3),
+            ExprNode::Agg {
+                name: "first".into(),
+                args: vec![4],
+            },
+            ExprNode::BinaryExpr {
+                left: 3,
+                right: 4,
+                op: "Multiply".into(),
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![9],
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![4],
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![3],
+            },
+            ExprNode::Len,
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    for (field, observes_order) in [("first", true), ("paired", true), ("sum", false)] {
+        assert_eq!(
+            refs(deps(&result, field)).contains(&("dataframe_0", "k")),
+            observes_order,
+            "{field}"
+        );
+    }
+
+    let PlanNode::HStack { exprs, .. } = graph.nodes.get_mut(&2).unwrap() else {
+        unreachable!()
+    };
+    *exprs = vec![named("p", 7)];
+    let PlanNode::Join {
+        join_type,
+        validation,
+        maintain_order,
+        schema: fields,
+        ..
+    } = graph.nodes.get_mut(&3).unwrap()
+    else {
+        unreachable!()
+    };
+    *join_type = JoinKind::Semi;
+    *validation = JoinValidation::default();
+    *maintain_order = JoinOrder::None;
+    *fields = schema(left_fields);
+    graph.nodes.insert(
+        4,
+        PlanNode::Select {
+            input: 3,
+            exprs: vec![named("sum", 12), named("count", 13)],
+            schema: schema(&["sum", "count"]),
+        },
+    );
+    let result = analyze(&graph).unwrap();
+    assert!(refs(deps(&result, "sum")).contains(&("dataframe_0", "k")));
+    assert!(!refs(deps(&result, "count")).contains(&("dataframe_0", "k")));
 }

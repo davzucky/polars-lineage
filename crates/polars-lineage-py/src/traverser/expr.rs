@@ -410,6 +410,12 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                     k: *k,
                     by: Vec::new(),
                 },
+                ("ListFunction.SetOperation", _) => ExprNode::Function {
+                    name,
+                    args,
+                    height: FunctionHeight::Elementwise,
+                    options: Some(item(&data, 1)?),
+                },
                 ("ListFunction.Diff", _) if item::<String>(&data, 2)? == "drop" => {
                     ExprNode::Function {
                         options: Some(data.repr()?.extract()?),
