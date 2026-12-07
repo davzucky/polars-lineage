@@ -297,7 +297,10 @@ fn legacy_boolean_literal_filters_preserve_true_rows() {
     for (literal, explicit, live) in [
         ("True", None, true),
         ("False", None, false),
-        ("null", None, true),
+        ("None", None, false),
+        ("null", None, false),
+        ("false", None, false),
+        ("<builtins.PySeries object at 0x0>", None, true),
         ("null", Some(false), false),
         ("True", Some(true), true),
         ("False", Some(true), false),

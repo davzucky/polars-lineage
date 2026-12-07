@@ -441,6 +441,13 @@ impl Analyzer<'_> {
         } {
             value.rows.set_emptiness(preserved.rows.emptiness());
             value.nonempty = preserved.has_rows();
+        } else if *join_type == JoinKind::Full {
+            value.nonempty = left.has_rows() || right.has_rows();
+            value.rows.set_emptiness(if value.nonempty {
+                Provenance::default()
+            } else {
+                Provenance::merge([left.rows.emptiness(), right.rows.emptiness()])
+            });
         }
         // A join changes which rows survive or repeat. Keep the input alignment
         // of each carried column while using the joined rows for its height.

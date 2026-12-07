@@ -1,0 +1,121 @@
+//! Bound work hidden by folding before expanding a plan to JSON.
+
+use pyo3::prelude::*;
+
+use super::{
+    attr,
+    join_validation::{charge_dictionaries, charge_literal},
+    kind,
+    plan_json::PlanWriter,
+    ExprId, Walker,
+};
+
+pub(super) const DSL_BYTE_BUDGET: usize = 2 * 1024 * 1024;
+
+impl Walker<'_, '_> {
+    pub(super) fn serialize_preflighted_plan_json(
+        &self,
+        writer: &Bound<'_, PlanWriter>,
+    ) -> PyResult<bool> {
+        if !self.folded_plan_ir_fits()? {
+            return Ok(false);
+        }
+        // Folded slices hide their inputs from the visitor. The binary DSL
+        // keeps shared plans in tables, so check expanded work before JSON.
+        // An incomplete binary stream (including a blocked callback) cannot
+        // establish a bound on the JSON serializer's work.
+        let py = self.nt.py();
+        let binary = Py::new(py, PlanWriter::for_shape_preflight(DSL_BYTE_BUDGET))?;
+        if self
+            .serialize_plan("serialize_binary", binary.bind(py))
+            .is_err()
+            || !binary.borrow(py).binary_fits_budget()
+        {
+            return Ok(false);
+        }
+        Ok(self.serialize_plan("serialize_json", writer).is_ok())
+    }
+
+    fn folded_plan_ir_fits(&self) -> PyResult<bool> {
+        // Conversion allocates the input before replacing a zero slice with
+        // an empty scan. Include disconnected arena entries in the budget.
+        const MAX_NODES: usize = 100_000;
+        let mut last = self.root;
+        if !self.visit_plan_occurrences(self.root, |id, _, _| {
+            last = last.max(id);
+            Ok(last < MAX_NODES)
+        })? {
+            return Ok(false);
+        }
+        let mut frame_bytes = 0usize;
+        let mut last_expr: Option<ExprId> = None;
+        for id in 0..=last {
+            self.nt.call_method1("set_node", (id,))?;
+            for expr in self.nt.call_method0("get_exprs")?.try_iter()? {
+                let id = attr(&expr?, "node")?;
+                last_expr = last_expr.max(Some(id));
+            }
+            if let Ok(node) = self.nt.call_method0("view_current_node") {
+                match kind(&node)?.as_str() {
+                    "DataFrameScan" => {
+                        let frame = node.getattr("df")?;
+                        let size: usize = frame.call_method0("estimated_size")?.extract()?;
+                        let width: usize = frame.call_method0("width")?.extract()?;
+                        frame_bytes = frame_bytes
+                            .saturating_add(size)
+                            .saturating_add(width.saturating_add(1).saturating_mul(4096));
+                        if frame_bytes > DSL_BYTE_BUDGET
+                            || !charge_dictionaries(
+                                frame.call_method0("dtypes")?.extract::<Vec<_>>()?,
+                                &mut frame_bytes,
+                                DSL_BYTE_BUDGET,
+                                true,
+                            )?
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    "Join" => {
+                        let predicate = node.getattr("predicate")?;
+                        if !predicate.is_none() {
+                            last_expr = last_expr.max(Some(attr(&predicate, "node")?));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Literals under an opaque expression are still allocated before
+        // its root. Charge their payloads before the serializer makes a copy.
+        if let Some(last_expr) = last_expr {
+            if last_expr >= MAX_NODES {
+                return Ok(false);
+            }
+            let mut literal_bytes = 0usize;
+            for id in 0..=last_expr {
+                if let Ok(expr) = self.nt.call_method1("view_expression", (id,)) {
+                    let kind = kind(&expr)?;
+                    if matches!(kind.as_str(), "Literal" | "Cast")
+                        && !charge_dictionaries(
+                            [expr.getattr("dtype")?],
+                            &mut frame_bytes,
+                            DSL_BYTE_BUDGET,
+                            true,
+                        )?
+                    {
+                        return Ok(false);
+                    }
+                    if kind == "Literal"
+                        && !charge_literal(expr.getattr("value")?, &mut literal_bytes)?
+                    {
+                        return Ok(false);
+                    }
+                    if frame_bytes.saturating_add(literal_bytes) > DSL_BYTE_BUDGET {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+}

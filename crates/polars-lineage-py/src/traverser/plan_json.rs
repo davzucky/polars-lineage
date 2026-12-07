@@ -134,48 +134,6 @@ impl PlanWriter {
         BinaryPlan::fits(binary, self.budget(), self.byte_budget.is_some())
     }
 
-    pub(super) fn shape_prefix(&self) -> Option<PlanShape> {
-        let buffer = self.buffer.as_deref()?;
-        // Polars flushes its buffered writer when callback serialization
-        // aborts. Close the completed prefix at the first unfinished field.
-        let mut ends = Vec::new();
-        let mut checkpoint = None;
-        let mut quoted = false;
-        let mut escaped = false;
-        for (i, &byte) in buffer.iter().enumerate() {
-            if quoted {
-                if escaped {
-                    escaped = false;
-                } else if byte == b'\\' {
-                    escaped = true;
-                } else if byte == b'"' {
-                    quoted = false;
-                }
-                continue;
-            }
-            match byte {
-                b'"' => quoted = true,
-                b'{' | b'[' => {
-                    ends.push(if byte == b'{' { b'}' } else { b']' });
-                    checkpoint = Some((i + 1, ends.len()));
-                }
-                b',' => checkpoint = Some((i, ends.len())),
-                b'}' | b']' => {
-                    ends.pop();
-                    checkpoint = Some((i + 1, ends.len()));
-                }
-                _ => {}
-            }
-        }
-        let (end, depth) = checkpoint?;
-        if ends.len() != depth {
-            return None;
-        }
-        let mut prefix = buffer[..end].to_vec();
-        prefix.extend(ends.into_iter().rev());
-        PlanShape::parse(&prefix)
-    }
-
     pub(super) fn buffered_json(&self) -> Option<serde_json::Value> {
         serde_json::from_slice(self.buffer.as_deref()?).ok()
     }
@@ -1108,42 +1066,6 @@ mod tests {
     }
 
     #[test]
-    fn shape_prefix_keeps_completed_siblings_without_frame_bytes() {
-        let input = br#"{"Union":{"inputs":[{"Slice":{"input":{"DataFrameScan":{"df":[255,0,1,255,0,1,0,0,0,128]}},"len":0}},{"PipeWithSchema":{"input":[],"callback":"#;
-        // The full JSON crosses this budget. The plan shape fits after dropping the frame.
-        let mut writer = PlanWriter::for_plan_shape(input.len() - 10);
-        for byte in input.chunks(1) {
-            writer.write(byte).unwrap();
-        }
-        let shape = writer.shape_prefix().unwrap();
-        let mut inputs = shape
-            .root()
-            .get("Union")
-            .unwrap()
-            .get("inputs")
-            .unwrap()
-            .items()
-            .unwrap();
-        let slice = inputs.next().unwrap().get("Slice").unwrap();
-        assert_eq!(slice.get("len").unwrap().as_u64(), Some(0));
-        let df = slice
-            .get("input")
-            .unwrap()
-            .get("DataFrameScan")
-            .unwrap()
-            .get("df")
-            .unwrap();
-        assert_eq!(df.items().unwrap().count(), 0);
-        assert!(inputs
-            .next()
-            .unwrap()
-            .get("PipeWithSchema")
-            .unwrap()
-            .get("callback")
-            .is_none());
-    }
-
-    #[test]
     fn folded_shape_budget_counts_shared_plans_and_scan_buffers() {
         fn reference(index: u8) -> Vec<u8> {
             [b"\x82\xa3idx".as_slice(), &[index], b"\xa7version\x01"].concat()
@@ -1196,6 +1118,7 @@ mod tests {
         writer.write(&scan).unwrap();
         assert!(!writer.binary_fits_budget());
         assert!(BinaryPlan::fits(&scan, 2048, true));
+        assert!(!BinaryPlan::fits(&scan[..scan.len() - 1], 2048, true));
     }
 
     #[test]

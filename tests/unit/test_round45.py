@@ -215,8 +215,6 @@ def test_zero_slice_union_beside_identity_schema_pipe_keeps_ambiguous_scan(
     piped = b.pipe_with_schema(lambda lf, schema: lf)
     arms = [piped, a] if pipe_first else [a, piped]
     query = pl.concat(arms).select(out=X.sum())
-    if pipe_first:
-        # Serialization stops at the callback before reaching the empty sibling.
-        check(query, [11], {"B.x", "dataframe_5.x"}, validate_event, confidence="inferred")
-    else:
-        check(query, [11], {"B.x"}, validate_event)
+    # The callback blocks shape recovery regardless of the order of the arms.
+    unresolved = "dataframe_5.x" if pipe_first else "dataframe_2.x"
+    check(query, [11], {"B.x", unresolved}, validate_event, confidence="inferred")

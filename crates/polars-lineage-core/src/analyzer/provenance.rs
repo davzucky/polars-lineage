@@ -82,6 +82,8 @@ pub(super) struct Provenance {
     // A single-file path is constant until a union combines it with another value.
     file_origin: FileOrigin,
     pub members: Option<Rc<Columns>>,
+    // Uncertainty about the container can affect any extracted member.
+    struct_container_inferred: bool,
     // An opaque choice can contribute to any field, even one introduced later.
     opaque_members: Option<Rc<Self>>,
     // Some(empty) means the list length is independent of input values.
@@ -106,6 +108,7 @@ pub(super) struct Provenance {
     // Horizontal concat appends nulls. A permutation can move them before
     // real values, but still leaves the non-null multiset unchanged.
     null_padding: Option<Rc<Self>>,
+    padding_group: Option<(super::NodeId, usize)>,
     pub(super) padding_position: NullPadPosition,
     pub padding_base_non_null: bool,
     zero_padding: Option<Rc<Self>>,
@@ -438,6 +441,7 @@ impl Provenance {
                 }
             }
             result.members = result.merge_members(&part, union);
+            result.struct_container_inferred |= part.struct_container_inferred;
             if result.members.is_some() {
                 Self::merge_nullability(&mut result.opaque_members, part.opaque_members);
             } else {
@@ -458,7 +462,7 @@ impl Provenance {
             }
             Self::merge_nullability(&mut result.nullability, part.nullability);
             if let Some(padding) = part.null_padding {
-                result.add_null_padding(&padding, part.padding_position);
+                result.add_null_padding(&padding, part.padding_position, part.padding_group);
             }
             Self::merge_nullability(&mut result.zero_padding, part.zero_padding);
             Self::merge_nullability(&mut result.exposed_nullability, part.exposed_nullability);
@@ -470,6 +474,7 @@ impl Provenance {
         // Resolving a member origin can add paths that were absent on both containers.
         if let Some(members) = &result.members {
             for field in members.values() {
+                result.inferred |= field.inferred;
                 for (path, steps) in &field.paths {
                     result
                         .paths
@@ -517,6 +522,7 @@ impl Provenance {
                 if part.members.is_none() {
                     let mut fallback = part.clone();
                     fallback.inferred |= !part.is_empty() || part.nullability.is_some();
+                    part.struct_container_inferred |= fallback.inferred;
                     part.opaque_members = Some(Rc::new(fallback));
                     part.members = Some(Rc::new(Columns::new()));
                 }
@@ -564,7 +570,7 @@ impl Provenance {
             let mut length = length.as_ref().clone();
             Self::merge_nullability(&mut length.nullability, self.nullability.clone());
             if let Some(padding) = &self.null_padding {
-                length.add_null_padding(padding, self.padding_position);
+                length.add_null_padding(padding, self.padding_position, self.padding_group);
             }
             Self::merge_nullability(
                 &mut length.exposed_nullability,
@@ -665,6 +671,7 @@ impl Provenance {
 
     pub fn mark_inferred(&mut self) {
         self.inferred = true;
+        self.struct_container_inferred = true;
         if let Some(members) = &mut self.members {
             for member in Rc::make_mut(members).values_mut() {
                 member.mark_inferred();
@@ -698,7 +705,7 @@ impl Provenance {
             value = value.with_nullability(control);
         }
         if let Some(control) = &self.null_padding {
-            value = value.with_padding(control, self.padding_position);
+            value = value.with_padding(control, self.padding_position, self.padding_group);
         }
         if self.exposed_nullability.is_some() {
             value.outer_non_null = false;
@@ -707,7 +714,8 @@ impl Provenance {
                 self.exposed_nullability.clone(),
             );
         }
-        value.inferred |= self.inferred;
+        value.inferred |= self.struct_container_inferred;
+        value.struct_container_inferred |= self.struct_container_inferred;
         value.outer_non_null &= self.outer_non_null;
         value
     }
@@ -745,7 +753,17 @@ impl Provenance {
         self
     }
 
-    fn add_null_padding(&mut self, control: &Rc<Self>, position: NullPadPosition) {
+    fn add_null_padding(
+        &mut self,
+        control: &Rc<Self>,
+        position: NullPadPosition,
+        group: Option<(super::NodeId, usize)>,
+    ) {
+        self.padding_group = if self.null_padding.is_none() || self.padding_group == group {
+            group
+        } else {
+            None
+        };
         self.padding_position = if position == NullPadPosition::Shifted
             || (self.null_padding.is_some() && self.padding_position == NullPadPosition::Shifted)
         {
@@ -758,8 +776,13 @@ impl Provenance {
         Self::merge_nullability(&mut self.null_padding, Some(Rc::clone(control)));
     }
 
-    pub fn with_padding(mut self, control: &Rc<Self>, position: NullPadPosition) -> Self {
-        self.map_members(|field| field.with_padding(control, position));
+    pub fn with_padding(
+        mut self,
+        control: &Rc<Self>,
+        position: NullPadPosition,
+        group: Option<(super::NodeId, usize)>,
+    ) -> Self {
+        self.map_members(|field| field.with_padding(control, position, group));
         self.is_frame_constant_scalar = false;
         self.zero_or_one = None;
         self.clear_multiset_facts();
@@ -769,7 +792,7 @@ impl Provenance {
             self.outer_nulls = Some(Rc::new(Self::default()));
         }
         self.outer_non_null = false;
-        self.add_null_padding(control, position);
+        self.add_null_padding(control, position, group);
         self
     }
 
@@ -846,6 +869,32 @@ impl Provenance {
             .as_ref()
             .zip(other.null_padding.as_ref())
             .is_some_and(|(a, b)| Rc::ptr_eq(a, b))
+    }
+
+    pub fn shares_padding_group(&self, other: &Self) -> bool {
+        self.has_null_padding()
+            && other.has_null_padding()
+            && self.padding_group.is_some()
+            && self.padding_group == other.padding_group
+    }
+
+    pub fn without_filtered_padding(mut self) -> Self {
+        if self.padding_position == NullPadPosition::Shifted {
+            return self.expose_null_padding();
+        }
+        self.outer_non_null |= self.padding_is_only_null_source();
+        self.null_padding = None;
+        if let Some(group) = self.padding_group.take() {
+            let position = self.padding_position;
+            self.map_members(|field| {
+                if field.padding_group == Some(group) && field.padding_position == position {
+                    field.without_filtered_padding()
+                } else {
+                    field
+                }
+            });
+        }
+        self
     }
 
     pub fn null_padding(&self) -> Self {

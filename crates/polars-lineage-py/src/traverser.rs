@@ -3,6 +3,7 @@
 mod expr;
 mod join_validation;
 mod plan_json;
+mod preflight;
 mod scan;
 mod zero_slice;
 

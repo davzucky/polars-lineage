@@ -2612,7 +2612,7 @@ def test_concat_list_null_checks_ignore_imploded_length(
     }
 
 
-def test_join_stream_caps_cast_when_select_has_no_id_gap(
+def test_join_preflight_rejects_large_cast_when_select_has_no_id_gap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validate_event: Any
 ) -> None:
     enum = pl.Enum([f"label{i}" for i in range(70_000)])
@@ -2622,23 +2622,16 @@ def test_join_stream_caps_cast_when_select_has_no_id_gap(
     query = (
         pl.LazyFrame({"k": [1]}).join(right, on="k", how="left", validate="m:1").select(pl.len())
     )
-    serialize = type(query._ldf).serialize_json
-    accepted = 0
+    calls = []
 
-    def serialize_json(ldf: Any, writer: Any) -> None:
-        class MeasuredWriter:
-            def write(self, data: bytes) -> int:
-                nonlocal accepted
-                size: int = writer.write(data)
-                accepted += size
-                return size
-
-        serialize(ldf, MeasuredWriter())
+    def serialize_json(*_: Any) -> None:
+        calls.append("serialize_json")
+        raise AssertionError("oversized cast reached JSON serialization")
 
     monkeypatch.setattr(type(query._ldf), "serialize_json", serialize_json)
     assert json.loads(query.lineage.to_json())["fields"]["len"]["confidence"] == "inferred"
-    assert 0 < accepted <= 256 * 1024
     _validated_facet(query, validate_event)
+    assert calls == []
 
 
 @pytest.mark.parametrize(("order", "expected"), [([1, 2, 3], 2), ([2, 1, 3], 3)])

@@ -557,7 +557,7 @@ impl RowSources {
 
     fn aligned_padding(&self, columns: &Columns, a: &str, b: &str) -> bool {
         let (left, right) = (&columns[a], &columns[b]);
-        left.shares_null_padding(right)
+        (left.shares_padding_group(right) || left.shares_null_padding(right))
             && matches!(
                 left.padding_position,
                 provenance::NullPadPosition::Trailing | provenance::NullPadPosition::Leading
@@ -1202,9 +1202,11 @@ impl Analyzer<'_> {
                             }
                             let source = source.clone();
                             let source = match &padding[index] {
-                                Some(control) => {
-                                    source.with_padding(control, NullPadPosition::Trailing)
-                                }
+                                Some(control) => source.with_padding(
+                                    control,
+                                    NullPadPosition::Trailing,
+                                    Some((id, index)),
+                                ),
                                 None => source,
                             };
                             let rows = match branch.rows.column_rows.get(&field.name) {
@@ -2245,6 +2247,20 @@ impl Analyzer<'_> {
                 (name.to_owned(), pure_null_check, rejects_null)
             },
         );
+        let rejected_padding_siblings: Vec<_> = rejected_null
+            .iter()
+            .flat_map(|(name, _, _)| {
+                value
+                    .columns
+                    .keys()
+                    .filter(move |other| *other != name)
+                    .filter(|other| {
+                        value.columns[name].shares_padding_group(&value.columns[*other])
+                            && value.rows.aligned_padding(&value.columns, name, other)
+                    })
+                    .cloned()
+            })
+            .collect();
         let deps = predicate_value.clone().observe_row_order();
         let count_deps = predicate_value
             .clone()
@@ -2307,7 +2323,7 @@ impl Analyzer<'_> {
                             if other == name
                                 || value.rows.aligned_padding(&value.columns, name, other)
                             {
-                                *column = std::mem::take(column).without_null_padding();
+                                *column = std::mem::take(column).without_filtered_padding();
                             }
                         }
                         self.expressions(id, &real_rows).value(predicate.expr)?
@@ -2378,10 +2394,17 @@ impl Analyzer<'_> {
                 .columns
                 .get_mut(&name)
                 .ok_or_else(|| missing(id, &name))?;
-            *column = std::mem::take(column).without_null_padding();
+            *column = std::mem::take(column).without_filtered_padding();
             if rejects_null {
                 *column = std::mem::take(column).with_non_null_outer();
             }
+        }
+        for name in rejected_padding_siblings {
+            let column = value
+                .columns
+                .get_mut(&name)
+                .expect("aligned padding sibling");
+            *column = std::mem::take(column).without_filtered_padding();
         }
         Ok(())
     }

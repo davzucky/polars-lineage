@@ -44,20 +44,19 @@ def test_opaque_filter_uses_the_once_resolved_callback(
     calls.clear()
     result = json.loads(getattr(configure(query, flags).lineage, export)())
     assert calls == ["pipe"]
+    expected = {"A.*", "A.b"}
+    if with_dead_arm:
+        expected.add("dataframe_2.*")
     if export == "to_json":
         field = result["fields"]["out"]
         assert field["confidence"] == "inferred"
-        assert {f"{d['dataset']['name']}.{d['field']}" for d in field["input_fields"]} == {
-            "A.*",
-            "A.b",
-        }
+        assert {f"{d['dataset']['name']}.{d['field']}" for d in field["input_fields"]} == expected
     else:
         validate_event(result)
         facet = result["outputs"][0]["facets"]["columnLineage"]
-        assert {f"{d['name']}.{d['field']}" for d in facet["fields"]["out"]["inputFields"]} == {
-            "A.*",
-            "A.b",
-        }
+        assert {
+            f"{d['name']}.{d['field']}" for d in facet["fields"]["out"]["inputFields"]
+        } == expected
 
 
 @pytest.mark.parametrize("flags", FLAGS)

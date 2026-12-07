@@ -5,14 +5,11 @@ use std::collections::BTreeMap;
 use pyo3::prelude::*;
 
 use super::{
-    attr, item,
-    join_validation::{charge_dictionaries, charge_literal},
-    kind,
+    attr, item, kind,
     plan_json::{PlanWriter, ShapeNode},
-    ExprId, NodeId, Walker,
+    preflight::DSL_BYTE_BUDGET,
+    NodeId, Walker,
 };
-
-const DSL_BYTE_BUDGET: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ScanOrigin {
@@ -22,33 +19,16 @@ pub(super) enum ScanOrigin {
 
 impl Walker<'_, '_> {
     pub(super) fn zero_slice_scans(&self) -> PyResult<BTreeMap<NodeId, ScanOrigin>> {
-        if !self.frame.hasattr("_ldf")? || !self.zero_slice_preflight()? {
+        if !self.frame.hasattr("_ldf")? {
             return Ok(BTreeMap::new());
         }
         let py = self.nt.py();
-        // Folded slices hide their input from the visitor. The binary DSL
-        // keeps shared plans in tables, so its size and expanded work can be
-        // checked before the JSON serializer expands the hidden input.
-        let binary = Py::new(py, PlanWriter::for_shape_preflight(DSL_BYTE_BUDGET))?;
-        match self.serialize_plan("serialize_binary", binary.bind(py)) {
-            Ok(()) if binary.borrow(py).binary_fits_budget() => {}
-            // The binary table is incomplete when pickling is blocked. The
-            // bounded JSON stream can still recover siblings before the callback.
-            Err(error) if skips_pickling(&error) => {}
-            _ => return Ok(BTreeMap::new()),
-        }
         let writer = Py::new(py, PlanWriter::for_plan_shape(DSL_BYTE_BUDGET))?;
-        let partial = match self.serialize_plan("serialize_json", writer.bind(py)) {
-            Ok(()) => false,
-            Err(error) if skips_pickling(&error) => true,
-            Err(_) => return Ok(BTreeMap::new()),
-        };
+        if !self.serialize_preflighted_plan_json(writer.bind(py))? {
+            return Ok(BTreeMap::new());
+        }
         let writer = writer.borrow(py);
-        let Some(dsl) = (if partial {
-            writer.shape_prefix()
-        } else {
-            writer.plan_shape()
-        }) else {
+        let Some(dsl) = writer.plan_shape() else {
             return Ok(BTreeMap::new());
         };
         let mut scans = BTreeMap::new();
@@ -137,13 +117,8 @@ impl Walker<'_, '_> {
             } else {
                 Vec::new()
             };
-            if dsl_inputs.len() == ir_inputs.len()
-                || (partial
-                    && matches!(name, "Union" | "HConcat")
-                    && dsl_inputs.len() < ir_inputs.len())
-            {
-                let shapes = dsl_inputs.into_iter().chain(std::iter::repeat(None));
-                stack.extend(ir_inputs.into_iter().zip(shapes));
+            if dsl_inputs.len() == ir_inputs.len() {
+                stack.extend(ir_inputs.into_iter().zip(dsl_inputs));
             } else {
                 // An unresolved branch must not invalidate positionally matched siblings.
                 stack.extend(ir_inputs.into_iter().map(|id| (id, None)));
@@ -154,95 +129,6 @@ impl Walker<'_, '_> {
             .filter_map(|(id, zero)| zero.map(|zero| (id, zero)))
             .collect())
     }
-
-    fn zero_slice_preflight(&self) -> PyResult<bool> {
-        // Conversion allocates the input before replacing a zero slice with
-        // an empty scan. Include disconnected arena entries in the budget.
-        const MAX_NODES: usize = 100_000;
-        let mut last = self.root;
-        if !self.visit_plan_occurrences(self.root, |id, _, _| {
-            last = last.max(id);
-            Ok(last < MAX_NODES)
-        })? {
-            return Ok(false);
-        }
-        let mut frame_bytes = 0usize;
-        let mut last_expr: Option<ExprId> = None;
-        for id in 0..=last {
-            self.nt.call_method1("set_node", (id,))?;
-            for expr in self.nt.call_method0("get_exprs")?.try_iter()? {
-                let id = attr(&expr?, "node")?;
-                last_expr = last_expr.max(Some(id));
-            }
-            if let Ok(node) = self.nt.call_method0("view_current_node") {
-                match kind(&node)?.as_str() {
-                    "DataFrameScan" => {
-                        let frame = node.getattr("df")?;
-                        let size: usize = frame.call_method0("estimated_size")?.extract()?;
-                        let width: usize = frame.call_method0("width")?.extract()?;
-                        frame_bytes = frame_bytes
-                            .saturating_add(size)
-                            .saturating_add(width.saturating_add(1).saturating_mul(4096));
-                        if frame_bytes > DSL_BYTE_BUDGET
-                            || !charge_dictionaries(
-                                frame.call_method0("dtypes")?.extract::<Vec<_>>()?,
-                                &mut frame_bytes,
-                                DSL_BYTE_BUDGET,
-                                true,
-                            )?
-                        {
-                            return Ok(false);
-                        }
-                    }
-                    "Join" => {
-                        let predicate = node.getattr("predicate")?;
-                        if !predicate.is_none() {
-                            last_expr = last_expr.max(Some(attr(&predicate, "node")?));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        // Literals under an opaque expression are still allocated before
-        // its root. Charge their payloads before the serializer makes a copy.
-        if let Some(last_expr) = last_expr {
-            if last_expr >= MAX_NODES {
-                return Ok(false);
-            }
-            let mut literal_bytes = 0usize;
-            for id in 0..=last_expr {
-                if let Ok(expr) = self.nt.call_method1("view_expression", (id,)) {
-                    let kind = kind(&expr)?;
-                    if matches!(kind.as_str(), "Literal" | "Cast")
-                        && !charge_dictionaries(
-                            [expr.getattr("dtype")?],
-                            &mut frame_bytes,
-                            DSL_BYTE_BUDGET,
-                            true,
-                        )?
-                    {
-                        return Ok(false);
-                    }
-                    if kind == "Literal"
-                        && !charge_literal(expr.getattr("value")?, &mut literal_bytes)?
-                    {
-                        return Ok(false);
-                    }
-                    if frame_bytes.saturating_add(literal_bytes) > DSL_BYTE_BUDGET {
-                        return Ok(false);
-                    }
-                }
-            }
-        }
-        Ok(true)
-    }
-}
-
-fn skips_pickling(error: &PyErr) -> bool {
-    error
-        .to_string()
-        .contains("plan metadata recovery skips Python pickling")
 }
 
 fn zero_slice(body: ShapeNode<'_>) -> bool {

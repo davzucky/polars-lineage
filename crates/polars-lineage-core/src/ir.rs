@@ -504,14 +504,41 @@ where
 
     let literal = Literal::deserialize(deserializer)?;
     let non_null = literal.non_null.or_else(|| {
-        if literal.dtype == "Null"
-            || literal.is_series
-            || matches!(literal.value.as_str(), "null" | "None")
-        {
-            // Legacy JSON used these spellings for both nulls and strings.
-            None
-        } else {
-            Some(true)
+        if literal.is_series {
+            return None;
+        }
+        let value = literal.value.as_str();
+        let null = matches!(value, "null" | "None");
+        // The old serializer used display strings for scalars and opaque objects.
+        match literal.dtype.as_str() {
+            "Null" => Some(false),
+            "Boolean" => match value {
+                "True" | "true" | "False" | "false" => Some(true),
+                _ if null => Some(false),
+                _ => None,
+            },
+            "Int8" | "Int16" | "Int32" | "Int64" | "Int128" => {
+                if null {
+                    Some(false)
+                } else {
+                    value.parse::<i128>().ok().map(|_| true)
+                }
+            }
+            "UInt8" | "UInt16" | "UInt32" | "UInt64" | "UInt128" => {
+                if null {
+                    Some(false)
+                } else {
+                    value.parse::<u128>().ok().map(|_| true)
+                }
+            }
+            "Float16" | "Float32" | "Float64" => {
+                if null {
+                    Some(false)
+                } else {
+                    value.parse::<f64>().ok().map(|_| true)
+                }
+            }
+            _ => None,
         }
     });
     Ok((

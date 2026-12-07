@@ -56,7 +56,9 @@ impl Walker<'_, '_> {
 
         let py = self.nt.py();
         let writer = Py::new(py, PlanWriter::default())?;
-        self.serialize_plan("serialize_json", writer.bind(py))?;
+        if !self.serialize_preflighted_plan_json(writer.bind(py))? {
+            return Ok(BTreeMap::new());
+        }
         let Some(joins) = writer.borrow_mut(py).take_joins() else {
             return Ok(BTreeMap::new());
         };

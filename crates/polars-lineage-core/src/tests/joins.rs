@@ -2004,6 +2004,9 @@ fn outer_join_distinct_reductions_follow_preserved_rows_through_projection() {
                     ("any", JoinKind::Left | JoinKind::Right, _) => {
                         assert_eq!(actual, [(dataset, "*")])
                     }
+                    ("any", JoinKind::Full, _) => {
+                        assert_eq!(actual, [(dataset, "*"), (other, "*")])
+                    }
                     ("unique" | "sum_flags" | "max", JoinKind::Left | JoinKind::Right, true) => {
                         assert_eq!(actual, [(dataset, name)], "{kind:?} {field}")
                     }
@@ -2012,6 +2015,103 @@ fn outer_join_distinct_reductions_follow_preserved_rows_through_projection() {
                             assert!(actual.contains(&key), "{kind:?} {field}: {actual:?}");
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn outer_join_existence_and_value_set_reductions_are_independent() {
+    let function = |name: &str, arg| ExprNode::Function {
+        name: name.into(),
+        args: vec![arg],
+        height: FunctionHeight::Preserving,
+        options: None,
+    };
+    let agg = |name: &str, arg| ExprNode::Agg {
+        name: name.into(),
+        args: vec![arg],
+    };
+    for (kind, dataset, name) in [
+        (JoinKind::Left, "dataframe_0", "x"),
+        (JoinKind::Right, "dataframe_1", "y"),
+        (JoinKind::Full, "dataframe_0", "x"),
+    ] {
+        for explode_mapping in [false, true] {
+            let result = analyze(&plan(
+                [
+                    memory(0, &["id", "x"]),
+                    memory(1, &["id", "y"]),
+                    join(kind.clone(), Some(false), &["id", "x", "id_r", "y"]),
+                    PlanNode::Select {
+                        input: 2,
+                        exprs: vec![
+                            named("any", 6),
+                            named("empty", 7),
+                            named("first_flag", 8),
+                            named("first_sorted", 9),
+                            named("last_sorted", 10),
+                            named("unique", 11),
+                        ],
+                        schema: schema(&[
+                            "any",
+                            "empty",
+                            "first_flag",
+                            "first_sorted",
+                            "last_sorted",
+                            "unique",
+                        ]),
+                    },
+                ],
+                [
+                    col("id"),
+                    col(name),
+                    function("BooleanFunction.IsFirstDistinct", 1),
+                    ExprNode::Sort {
+                        expr: 1,
+                        descending: true,
+                        nulls_last: Some(false),
+                    },
+                    literal(),
+                    ExprNode::Window {
+                        function: 1,
+                        partition_by: vec![4],
+                        order_by: vec![],
+                        order_options: None,
+                        explode_mapping,
+                        join_mapping: false,
+                        rolling: false,
+                    },
+                    agg("BooleanFunction.Any", 2),
+                    agg("BooleanFunction.IsEmpty", 2),
+                    agg("first_non_null", 2),
+                    agg("first", 3),
+                    agg("last", 3),
+                    agg("n_unique", 5),
+                ],
+            ))
+            .unwrap();
+            for field in ["empty", "any", "first_flag"] {
+                let actual = refs(deps(&result, field));
+                if kind == JoinKind::Full {
+                    assert_eq!(actual, [("dataframe_0", "*"), ("dataframe_1", "*")]);
+                } else {
+                    assert_eq!(actual, [(dataset, "*")]);
+                }
+            }
+            for field in ["first_sorted", "last_sorted", "unique"] {
+                let actual = refs(deps(&result, field));
+                if kind == JoinKind::Full {
+                    for expected in [
+                        (dataset, name),
+                        ("dataframe_0", "id"),
+                        ("dataframe_1", "id"),
+                    ] {
+                        assert!(actual.contains(&expected), "{field}: {actual:?}");
+                    }
+                } else {
+                    assert_eq!(actual, [(dataset, name)], "{field}");
                 }
             }
         }
