@@ -410,3 +410,53 @@ fn self_join_then_join_a_third_source_uses_correct_scope() {
         [("dataframe_0", "id"), ("dataframe_2", "id")]
     );
 }
+
+#[test]
+fn semi_and_anti_join_height_ignores_right_branch_order() {
+    for kind in [JoinKind::Semi, JoinKind::Anti, JoinKind::Inner] {
+        let graph = plan(
+            [
+                memory(0, &["y"]),
+                memory(1, &["z"]),
+                memory(2, &["y", "k"]),
+                PlanNode::Sort {
+                    input: 2,
+                    by: vec![named("k", 0)],
+                    schema: schema(&["y", "k"]),
+                },
+                PlanNode::HConcat {
+                    inputs: vec![1, 3],
+                    strict: true,
+                    schema: schema(&["z", "y", "k"]),
+                },
+                PlanNode::Join {
+                    input_left: 0,
+                    input_right: 4,
+                    join_type: kind.clone(),
+                    validation: JoinValidation::default(),
+                    left_on: vec![named("y", 1)],
+                    right_on: vec![named("y", 1)],
+                    suffix: "_right".into(),
+                    predicate: None,
+                    coalesce: None,
+                    schema: schema(if kind == JoinKind::Inner {
+                        &["y", "z", "k"]
+                    } else {
+                        &["y"]
+                    }),
+                },
+                PlanNode::Select {
+                    input: 5,
+                    exprs: vec![named("out", 2)],
+                    schema: schema(&["out"]),
+                },
+            ],
+            [col("k"), col("y"), ExprNode::Len],
+        );
+        let out = analyze(&graph).unwrap();
+        assert_eq!(
+            refs(deps(&out, "out")).contains(&("dataframe_2", "k")),
+            kind == JoinKind::Inner
+        );
+    }
+}

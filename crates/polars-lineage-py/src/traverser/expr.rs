@@ -244,7 +244,7 @@ impl<'py> Walker<'_, 'py> {
             "row_encode" => &[".row_encode("],
             // Polars reports "list.eval" for both list and array evaluation.
             "list.eval" | "arr.eval" | "array.eval" => {
-                &[".list.eval(", ".array.eval(", ".arr.eval("]
+                &[".list.eval(", ".list.agg(", ".array.eval(", ".arr.eval("]
             }
             _ => &[],
         };
@@ -286,7 +286,7 @@ impl<'py> Walker<'_, 'py> {
                 }
             }
             let description = match marker {
-                Some(".list.eval(") => "opaque_udf:list.eval",
+                Some(".list.eval(" | ".list.agg(") => "opaque_udf:list.eval",
                 Some(".arr.eval(" | ".array.eval(") => "opaque_udf:arr.eval",
                 _ if error == "anonymousfunction" => "opaque_udf:python expression",
                 _ => error,
@@ -881,7 +881,7 @@ fn opaque_operands<'a>(expr: &str, markers: &'a [&'a str]) -> Vec<Operand<'a>> {
             let display = end.map(|end| &expr[start..end]);
             let recover = matches!(
                 marker,
-                ".cat." | ".bin." | ".list.eval(" | ".array.eval(" | ".arr.eval("
+                ".cat." | ".bin." | ".list.eval(" | ".list.agg(" | ".array.eval(" | ".arr.eval("
             );
             (
                 Some(marker),
@@ -979,20 +979,55 @@ fn recover_builtin(
                     },
                 }
             }
-            ("list", "eval", "element().unique()" | "element().unique_stable()") => {
+            ("", "over", arguments) => {
+                // List evaluation requires a list receiver. Recover the window's
+                // partition and ordering from the display when the visitor omits it.
+                let (partitions, tail) = split_expressions(
+                    arguments
+                        .strip_prefix("partition_by: ")
+                        .unwrap_or(arguments)
+                        .strip_prefix('[')?,
+                );
+                let partition_by = partitions
+                    .into_iter()
+                    .map(|arg| recover_builtin(arg, scope, nodes, depth + 1))
+                    .collect::<Option<_>>()?;
+                let order_by = if tail.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![recover_builtin(
+                        tail.strip_prefix(", order_by: ")?,
+                        scope,
+                        nodes,
+                        depth + 1,
+                    )?]
+                };
+                ExprNode::Window {
+                    function: expr,
+                    partition_by,
+                    order_by,
+                    join_mapping: true,
+                    explode_mapping: false,
+                    rolling: false,
+                }
+            }
+            ("list", "eval" | "agg", arg) if named_columns(arg).is_empty() => {
+                let name = match arg {
+                    "element().unique()" => "ListFunction.Unique",
+                    "element().unique_stable()" => "ListFunction.Unique(stable)",
+                    "element().reverse()" => "ListFunction.Reverse",
+                    "element().n_unique()" => "ListFunction.NUnique",
+                    "element().null_count()" => "ListFunction.NullCount",
+                    _ => "ListFunction.Eval",
+                };
                 ExprNode::Function {
-                    name: "ListFunction.Unique".into(),
+                    name: name.into(),
                     args: vec![expr],
                     height: FunctionHeight::Elementwise,
                 }
             }
-            ("list" | "arr" | "array", "eval", "element().reverse()") => ExprNode::Function {
-                name: if namespace == "list" {
-                    "ListFunction.Reverse"
-                } else {
-                    "ArrayFunction.Reverse"
-                }
-                .into(),
+            ("arr" | "array", "eval", "element().reverse()") => ExprNode::Function {
+                name: "ArrayFunction.Reverse".into(),
                 args: vec![expr],
                 height: FunctionHeight::Elementwise,
             },

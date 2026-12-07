@@ -6,7 +6,7 @@ use crate::model::TransformationSubtype::{Filter as FilterEffect, *};
 use crate::LineageError;
 
 use super::provenance::{Columns, Provenance};
-use super::{postorder, RowSources};
+use super::{postorder, OrderEpoch, RowSources};
 
 #[derive(Default)]
 pub(super) struct ProjectionHeight {
@@ -48,13 +48,11 @@ impl ProjectionHeight {
 
     pub fn rows(&self, input: &RowSources) -> RowSources {
         let mut rows = if self.inherits_input {
+            input.frame_scope()
+        } else if self.has_series_literal {
             RowSources {
-                presence: input.presence.clone(),
-                multiplicity: input.multiplicity.clone(),
-                ordering: input.ordering.clone(),
-                position_anchor: input.position_anchor.clone(),
-                branch_order: input.branch_order.clone(),
-                ..RowSources::default()
+                position_epochs: input.position_epochs.clone(),
+                ..input.positional_scope()
             }
         } else if self.inherits_presence {
             RowSources {
@@ -97,6 +95,12 @@ struct StructRows {
     height_controls: Option<RowSources>,
 }
 
+struct SortRows {
+    rows: Option<Rc<RowSources>>,
+    height_keys: Vec<ExprId>,
+    preserves_input_height: bool,
+}
+
 /// Expressions are scoped to a node's inputs. A shared expression ID can
 /// resolve to different columns when evaluated against another input.
 pub(super) struct Expressions<'a> {
@@ -107,10 +111,9 @@ pub(super) struct Expressions<'a> {
     nonempty_group: bool,
     window_heights: BTreeMap<ScopedExpr, ProjectionHeight>,
     struct_rows: BTreeMap<ScopedExpr, StructRows>,
-    sort_height_keys: BTreeMap<ScopedExpr, Vec<ExprId>>,
     distinct_rows: BTreeMap<ScopedExpr, (Provenance, bool)>,
     memo: BTreeMap<ScopedExpr, Rc<Provenance>>,
-    unordered: BTreeMap<ScopedExpr, Rc<Provenance>>,
+    sort_rows: BTreeMap<ScopedExpr, SortRows>,
 }
 
 impl<'a> Expressions<'a> {
@@ -128,10 +131,9 @@ impl<'a> Expressions<'a> {
             nonempty_group: false,
             window_heights: BTreeMap::new(),
             struct_rows: BTreeMap::new(),
-            sort_height_keys: BTreeMap::new(),
             distinct_rows: BTreeMap::new(),
             memo: BTreeMap::new(),
-            unordered: BTreeMap::new(),
+            sort_rows: BTreeMap::new(),
         }
     }
 
@@ -153,9 +155,14 @@ impl<'a> Expressions<'a> {
         &self,
         exprs: impl IntoIterator<Item = ExprId>,
     ) -> Result<Option<RowSources>, LineageError> {
-        if self.row_sources.column_rows.is_empty() {
-            return Ok(None);
-        }
+        self.collect_referenced_rows(exprs, false)
+    }
+
+    fn collect_referenced_rows(
+        &self,
+        exprs: impl IntoIterator<Item = ExprId>,
+        include_frame: bool,
+    ) -> Result<Option<RowSources>, LineageError> {
         let mut scopes = Vec::new();
         let mut visited = BTreeSet::new();
         let mut pending: Vec<_> = exprs.into_iter().collect();
@@ -168,6 +175,9 @@ impl<'a> Expressions<'a> {
                 continue;
             }
             match self.expression(id)? {
+                ExprNode::Column(_) if include_frame => {
+                    scopes.push(Rc::new(self.row_sources.frame_scope()));
+                }
                 ExprNode::Opaque {
                     referenced_columns, ..
                 } => {
@@ -204,6 +214,14 @@ impl<'a> Expressions<'a> {
                     members.push(name);
                     id = *expr;
                 }
+                ExprNode::Sort { .. } | ExprNode::SortBy { .. } => {
+                    break (
+                        self.sort_rows
+                            .get(&(id, self.nonempty_group))
+                            .and_then(|sort| sort.rows.clone()),
+                        None,
+                    );
+                }
                 ExprNode::Struct { .. } => {
                     break self.struct_rows.get(&(id, self.nonempty_group)).map_or(
                         (None, None),
@@ -225,27 +243,54 @@ impl<'a> Expressions<'a> {
     }
 
     pub fn projected_rows(&self, id: ExprId) -> Result<Option<RowSources>, LineageError> {
+        self.projection_scope(id, false)
+    }
+
+    pub fn alignment_scope(&self, id: ExprId) -> Result<Option<RowSources>, LineageError> {
+        self.projection_scope(id, true)
+    }
+
+    fn projection_scope(
+        &self,
+        id: ExprId,
+        include_frame: bool,
+    ) -> Result<Option<RowSources>, LineageError> {
         if let (Some(scope), _) = self.inherited_scope(id)? {
             return Ok(Some(scope.as_ref().clone()));
         }
         let height = self.projection_height([id])?;
         if !height.inherits_input && self.has_positional_operand(id)? {
             let mut rows = height.rows(self.row_sources);
-            rows.position_anchor = Some(self.row_sources.ordering.clone());
+            let position = self.row_sources.positional_scope();
+            rows.epochs = position.epochs;
+            rows.branch_order = position.branch_order;
             return Ok(Some(rows));
         }
-        Ok(height.scoped_rows())
+        Ok(height.scoped_rows().or_else(|| {
+            (include_frame && height.inherits_input).then(|| height.rows(self.row_sources))
+        }))
     }
 
     fn struct_rows(&self, id: ExprId, fields: &[NamedExpr]) -> Result<StructRows, LineageError> {
         let height = self.projection_height([id])?;
         let mut rows = height.operand_rows(self.row_sources);
+        if let Some(alignment) = RowSources::combine_scopes(
+            fields
+                .iter()
+                .map(|field| self.alignment_scope(field.expr))
+                .collect::<Result<Vec<_>, _>>()?
+                .iter()
+                .flatten(),
+        ) {
+            rows.epochs = alignment.epochs;
+            rows.branch_order = alignment.branch_order;
+        }
         let mut members = Vec::new();
         let mut height_controls = Vec::new();
         let mut multiplicity = Vec::new();
         for field in fields {
             let height = self.projection_height([field.expr])?;
-            let scope = self.projected_rows(field.expr)?;
+            let scope = self.alignment_scope(field.expr)?;
             if !height.preserves_input_height() && !height.is_fixed() {
                 let controls = height.operand_rows(self.row_sources);
                 height_controls.push(controls.presence);
@@ -257,7 +302,7 @@ impl<'a> Expressions<'a> {
         let multiplicity = Provenance::merge(multiplicity);
         for (name, scope) in members {
             if scope.is_some() || !height_controls.is_empty() || !multiplicity.is_empty() {
-                let mut scope = scope.unwrap_or_default();
+                let mut scope = scope.unwrap_or_else(|| rows.frame_scope());
                 scope.add_presence(height_controls.clone());
                 scope.add_multiplicity(multiplicity.clone());
                 rows.column_rows.insert(name, Rc::new(scope));
@@ -304,9 +349,6 @@ impl<'a> Expressions<'a> {
                     let height = self.projection_height([function])?;
                     self.nonempty_group = grouped;
                     self.window_heights.insert((expr, grouped), height);
-                }
-                if let Some(value) = self.evaluate_unordered(expr)? {
-                    self.unordered.insert((expr, grouped), value);
                 }
                 let value = self.evaluate(expr)?;
                 self.memo.insert((expr, grouped), value);
@@ -411,9 +453,15 @@ impl<'a> Expressions<'a> {
                     height.may_drop_rows = true;
                     height.order_sensitive |= !self.permutation_equivariant([*idx])?;
                 }
-                SortBy { expr, .. } => {
-                    pending.push(*expr);
-                    pending.extend(&self.sort_height_keys[&(id, self.nonempty_group)]);
+                Sort { expr } | SortBy { expr, .. } => {
+                    let sort = &self.sort_rows[&(id, self.nonempty_group)];
+                    if sort.preserves_input_height {
+                        height.inherits_input = true;
+                        height.scopes.extend(sort.rows.clone());
+                    } else {
+                        pending.push(*expr);
+                        pending.extend(&sort.height_keys);
+                    }
                 }
                 TopKBy { expr, k, by } => {
                     pending.push(*expr);
@@ -504,7 +552,6 @@ impl<'a> Expressions<'a> {
                 | BinaryExpr { .. }
                 | Cast { .. }
                 | Ternary { .. }
-                | Sort { .. }
                 | Struct { .. }
                 | ConcatList { .. } => pending.extend(self.children(id)?),
             }
@@ -566,8 +613,6 @@ impl<'a> Expressions<'a> {
                 continue;
             }
             let expr = self.expression(id)?;
-            let strip_sorts =
-                strip_sorts && self.unordered.contains_key(&(id, self.nonempty_group));
             if strip_sorts {
                 if let ExprNode::Sort { expr } | ExprNode::SortBy { expr, .. } = expr {
                     pending.push((*expr, true));
@@ -599,44 +644,6 @@ impl<'a> Expressions<'a> {
         args: &[ExprId],
     ) -> Result<bool, LineageError> {
         self.permutation_equivariant_with_sorts(args.iter().copied(), true)
-    }
-
-    fn evaluate_unordered(&mut self, id: ExprId) -> Result<Option<Rc<Provenance>>, LineageError> {
-        let expr = self.expression(id)?;
-        if let ExprNode::Sort { expr } | ExprNode::SortBy { expr, .. } = expr {
-            return Ok(Some(Rc::clone(self.unordered_value(*expr))));
-        }
-        if self.unordered.is_empty() || !Self::is_elementwise(expr) {
-            return Ok(None);
-        }
-        let children = self.children(id)?;
-        let Some((child, value)) = children.iter().find_map(|&child| {
-            let key = (child, self.nonempty_group);
-            self.unordered
-                .get(&key)
-                .map(|value| (key, Rc::clone(value)))
-        }) else {
-            return Ok(None);
-        };
-        for other in children.into_iter().filter(|&other| other != child.0) {
-            // A second row-varying operand shares row positions with the
-            // sorted operand. The sort may change the pairs that meet.
-            let height = self.projection_height([other])?;
-            if !height.is_fixed() || height.has_series_literal {
-                return Ok(None);
-            }
-        }
-        // Reuse the elementwise evaluation so casts, nulls and masking retain
-        // their usual provenance. The real operands still determine height.
-        let sorted = self.memo.insert(child, value).expect("evaluated child");
-        let value = self.evaluate(id);
-        self.memo.insert(child, sorted);
-        value.map(Some)
-    }
-
-    fn unordered_value(&self, id: ExprId) -> &Rc<Provenance> {
-        let key = (id, self.nonempty_group);
-        self.unordered.get(&key).unwrap_or_else(|| &self.memo[&key])
     }
 
     fn uses_row_order(&self, id: ExprId) -> Result<bool, LineageError> {
@@ -682,55 +689,35 @@ impl<'a> Expressions<'a> {
         Ok(false)
     }
 
+    fn tracks_alignment(&self) -> bool {
+        !self.row_sources.column_rows.is_empty()
+            || !self.row_sources.position_epochs.is_empty()
+            || !self.row_sources.epochs.is_empty()
+            || !self.sort_rows.is_empty()
+    }
+
     fn paired_control(
         &self,
         operands: impl IntoIterator<Item = ExprId>,
         include_aggregates: bool,
     ) -> Result<Provenance, LineageError> {
-        let mut scopes = Vec::new();
-        let mut positional = false;
-        let mut uses_frame_order = false;
-        for operand in operands {
-            if include_aggregates {
-                scopes.extend(self.referenced_rows([operand])?);
-            } else {
-                let height = self.projection_height([operand])?;
-                if let Some(rows) = height.scoped_rows() {
-                    scopes.push(rows);
-                } else if height.inherits_input {
-                    uses_frame_order = true;
-                }
-                positional |= self.has_positional_operand(operand)?;
-            }
-        }
-        if include_aggregates && scopes.len() < 2 {
+        if !self.tracks_alignment() {
             return Ok(Provenance::default());
         }
-        let alignment = RowSources::paired_order(&scopes).map(|order| {
-            Provenance::merge(
-                std::iter::once(order)
-                    .chain(scopes.iter().map(|rows| rows.all().without_row_counts())),
-            )
-        });
-        let positions_meet_data =
-            uses_frame_order || scopes.iter().any(|rows| rows.position_anchor.is_none());
-        let literal_order = positional.then(|| {
-            if uses_frame_order {
-                self.row_sources.ordering.clone()
+        let mut scopes = Vec::new();
+        for operand in operands {
+            scopes.extend(if include_aggregates {
+                self.collect_referenced_rows([operand], true)?
             } else {
-                Provenance::merge(scopes.iter().map(|rows| rows.ordering.clone()))
-            }
-        });
-        let anchor_order = scopes
-            .iter()
-            .filter_map(|rows| rows.position_anchor.clone())
-            .filter(|_| positions_meet_data);
-        Ok(Provenance::merge(
-            alignment
-                .into_iter()
-                .chain(literal_order)
-                .chain(anchor_order),
-        ))
+                self.alignment_scope(operand)?
+            });
+        }
+        let Some(order) = RowSources::paired_order(&scopes) else {
+            return Ok(Provenance::default());
+        };
+        Ok(Provenance::merge(std::iter::once(order).chain(
+            scopes.iter().map(|rows| rows.all().without_row_counts()),
+        )))
     }
 
     fn reads_row_positions(&self, id: ExprId) -> Result<bool, LineageError> {
@@ -793,12 +780,11 @@ impl<'a> Expressions<'a> {
             return Provenance::default();
         };
         Provenance::merge(
-            std::iter::once(
-                self.unordered_value(receiver)
-                    .as_ref()
-                    .clone()
-                    .into_list_value(),
-            )
+            std::iter::once({
+                let mut value = self.get(receiver);
+                value.row_order = None;
+                value.into_list_value()
+            })
             .chain(settings.iter().map(|&id| self.get(id).into_list_value())),
         )
     }
@@ -1105,7 +1091,16 @@ impl<'a> Expressions<'a> {
                     self.select_positions(*expr, name, Provenance::default())?
                 }
                 _ => {
-                    let first = args.first().map(|&id| self.get(id)).unwrap_or_default();
+                    let mut first = args.first().map(|&id| self.get(id)).unwrap_or_default();
+                    let list_order = if list_ignores_element_order(name) {
+                        first.list_order = None;
+                        None
+                    } else if list_preserves_element_order_dependency(name) {
+                        first.list_order.take()
+                    } else {
+                        first = first.observe_list_order();
+                        None
+                    };
                     let length = first
                         .list_length
                         .as_deref()
@@ -1134,10 +1129,12 @@ impl<'a> Expressions<'a> {
                     let mut values = if length.is_some() {
                         Provenance::merge([first, self.many(&args[1..])])
                     } else {
-                        self.many(args)
+                        let rest = args.get(1..).unwrap_or_default();
+                        Provenance::merge([first.into_list_value(), self.many(rest)])
                     }
                     .direct(Transformation, name, is_masking(name))
                     .with_list_length(length);
+                    values.list_order = list_order;
                     if let Some((non_null, sources)) = nulls {
                         values.outer_non_null = non_null;
                         values.outer_nulls = Some(Rc::new(sources));
@@ -1160,7 +1157,10 @@ impl<'a> Expressions<'a> {
                 }
             },
             ExprNode::Struct { fields } => {
-                if !self.row_sources.column_rows.is_empty() || self.has_positional_operand(id)? {
+                let height = self.projection_height([id])?;
+                if (!height.is_fixed() || height.has_series_literal)
+                    && (!height.preserves_input_height() || self.tracks_alignment())
+                {
                     let rows = self.struct_rows(id, fields)?;
                     self.struct_rows.insert((id, self.nonempty_group), rows);
                 }
@@ -1182,7 +1182,7 @@ impl<'a> Expressions<'a> {
                 if matches!(name.as_str(), "null_count" | "BooleanFunction.HasNulls")
                     && args.len() == 1 =>
             {
-                let operand = self.unordered_value(args[0]);
+                let operand = self.get(args[0]);
                 if operand.outer_non_null {
                     Provenance::default().with_non_null_outer()
                 } else {
@@ -1223,12 +1223,14 @@ impl<'a> Expressions<'a> {
                         .operand_rows(self.row_sources)
                         .all()
                         .indirect(None, "implode list length");
-                    let values =
-                        self.many(args)
-                            .observe_nulls()
-                            .direct(Aggregation, name, is_masking(name));
+                    let mut values = self.many(args);
+                    let order = values.row_order.take();
+                    let values = values
+                        .observe_nulls()
+                        .direct(Aggregation, name, is_masking(name));
                     let mut list = values.with_list_length(Some(size));
                     list.outer_non_null = true;
+                    list.list_order = order;
                     list
                 } else {
                     let operands = if matches!(name.as_str(), "quantile" | "index_of") {
@@ -1331,10 +1333,8 @@ impl<'a> Expressions<'a> {
                 let height = &self.window_heights[&(id, self.nonempty_group)];
                 let produces_list =
                     *join_mapping && (!height.is_fixed() || height.has_series_literal);
-                let ordered_values = !order_by.is_empty()
-                    && (produces_list
-                        || height.order_sensitive
-                        || self.uses_row_order(*function)?);
+                let body_uses_order = height.order_sensitive || self.uses_row_order(*function)?;
+                let ordered_values = !order_by.is_empty() && (produces_list || body_uses_order);
                 let ordering = self.window_keys(order_by, "window ordering", ordered_values)?;
                 let alignment = self.paired_control(
                     std::iter::once(*function)
@@ -1383,46 +1383,87 @@ impl<'a> Expressions<'a> {
                 if value.has_identity() {
                     value = value.transform_values(Transformation, "window function");
                 }
-                let mut value = value
-                    .with_control(&Provenance::merge([partition, ordering, alignment]))
-                    .with_list_length(length);
-                if produces_list {
+                let mut value = if produces_list {
                     let rows = height.operand_rows(self.row_sources);
-                    value = value.with_non_null_outer();
-                    value.with_value_control(rows.ordering);
-                }
+                    let mut order = Provenance::merge(
+                        [rows.ordering, ordering.clone()]
+                            .into_iter()
+                            .chain(value.row_order.take().as_deref().cloned()),
+                    );
+                    let alignment = if ordered_values && !body_uses_order {
+                        let content_alignment = self.paired_control(
+                            std::iter::once(*function).chain(partition_by.iter().copied()),
+                            true,
+                        )?;
+                        order.with_value_control(alignment);
+                        content_alignment
+                    } else {
+                        alignment
+                    };
+                    value.list_order = Some(Rc::new(order));
+                    let content = Provenance::merge(
+                        [partition, alignment]
+                            .into_iter()
+                            .chain(body_uses_order.then_some(ordering)),
+                    );
+                    value.with_non_null_outer().with_control(&content)
+                } else {
+                    value.with_control(&Provenance::merge([partition, ordering, alignment]))
+                };
+                value = value.with_list_length(length);
                 value
             }
-            ExprNode::Sort { expr } => {
-                let values =
-                    self.select_values(*expr, Transformation, "sort", Provenance::default());
-                self.with_operand_height(values, "sort", [*expr], true)?
-            }
-            ExprNode::SortBy { expr, by } => {
+            ExprNode::Sort { expr } | ExprNode::SortBy { expr, .. } => {
+                let (name, by) = match self.expression(id)? {
+                    ExprNode::SortBy { by, .. } => ("sort by", by.as_slice()),
+                    _ => ("sort", &[][..]),
+                };
+                let receiver_height = self.projection_height([*expr])?;
                 let mut height_keys = Vec::new();
-                let receiver_preserves_height =
-                    self.projection_height([*expr])?.preserves_input_height();
                 for &key in by {
-                    if !receiver_preserves_height
+                    if !receiver_height.preserves_input_height()
                         || !self.projection_height([key])?.preserves_input_height()
                     {
                         height_keys.push(key);
                     }
                 }
-                self.sort_height_keys
-                    .insert((id, self.nonempty_group), height_keys);
-                let values = self.select_values(
-                    *expr,
-                    Transformation,
-                    "sort by",
-                    self.many(by).indirect(Sort, "sort by"),
+                let operands = std::iter::once(*expr).chain(height_keys.iter().copied());
+                let height = self.projection_height(operands.clone())?;
+                let values = self.select_values(*expr, Transformation, name, Provenance::default());
+                let mut values = self.with_operand_height(values, name, operands, true)?;
+                let mut rows = None;
+                if !height.is_fixed() || height.has_series_literal {
+                    let mut scope = height.operand_rows(self.row_sources);
+                    let order = if by.is_empty() {
+                        // Sorting by value can change alignment even without an explicit key.
+                        self.get(*expr).into_list_value().indirect(Sort, name)
+                    } else {
+                        self.many(by).indirect(Sort, name)
+                    };
+                    let alignment = self
+                        .paired_control(std::iter::once(*expr).chain(by.iter().copied()), false)?;
+                    let order = Provenance::merge([order, alignment]);
+                    scope
+                        .epochs
+                        .insert(OrderEpoch::ExprSort(self.node, id), order.clone());
+                    scope.add_ordering(order.clone());
+                    rows = Some(Rc::new(scope));
+                    if !by.is_empty() {
+                        values.row_order = Some(Rc::new(Provenance::merge(
+                            std::iter::once(order).chain(values.row_order.as_deref().cloned()),
+                        )));
+                    }
+                }
+                self.sort_rows.insert(
+                    (id, self.nonempty_group),
+                    SortRows {
+                        rows,
+                        preserves_input_height: receiver_height.preserves_input_height()
+                            && height_keys.is_empty(),
+                        height_keys,
+                    },
                 );
-                self.with_operand_height(
-                    values,
-                    "sort by",
-                    std::iter::once(*expr).chain(by.iter().copied()),
-                    true,
-                )?
+                values
             }
             ExprNode::TopKBy { expr, k, by } => {
                 let values = self.select_values(
@@ -1494,35 +1535,38 @@ impl<'a> Expressions<'a> {
                 value
             }
         };
-        let result = if !self.row_sources.ordering.is_empty() && self.reads_row_positions(id)? {
+        let mut result = result;
+        if self.reads_row_positions(id)? {
             let scope = self.referenced_rows(self.children(id)?)?;
             let rows = scope.as_ref().unwrap_or(self.row_sources);
-            let mut result = result;
             if matches!(expr, ExprNode::Agg { name, .. } if name == "implode") {
-                result.with_value_control(rows.ordering.clone());
-                result
+                result.list_order = Some(Rc::new(Provenance::merge(
+                    std::iter::once(rows.ordering.clone())
+                        .chain(result.list_order.as_deref().cloned()),
+                )));
             } else {
-                result.with_control(&rows.ordering)
+                result = result.observe_row_order().with_control(&rows.ordering);
             }
-        } else {
-            result
-        };
+        }
+        if let ExprNode::Agg { name, .. } = expr {
+            if is_order_invariant_reduction(name) {
+                result.row_order = None;
+            } else {
+                result = result.observe_row_order();
+            }
+        }
         let result = match expr {
             ExprNode::BinaryExpr { .. }
             | ExprNode::ConcatList { .. }
             | ExprNode::Ternary { .. }
             | ExprNode::Filter { .. }
-            | ExprNode::SortBy { .. }
             | ExprNode::TopKBy { .. }
             | ExprNode::Agg { .. }
             | ExprNode::MinMaxBy { .. }
             | ExprNode::Function { .. }
             | ExprNode::Struct { .. } => {
                 let children = self.children(id)?;
-                if children.len() < 2
-                    || (self.row_sources.column_rows.is_empty()
-                        && self.row_sources.ordering.is_empty())
-                {
+                if children.len() < 2 {
                     result
                 } else {
                     let control = self.paired_control(children, false)?;
@@ -1616,12 +1660,40 @@ fn reduction_can_return_null_on_empty(name: &str) -> bool {
     )
 }
 
+fn list_ignores_element_order(name: &str) -> bool {
+    matches!(
+        name,
+        "ListFunction.Sum"
+            | "ListFunction.Min"
+            | "ListFunction.Max"
+            | "ListFunction.Mean"
+            | "ListFunction.Median"
+            | "ListFunction.Std"
+            | "ListFunction.Var"
+            | "ListFunction.NUnique"
+            | "ListFunction.CountMatches"
+            | "ListFunction.Any"
+            | "ListFunction.All"
+            | "ListFunction.NullCount"
+            | "ListFunction.Sort"
+            | "ListFunction.Unique"
+    )
+}
+
+fn list_preserves_element_order_dependency(name: &str) -> bool {
+    matches!(
+        name,
+        "ListFunction.Reverse" | "ListFunction.Unique(stable)" | "ListFunction.DropNulls"
+    )
+}
+
 fn list_transform_preserves_outer_nulls(name: &str) -> bool {
     matches!(
         name,
         "ListFunction.Sort"
             | "ListFunction.Reverse"
             | "ListFunction.Unique"
+            | "ListFunction.Unique(stable)"
             | "ListFunction.DropNulls"
             | "ListFunction.Slice"
             | "ListFunction.GatherEvery"

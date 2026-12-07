@@ -2307,7 +2307,7 @@ fn branch_alignment_survives_union_horizontal_extend_and_joins() {
 }
 
 #[test]
-fn sorted_frame_position_anchors_and_join_window_list_order() {
+fn sorted_frame_position_epochs_and_join_window_list_order() {
     let schema_in = schema(&["x", "g", "k"]);
     let agg = |expr| ExprNode::Agg {
         name: "sum".into(),
@@ -2395,6 +2395,7 @@ fn sorted_frame_position_anchors_and_join_window_list_order() {
             list("Length"),
             agg(0),
             ExprNode::Len,
+            list("Sum"),
         ],
     );
     for (input, expr, depends_on_k) in [
@@ -2406,6 +2407,8 @@ fn sorted_frame_position_anchors_and_join_window_list_order() {
         (3, 12, false),
         (6, 13, true),
         (7, 14, false),
+        (6, 14, false),
+        (3, 15, false),
     ] {
         graph.nodes.insert(
             8,
@@ -2421,6 +2424,127 @@ fn sorted_frame_position_anchors_and_join_window_list_order() {
             depends_on_k,
             "input {input}, expr {expr}: {:?}",
             refs(deps(&out, "out"))
+        );
+    }
+}
+
+#[test]
+fn position_epochs_survive_union_and_do_not_change_standalone_counts() {
+    let index = |input, name: &str, fields: &[&str]| PlanNode::MapFunction {
+        input,
+        function: MapFunctionKind::RowIndex {
+            name: name.into(),
+            offset: 0,
+        },
+        schema: schema(fields),
+    };
+    let agg = |name: &str, arg| ExprNode::Agg {
+        name: name.into(),
+        args: vec![arg],
+    };
+    let mul = |left, right| ExprNode::BinaryExpr {
+        left,
+        right,
+        op: "Operator.Multiply".into(),
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "k"]),
+            index(0, "i", &["x", "k", "i"]),
+            PlanNode::Sort {
+                input: 1,
+                by: vec![named("k", 1)],
+                schema: schema(&["x", "k", "i"]),
+            },
+            index(2, "j", &["x", "k", "i", "j"]),
+            PlanNode::Filter {
+                input: 3,
+                predicate: named("x", 0),
+                schema: schema(&["x", "k", "i", "j"]),
+            },
+            PlanNode::Distinct {
+                input: 3,
+                subset: Some(vec!["j".into()]),
+                keep: Some("first".into()),
+                schema: schema(&["x", "k", "i", "j"]),
+            },
+            PlanNode::HStack {
+                input: 2,
+                exprs: vec![named("w", 8)],
+                schema: schema(&["x", "k", "i", "w"]),
+            },
+            memory(1, &["x", "w"]),
+            PlanNode::Union {
+                inputs: vec![6, 7],
+                schema: schema(&["x", "w"]),
+            },
+            PlanNode::Select {
+                input: 3,
+                exprs: vec![],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("k"),
+            col("i"),
+            col("j"),
+            mul(2, 3),
+            agg("sum", 4),
+            agg("sum", 3),
+            agg("n_unique", 3),
+            ExprNode::Literal {
+                value: "[1, 4]".into(),
+                dtype: "Int64".into(),
+                is_series: true,
+                non_null: true,
+            },
+            col("w"),
+            mul(0, 9),
+            agg("sum", 10),
+            agg("sum", 0),
+            agg("sum", 9),
+            ExprNode::Len,
+        ],
+    );
+    for (input, expr, expected) in [
+        (3, 5, vec![("dataframe_0", "*"), ("dataframe_0", "k")]),
+        (3, 7, vec![("dataframe_0", "*")]),
+        (
+            4,
+            6,
+            vec![
+                ("dataframe_0", "*"),
+                ("dataframe_0", "k"),
+                ("dataframe_0", "x"),
+            ],
+        ),
+        (5, 14, vec![("dataframe_0", "*")]),
+        (
+            8,
+            11,
+            vec![
+                ("dataframe_0", "k"),
+                ("dataframe_0", "x"),
+                ("dataframe_1", "w"),
+                ("dataframe_1", "x"),
+            ],
+        ),
+        (8, 12, vec![("dataframe_0", "x"), ("dataframe_1", "x")]),
+        (8, 13, vec![("dataframe_1", "w")]),
+    ] {
+        graph.nodes.insert(
+            9,
+            PlanNode::Select {
+                input,
+                exprs: vec![named("out", expr)],
+                schema: schema(&["out"]),
+            },
+        );
+        assert_eq!(
+            refs(deps(&analyze(&graph).unwrap(), "out")),
+            expected,
+            "input {input}, expr {expr}"
         );
     }
 }

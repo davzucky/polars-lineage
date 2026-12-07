@@ -45,6 +45,9 @@ pub(super) struct Provenance {
     opaque_members: Option<Rc<Self>>,
     // Some(empty) means the list length is independent of input values.
     pub list_length: Option<Rc<Self>>,
+    // Permutations change positions without changing the multiset.
+    pub row_order: Option<Rc<Self>>,
+    pub list_order: Option<Rc<Self>>,
     // Some(empty) means the value itself cannot nullify the outer container.
     pub outer_nulls: Option<Rc<Self>>,
     // Outer joins can replace these values with nulls. Keep match controls
@@ -173,7 +176,7 @@ impl Provenance {
     }
 
     pub fn output_value(&self) -> Self {
-        let (mut value, member_nulls) = self.clone().flatten_value();
+        let (mut value, member_nulls) = self.clone().observe_row_order().flatten_value();
         let exposed = value.exposed_nullability.take();
         Self::merge(
             [value, member_nulls]
@@ -182,7 +185,22 @@ impl Provenance {
         )
     }
 
+    pub fn observe_row_order(mut self) -> Self {
+        if let Some(order) = self.row_order.take() {
+            self.with_value_control(order.as_ref().clone());
+        }
+        self
+    }
+
+    pub fn observe_list_order(mut self) -> Self {
+        if let Some(order) = self.list_order.take() {
+            self.with_value_control(order.as_ref().clone());
+        }
+        self
+    }
+
     fn flatten_value(mut self) -> (Self, Self) {
+        self = self.observe_list_order();
         if self.members.is_none() && self.list_length.is_none() {
             return (self, Self::default());
         }
@@ -191,6 +209,8 @@ impl Provenance {
         let mut member_nulls = Vec::new();
         while let Some(field) = fields.pop() {
             if !std::ptr::eq(field, &self) {
+                lengths.extend(field.row_order.as_deref().cloned());
+                lengths.extend(field.list_order.as_deref().cloned());
                 member_nulls.extend(field.nullability.as_deref().cloned());
                 member_nulls.extend(field.exposed_nullability.as_deref().cloned());
             }
@@ -309,6 +329,8 @@ impl Provenance {
             } else {
                 result.opaque_members = None;
             }
+            Self::merge_nullability(&mut result.row_order, part.row_order);
+            Self::merge_nullability(&mut result.list_order, part.list_order);
             Self::merge_nullability(&mut result.nullability, part.nullability);
             Self::merge_nullability(&mut result.exposed_nullability, part.exposed_nullability);
             for (path, steps) in part.paths {
@@ -391,7 +413,9 @@ impl Provenance {
             );
             length
         } else {
-            self.clone()
+            let mut value = self.clone();
+            value.list_order = None;
+            value
         }
     }
 
@@ -401,6 +425,7 @@ impl Provenance {
     }
 
     pub fn into_list_value(mut self) -> Self {
+        self = self.observe_list_order();
         if self.members.is_some() {
             let (value, member_nulls) = self.flatten_value();
             return value.with_control(&member_nulls);

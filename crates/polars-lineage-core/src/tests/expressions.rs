@@ -1187,3 +1187,124 @@ fn invariant_reductions_strip_only_permutations_of_their_receiver() {
         }
     }
 }
+
+#[test]
+fn scalar_struct_field_has_fixed_projection_height() {
+    let mut graph = plan(
+        [
+            memory(0, &["x"]),
+            memory(1, &["keep"]),
+            PlanNode::HConcat {
+                inputs: vec![0, 1],
+                strict: true,
+                schema: schema(&["x", "keep"]),
+            },
+            PlanNode::Filter {
+                input: 2,
+                predicate: named("keep", 0),
+                schema: schema(&["x", "keep"]),
+            },
+            PlanNode::Select {
+                input: 3,
+                exprs: vec![named("v", 5)],
+                schema: schema(&["v"]),
+            },
+            PlanNode::Select {
+                input: 4,
+                exprs: vec![named("len", 6)],
+                schema: schema(&["len"]),
+            },
+        ],
+        [
+            col("keep"),
+            col("x"),
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![1],
+            },
+            literal(),
+            ExprNode::Struct {
+                fields: vec![named("v", 2), named("literal", 3)],
+            },
+            ExprNode::StructField {
+                expr: 4,
+                name: "v".into(),
+            },
+            ExprNode::Len,
+        ],
+    );
+    assert!(deps(&analyze(&graph).unwrap(), "len").is_empty());
+    if let Some(ExprNode::Struct { fields }) = graph.exprs.get_mut(&4) {
+        fields.push(named("frame_height", 1));
+    }
+    assert!(refs(deps(&analyze(&graph).unwrap(), "len")).contains(&("dataframe_1", "keep")));
+}
+
+#[test]
+fn sorted_struct_and_materialized_column_keep_order_separate_from_values() {
+    let agg = |name: &str, arg| ExprNode::Agg {
+        name: name.into(),
+        args: vec![arg],
+    };
+    let graph = plan(
+        [
+            memory(0, &["x", "y", "k"]),
+            PlanNode::HStack {
+                input: 0,
+                exprs: vec![named("a", 3)],
+                schema: schema(&["x", "y", "k", "a"]),
+            },
+            PlanNode::Select {
+                input: 1,
+                exprs: vec![
+                    named("field_sum", 6),
+                    named("column_sum", 8),
+                    named("weighted", 10),
+                    named("first", 11),
+                ],
+                schema: schema(&["field_sum", "column_sum", "weighted", "first"]),
+            },
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("k"),
+            ExprNode::SortBy {
+                expr: 0,
+                by: vec![2],
+            },
+            ExprNode::Struct {
+                fields: vec![named("a", 3), named("b", 1)],
+            },
+            ExprNode::StructField {
+                expr: 4,
+                name: "a".into(),
+            },
+            agg("sum", 5),
+            col("a"),
+            agg("sum", 7),
+            ExprNode::BinaryExpr {
+                left: 7,
+                op: "Operator.Multiply".into(),
+                right: 1,
+            },
+            agg("sum", 9),
+            agg("first", 7),
+        ],
+    );
+    let out = analyze(&graph).unwrap();
+    for (name, expected) in [
+        ("field_sum", &["x"][..]),
+        ("column_sum", &["x"][..]),
+        ("weighted", &["k", "x", "y"][..]),
+        ("first", &["k", "x"][..]),
+    ] {
+        assert_eq!(
+            deps(&out, name)
+                .iter()
+                .map(|dep| dep.field.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}

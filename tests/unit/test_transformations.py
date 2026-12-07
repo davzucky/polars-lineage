@@ -3545,3 +3545,159 @@ def test_sorted_reduction_keeps_sort_key_when_pairing_two_columns(validate_event
     assert query.collect().item() == 10
     fields = _validated_facet(query, validate_event)["fields"]["x"]["inputFields"]
     assert {dep["field"] for dep in fields} == {"x", "y", "k"}
+
+
+@pytest.mark.parametrize("keep", [[False, False], [True, False], [True, True]])
+def test_scalar_struct_field_does_not_inherit_frame_height(keep: list[bool], validate_event: Any):
+    left = pl.LazyFrame({"x": [1, 2]}).lineage.add_source(name="L")
+    right = pl.LazyFrame({"keep": keep}).lineage.add_source(name="R")
+    frame = pl.concat([left, right], how="horizontal").filter("keep")
+    struct = pl.struct(v=pl.col("x").sum())
+    for query in [frame.select(struct.struct.field("v")), frame.select(s=struct).unnest("s")]:
+        count = query.select(pl.len())
+        assert count.collect().item() == 1
+        assert _validated_facet(count, validate_event)["fields"]["len"]["inputFields"] == []
+
+
+@pytest.mark.parametrize("keys", [[1, 2], [2, 1]])
+def test_order_epochs_for_union_filters_indices_and_window_lists(
+    keys: list[int], validate_event: Any
+) -> None:
+    reverse = keys == [2, 1]
+    x, i, j, w = (pl.col(name) for name in ("x", "i", "j", "w"))
+    source = pl.LazyFrame({"x": [1, 2], "g": [0, 0], "k": keys}).lineage.add_source(name="A")
+    frame = source.sort("k")
+    b = pl.LazyFrame({"x": [10], "w": [1]}).lineage.add_source(name="B")
+    union = pl.concat([frame.select(x, w=pl.Series([1, 4])), b])
+    indexed = frame.with_row_index("i")
+    mask = frame.filter(pl.Series([True, False]))
+    items = x.over("g", mapping_strategy="join")
+    explicit = x.over("g", order_by="k", mapping_strategy="join")
+    cases = [
+        (union.select((x * w).sum()), [16 if reverse else 19], {"A.k", "A.x", "B.w", "B.x"}),
+        (
+            union.filter(w == 1).select(x.sum()),
+            [12 if reverse else 11],
+            {"A.k", "A.x", "B.w", "B.x"},
+        ),
+        (
+            union.select(x.sum().over("w")),
+            [12, 1, 12] if reverse else [11, 2, 11],
+            {"A.k", "A.x", "B.w", "B.x"},
+        ),
+        (union.select(x.sum()), [13], {"A.x", "B.x"}),
+        (union.select(w.sum()), [6], {"B.w"}),
+        (indexed.filter(x == 1).select(i.sum()), [int(reverse)], {"A.*", "A.k", "A.x"}),
+        (
+            source.with_row_index("i").sort("k").with_row_index("j").select((i * j).sum()),
+            [int(not reverse)],
+            {"A.*", "A.k"},
+        ),
+        (mask.select(pl.len()), [1], {"A.*"}),
+        (mask.select(x.sum()), [2 if reverse else 1], {"A.k", "A.x"}),
+        (indexed.unique("i", keep="first").select(pl.len()), [2], {"A.*"}),
+        (indexed.select(i.n_unique()), [2], {"A.*"}),
+        (frame.select(items.list.sum()), [3, 3], {"A.*", "A.g", "A.x"}),
+        (frame.select(explicit.list.sum()), [3, 3], {"A.*", "A.g", "A.x"}),
+        (
+            frame.with_columns(items=items).select(pl.col("items").list.sum()),
+            [3, 3],
+            {"A.*", "A.g", "A.x"},
+        ),
+        (frame.select(items.list.first()), [2 if reverse else 1] * 2, {"A.*", "A.g", "A.k", "A.x"}),
+    ]
+    for query, values, expected in cases:
+        result = query.collect().to_series()
+        assert result.to_list() == values
+        field = _validated_facet(query, validate_event)["fields"][result.name]
+        assert {f"{dep['name']}.{dep['field']}" for dep in field["inputFields"]} == expected
+
+
+@pytest.mark.parametrize(
+    "how, count", [("semi", 1), ("anti", 1), ("inner", 1), ("left", 2), ("right", 2), ("full", 3)]
+)
+def test_lookup_order_in_join_height(how: Any, count: int, validate_event: Any) -> None:
+    left = pl.LazyFrame({"y": [1, 2]}).lineage.add_source(name="P")
+    lookup = pl.LazyFrame({"y": [1, 3], "k": [2, 1]}).lineage.add_source(name="R").sort("k")
+    other = pl.LazyFrame({"z": [8, 9]}).lineage.add_source(name="D")
+    right = pl.concat([other, lookup], how="horizontal")
+    query = left.join(right, on="y", how=how).select(pl.len())
+    assert query.collect().item() == count
+    deps = _validated_facet(query, validate_event)["fields"]["len"]["inputFields"]
+    expected = {"D.*", "P.*", "P.y", "R.*", "R.y"}
+    if how not in ("semi", "anti"):
+        expected.add("R.k")
+    assert {f"{dep['name']}.{dep['field']}" for dep in deps} == expected
+
+
+@pytest.mark.parametrize("keys", [[1, 2], [2, 1]])
+def test_sorted_column_multiset_survives_materialization_and_struct_fields(
+    keys: list[int], validate_event: Any
+) -> None:
+    reverse = keys == [2, 1]
+    frame = pl.LazyFrame({"x": [10, 20], "y": [3, 4], "k": keys}).lineage.add_source(name="A")
+    sorted_x = pl.col("x").sort_by("k")
+    struct = pl.struct(a=sorted_x, b=pl.col("y"))
+    a, y = pl.col("a"), pl.col("y")
+    materialized = frame.with_columns(a=sorted_x)
+    cases = [
+        (frame.select(struct.struct.field("a").sum()), [30], {"x"}),
+        (frame.with_columns(s=struct).unnest("s").select(a.sum()), [30], {"x"}),
+        (materialized.select(a.sum()), [30], {"x"}),
+        (materialized.select(a.cast(pl.Float64).sum()), [30.0], {"x"}),
+        (materialized.select((a * y).sum()), [100 if reverse else 110], {"k", "x", "y"}),
+        (materialized.filter(a > 10).select(y.sum()), [3 if reverse else 4], {"k", "x", "y"}),
+        (materialized.select(a.over("y")), [20, 10] if reverse else [10, 20], {"k", "x", "y"}),
+        (materialized.select(a.first()), [20 if reverse else 10], {"k", "x"}),
+        (materialized.select(a.get(0)), [20 if reverse else 10], {"k", "x"}),
+        (materialized.select(a.cum_sum()), [20 if reverse else 10, 30], {"k", "x"}),
+        (materialized.select(a.null_count()), [0], {"*", "x"}),
+    ]
+    for query, values, expected in cases:
+        result = query.collect().to_series()
+        assert result.to_list() == values
+        field = _validated_facet(query, validate_event)["fields"][result.name]
+        assert {dep["field"] for dep in field["inputFields"]} == expected
+
+
+@pytest.mark.parametrize("materialized", [False, True])
+def test_window_list_element_order_is_separate_from_content(
+    materialized: bool, validate_event: Any
+) -> None:
+    source = pl.LazyFrame({"x": [1, 2, 1], "g": [0, 0, 0], "k": [2, 1, 3]})
+    frame = source.lineage.add_source(name="A").sort("k")
+    items = pl.col("x").over("g", mapping_strategy="join")
+    if materialized:
+        frame = frame.with_columns(items=items)
+        items = pl.col("items")
+    cases = [
+        (items.list.sum(), 4, False),
+        (items.list.min(), 1, False),
+        (items.list.max(), 2, False),
+        (items.list.mean(), 4 / 3, False),
+        (items.list.median(), 1, False),
+        (items.list.std(), pytest.approx(1 / 3**0.5), False),
+        (items.list.var(), pytest.approx(1 / 3), False),
+        (items.list.count_matches(1), 2, False),
+        (items.list.n_unique(), 2, False),
+        (items.list.eval(pl.element().null_count()), [0], False),
+        (items.list.sort(), [1, 1, 2], False),
+        (items.list.unique().list.sort(), [1, 2], False),
+        (items.list.first(), 2, True),
+        (items.list.unique(maintain_order=True), [2, 1], True),
+        (items.list.reverse(), [1, 1, 2], True),
+        (items.list.shift(1), [None, 2, 1], True),
+        (items.list.eval(pl.element().cum_sum()), [2, 3, 4], True),
+        (items.list.reverse().list.sum(), 4, False),
+    ]
+    for expr, expected_value, uses_order in cases:
+        query = frame.select(out=expr)
+        assert query.collect()["out"].to_list() == [expected_value] * 3
+        deps = _validated_facet(query, validate_event)["fields"]["out"]["inputFields"]
+        assert {d["field"] for d in deps} == {"*", "g", "x"} | ({"k"} if uses_order else set())
+
+    ordered_body = pl.col("x").cum_sum().over("g", order_by="k", mapping_strategy="join")
+    query = source.select(out=ordered_body.list.sum())
+    assert query.collect()["out"].to_list() == [9, 9, 9]
+    deps = _validated_facet(query, validate_event)["fields"]["out"]["inputFields"]
+    assert {d["field"] for d in deps} == {"*", "g", "k", "x"}

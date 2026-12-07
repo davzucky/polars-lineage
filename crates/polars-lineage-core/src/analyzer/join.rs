@@ -53,21 +53,21 @@ impl Analyzer<'_> {
                 .enumerate()
                 .filter_map(|(index, (input, rows))| {
                     let rows = rows.as_ref()?;
-                    let height =
-                        if index == 1 && matches!(join_type, JoinKind::Semi | JoinKind::Anti) {
-                            rows.presence.clone()
-                        } else {
-                            rows.all()
-                        };
-                    let order =
-                        rows.branch_order
-                            .values()
-                            .cloned()
-                            .chain(rows.position_anchor.clone())
-                            .chain(input.rows.column_rows.values().filter_map(|other| {
-                                RowSources::paired_order([rows, other.as_ref()])
-                            }));
-                    Some(Provenance::merge(std::iter::once(height).chain(order)))
+                    if index == 1 && matches!(join_type, JoinKind::Semi | JoinKind::Anti) {
+                        return Some(rows.presence.clone());
+                    }
+                    let order = rows.branch_order.values().cloned().chain(
+                        std::iter::once(input.rows.frame_scope())
+                            .chain(
+                                input
+                                    .rows
+                                    .column_rows
+                                    .values()
+                                    .map(|other| other.frame_scope()),
+                            )
+                            .filter_map(|other| RowSources::paired_order([rows, &other])),
+                    );
+                    Some(Provenance::merge(std::iter::once(rows.all()).chain(order)))
                 }),
         );
 
@@ -186,7 +186,7 @@ impl Analyzer<'_> {
             value.rows = rows.clone();
             if predicate.is_some() {
                 for rows in &key_rows {
-                    value.rows.activate(rows.clone());
+                    value.rows.activate(rows.clone(), &value.columns);
                 }
             }
         }
