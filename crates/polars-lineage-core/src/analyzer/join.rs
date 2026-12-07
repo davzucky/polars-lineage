@@ -485,6 +485,11 @@ impl Analyzer<'_> {
                 carry(&right, r, l, true);
             }
         }
+        if *maintain_order != JoinOrder::None && !cartesian && !value.rows.ordering.is_empty() {
+            // All carried columns move together through the join's output order.
+            let order = value.rows.ordering.clone();
+            value.rows.add_epoch(&OrderEpoch::OrderedJoin(id), &order);
+        }
         if let Some(predicate) = predicate.as_ref().filter(|_| cartesian) {
             // Polars can fold a filter into a cross join.
             self.filter_rows(id, &mut value, predicate, Join, "join predicate")?;

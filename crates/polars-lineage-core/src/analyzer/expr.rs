@@ -26,6 +26,9 @@ pub(super) struct ProjectionHeight {
     pub effects: RowSources,
     // These controls are already reported on the projected value.
     pub value_controls: Provenance,
+    // A sibling's scalar exploded window can vary the row count without
+    // removing its last row when the input is nonempty.
+    sibling_counts: Option<(Provenance, Provenance)>,
 }
 
 impl ProjectionHeight {
@@ -45,6 +48,15 @@ impl ProjectionHeight {
             && self.effects.presence.is_empty()
             && self.effects.multiplicity.is_empty()
             && self.value_controls.is_empty()
+    }
+
+    pub(super) fn sibling_height(&self) -> Option<(Provenance, Provenance)> {
+        let (presence, multiplicity) = self.sibling_counts.as_ref().map_or(
+            (&self.effects.presence, &self.effects.multiplicity),
+            |(a, b)| (a, b),
+        );
+        let presence = Provenance::merge([presence.clone(), self.value_controls.clone()]);
+        (!presence.is_empty() || !multiplicity.is_empty()).then(|| (presence, multiplicity.clone()))
     }
 
     fn ignores_input_multiplicity(&self) -> bool {
@@ -118,8 +130,34 @@ struct WindowBody {
     has_known_permutation: bool,
     row_local: bool,
     alignment: Option<RowSources>,
-    positional_inputs: Vec<RowSources>,
+    group_inputs: GroupInputs,
     scatter_order: Option<ScatterOrder>,
+}
+
+#[derive(Default)]
+pub(super) struct GroupInputs {
+    rows: Vec<Rc<RowSources>>,
+    observes_membership: bool,
+}
+
+impl GroupInputs {
+    pub(super) fn alignment(&self, keys: &[RowSources]) -> Option<Provenance> {
+        let mut observes_membership = self.observes_membership;
+        let mut orders = Vec::new();
+        for rows in &self.rows {
+            for key in keys {
+                // A permutation can change group membership even if it
+                // depends on no input fields, as with a literal series.
+                let different_epochs = rows.epochs.keys().ne(key.epochs.keys());
+                if different_epochs || rows.branch_order.keys().ne(key.branch_order.keys()) {
+                    let order = RowSources::paired_order([rows.as_ref(), key]);
+                    observes_membership |= different_epochs || order.is_some();
+                    orders.extend(order);
+                }
+            }
+        }
+        observes_membership.then(|| Provenance::merge(orders))
+    }
 }
 
 struct StructRows {
@@ -341,7 +379,15 @@ impl<'a> Expressions<'a> {
 
     fn inherited_scope(
         &self,
+        id: ExprId,
+    ) -> Result<(Option<Rc<RowSources>>, Option<&RowSources>), LineageError> {
+        self.inherited_scope_in(id, &self.row_sources)
+    }
+
+    fn inherited_scope_in(
+        &self,
         mut id: ExprId,
+        input_rows: &RowSources,
     ) -> Result<(Option<Rc<RowSources>>, Option<&RowSources>), LineageError> {
         let mut visited = BTreeSet::new();
         let mut members = Vec::new();
@@ -356,9 +402,7 @@ impl<'a> Expressions<'a> {
                 ExprNode::Alias { expr, .. }
                 | ExprNode::Inferred { expr, .. }
                 | ExprNode::Cast { expr, .. } => id = *expr,
-                ExprNode::Column(name) => {
-                    break (self.row_sources.column_rows.get(name).cloned(), None)
-                }
+                ExprNode::Column(name) => break (input_rows.column_rows.get(name).cloned(), None),
                 ExprNode::StructField { expr, name } => {
                     members.push(name);
                     id = *expr;
@@ -580,7 +624,11 @@ impl<'a> Expressions<'a> {
                     self.memo.insert(key, Rc::new(value));
                     self.record_alignment(expr)?;
                 } else {
-                    let body = inner.window_body(function, self.has_ordered_window_scope(expr)?)?;
+                    let body = inner.window_body(
+                        function,
+                        self.has_ordered_window_scope(expr)?,
+                        &self.row_sources,
+                    )?;
                     self.record_value(expr, Some(body))?;
                 }
                 active_scopes.remove(&expr);
@@ -714,7 +762,7 @@ impl<'a> Expressions<'a> {
                         .list_aggregations
                         .get(&(id, self.nonempty_group))
                         .is_none_or(|aggregation| aggregation.broadcast_height.is_some());
-                    if nested_broadcast && self.references_list_elements(*input)? {
+                    if nested_broadcast && self.references_list_scope(*input, true)? {
                         return Ok(false);
                     }
                     pending.push((*input, needs_anchor));
@@ -748,7 +796,10 @@ impl<'a> Expressions<'a> {
                     args,
                     height: FunctionHeight::Generating,
                     ..
-                } if name != "RangeFunction.IntRange" || self.frame_independent(args, false)? => {
+                } if name != "RangeFunction.IntRange"
+                    || self.frame_independent(args, false)?
+                    || self.references_list_scope(id, false)? =>
+                {
                     anchored = true;
                     false
                 }
@@ -779,7 +830,11 @@ impl<'a> Expressions<'a> {
         Ok(anchored)
     }
 
-    fn references_list_elements(&self, input: ExprId) -> Result<bool, LineageError> {
+    fn references_list_scope(
+        &self,
+        input: ExprId,
+        include_len: bool,
+    ) -> Result<bool, LineageError> {
         let mut pending = vec![input];
         let mut visited = BTreeSet::new();
         while let Some(id) = pending.pop() {
@@ -787,7 +842,8 @@ impl<'a> Expressions<'a> {
                 continue;
             }
             match self.expression(id)? {
-                ExprNode::Element | ExprNode::Len => return Ok(true),
+                ExprNode::Element => return Ok(true),
+                ExprNode::Len if include_len => return Ok(true),
                 // Nested bodies bind their own element, even on a literal receiver.
                 ExprNode::ListAgg { input, .. } => pending.push(*input),
                 _ => pending.extend(self.children(id)?),
@@ -815,7 +871,12 @@ impl<'a> Expressions<'a> {
         matches!(expr, ExprNode::Sort { expr } if self.has_exact_dtype(*expr, 0, ExactDtype::ScalarOrder))
     }
 
-    fn window_body(&self, function: ExprId, ordered: bool) -> Result<WindowBody, LineageError> {
+    fn window_body(
+        &self,
+        function: ExprId,
+        ordered: bool,
+        input_rows: &RowSources,
+    ) -> Result<WindowBody, LineageError> {
         let height = self.projection_height([function])?;
         let ordered_rows = ordered
             .then(|| self.ordered_body_rows(function, &height))
@@ -831,7 +892,7 @@ impl<'a> Expressions<'a> {
             has_known_permutation: self.window_body_has_known_permutation(function)?,
             row_local: self.window_body_is_row_local(function)?,
             alignment,
-            positional_inputs: self.positional_group_inputs(function)?,
+            group_inputs: self.group_inputs(function, input_rows)?,
             scatter_order,
             ordered_rows,
             height,
@@ -849,6 +910,7 @@ impl<'a> Expressions<'a> {
         let mut height = ProjectionHeight::default();
         let mut presence = Vec::new();
         let mut multiplicity = Vec::new();
+        let mut group_counts = Vec::new();
         let mut value_controls = Vec::new();
         let mut visited = BTreeSet::new();
         let mut pending: Vec<_> = roots.into_iter().map(|id| (id, true)).collect();
@@ -916,7 +978,6 @@ impl<'a> Expressions<'a> {
                         height.uses_frame_rows = true;
                         let mut partition = self.window_partitions(partition_by)?;
                         partition.inferred |= join_mapping;
-                        presence.push(partition);
                         let ordering =
                             if let Some(rows) = self.window_rows.get(&(id, self.nonempty_group)) {
                                 if track_epochs {
@@ -928,6 +989,11 @@ impl<'a> Expressions<'a> {
                             };
                         height.effects.add_ordering(ordering.clone());
                         let inner = &self.window_heights[&(id, self.nonempty_group)];
+                        if inner.is_fixed() && !inner.has_series_literal && !join_mapping {
+                            group_counts.push(partition);
+                        } else {
+                            presence.push(partition);
+                        }
                         if inner.ignores_input_multiplicity() {
                             // Scalar and distinct results need the groups and their
                             // values, even when duplicates do not change their length.
@@ -1104,8 +1170,19 @@ impl<'a> Expressions<'a> {
             }
             pending.extend(operands.drain(..).map(|operand| (operand, child_epochs)));
         }
-        height.effects.presence = Provenance::merge(presence);
         height.effects.multiplicity = Provenance::merge(multiplicity);
+        if !group_counts.is_empty() {
+            // The number of groups can change a sibling's output length, but
+            // a nonempty partition set cannot make its first row disappear.
+            height.sibling_counts = Some((
+                Provenance::merge(presence.iter().cloned()),
+                Provenance::merge(
+                    std::iter::once(height.effects.multiplicity.clone())
+                        .chain(group_counts.iter().cloned()),
+                ),
+            ));
+        }
+        height.effects.presence = Provenance::merge(presence.into_iter().chain(group_counts));
         height.value_controls = Provenance::merge(value_controls);
         Ok(height)
     }
@@ -1606,39 +1683,79 @@ impl<'a> Expressions<'a> {
         local_epochs.next().is_none().then_some(order)
     }
 
-    pub(super) fn positional_group_inputs(
+    pub(super) fn group_inputs(
         &self,
         root: ExprId,
-    ) -> Result<Vec<RowSources>, LineageError> {
+        input_rows: &RowSources,
+    ) -> Result<GroupInputs, LineageError> {
         let mut pending = vec![(root, false)];
         let mut visited = BTreeSet::new();
-        let mut inputs = Vec::new();
-        while let Some((id, reduced)) = pending.pop() {
-            if !visited.insert((id, reduced)) {
+        let mut inputs = GroupInputs::default();
+        let frame = Rc::new(input_rows.frame_scope());
+        while let Some((id, in_generator)) = pending.pop() {
+            if !visited.insert((id, in_generator)) {
                 continue;
             }
-            match self.expression(id)? {
-                ExprNode::Column(_) | ExprNode::StructField { .. } => {
-                    if let (Some(rows), _) = self.inherited_scope(id)? {
-                        if rows.epochs.keys().any(OrderEpoch::is_generated_series) {
-                            inputs.push(rows.as_ref().clone());
-                        }
-                        continue;
-                    }
-                    pending.extend(self.children(id)?.into_iter().map(|child| (child, reduced)));
+            let expr = self.expression(id)?;
+            if matches!(expr, ExprNode::StructField { .. }) {
+                if let (Some(rows), _) = self.inherited_scope_in(id, input_rows)? {
+                    inputs.rows.push(rows);
+                    continue;
                 }
-                ExprNode::Agg { args, .. } => pending.extend(args.iter().map(|&arg| (arg, true))),
-                ExprNode::Function {
-                    height: FunctionHeight::Generating,
-                    ..
-                } if reduced => {
-                    if let Some(rows) = self.permutation_rows.get(&(id, self.nonempty_group)) {
-                        inputs.push(rows.as_ref().clone());
+            }
+            match expr {
+                ExprNode::Column(name) => {
+                    inputs.rows.push(Rc::clone(
+                        input_rows.column_rows.get(name).unwrap_or(&frame),
+                    ));
+                }
+                ExprNode::Opaque {
+                    referenced_columns, ..
+                } => {
+                    inputs.rows.extend(
+                        referenced_columns.iter().map(|name| {
+                            Rc::clone(input_rows.column_rows.get(name).unwrap_or(&frame))
+                        }),
+                    );
+                }
+                ExprNode::Len => inputs.observes_membership |= in_generator,
+                ExprNode::Agg { name, args }
+                    if matches!(name.as_str(), "null_count" | "BooleanFunction.HasNulls")
+                        && args.len() == 1 =>
+                {
+                    if !self.get(args[0]).outer_non_null {
+                        inputs.observes_membership |=
+                            self.projection_height([args[0]])?.inherits_input;
+                        pending.push((args[0], in_generator));
                     }
                 }
-                ExprNode::ListAgg { input, .. } => pending.push((*input, reduced)),
+                ExprNode::Agg { name, args }
+                    if name == "len"
+                        && self
+                            .projection_height(args.iter().copied())?
+                            .preserves_input_height() =>
+                {
+                    inputs.observes_membership |= in_generator;
+                }
+                ExprNode::ListAgg { input, .. } => pending.push((*input, in_generator)),
                 ExprNode::Window { .. } => {}
-                _ => pending.extend(self.children(id)?.into_iter().map(|child| (child, reduced))),
+                _ => {
+                    // Generators run per group. Only their arguments can
+                    // read the group's rows or length.
+                    let in_generator = in_generator
+                        || matches!(
+                            expr,
+                            ExprNode::Function {
+                                height: FunctionHeight::Generating,
+                                ..
+                            }
+                        );
+                    pending.extend(
+                        self.children(id)?
+                            .into_iter()
+                            .map(|child| (child, in_generator)),
+                    );
+                }
             }
         }
         Ok(inputs)
@@ -1875,12 +1992,16 @@ impl<'a> Expressions<'a> {
                 self.alignment_scope(operand)?
             });
         }
-        let Some(order) = RowSources::paired_order(&scopes) else {
-            return Ok(Provenance::default());
-        };
-        Ok(Provenance::merge(std::iter::once(order).chain(
-            scopes.iter().map(|rows| rows.all().without_row_counts()),
-        )))
+        Ok(Self::paired_scope_control(&scopes))
+    }
+
+    fn paired_scope_control(scopes: &[RowSources]) -> Provenance {
+        RowSources::paired_order(scopes).map_or_else(Provenance::default, |order| {
+            Provenance::merge(
+                std::iter::once(order)
+                    .chain(scopes.iter().map(|rows| rows.all().without_row_counts())),
+            )
+        })
     }
 
     fn observes_input_order(&self, id: ExprId) -> Result<bool, LineageError> {
@@ -2426,6 +2547,14 @@ impl<'a> Expressions<'a> {
                 ("gather_every", [expr]) => {
                     self.select_positions(*expr, name, Provenance::default())?
                 }
+                ("RangeFunction.IntRange", [_, _])
+                    if args.iter().all(|&arg| self.get(arg).outer_non_null) =>
+                {
+                    self.many(args)
+                        .with_value_nullability()
+                        .direct(Transformation, name, false)
+                        .with_non_null_outer()
+                }
                 _ => {
                     let mut first = args.first().map(|&id| self.get(id)).unwrap_or_default();
                     let operation = list_operation(name);
@@ -2701,7 +2830,7 @@ impl<'a> Expressions<'a> {
                     has_known_permutation,
                     row_local,
                     alignment: body_rows,
-                    positional_inputs,
+                    group_inputs,
                     scatter_order,
                 } = body.expect("window body evaluated before its mapping");
                 if *rolling {
@@ -2745,22 +2874,28 @@ impl<'a> Expressions<'a> {
                 };
                 let mut alignment = Provenance::default();
                 if !scalar_partition || !ordering.is_empty() {
-                    alignment = self.paired_control(
-                        std::iter::once(*function)
-                            .chain(partition_by.iter().copied())
-                            .chain(order_by.iter().copied().filter(|_| !ordering.is_empty())),
-                        true,
-                    )?;
+                    let mut scopes: Vec<_> =
+                        RowSources::combine_scopes(group_inputs.rows.iter().map(Rc::as_ref))
+                            .into_iter()
+                            .collect();
+                    for &key in partition_by
+                        .iter()
+                        .chain(order_by.iter().filter(|_| !ordering.is_empty()))
+                    {
+                        scopes.extend(self.collect_referenced_rows([key], true)?);
+                    }
+                    alignment = Self::paired_scope_control(&scopes);
                 }
-                if !scalar_partition && !positional_inputs.is_empty() {
+                let mut group_alignment = None;
+                if !scalar_partition {
                     let keys = partition_by
                         .iter()
                         .map(|&key| self.alignment_scope(key))
                         .collect::<Result<Vec<_>, _>>()?;
-                    if let Some(order) = RowSources::paired_order(
-                        positional_inputs.iter().chain(keys.iter().flatten()),
-                    ) {
-                        alignment = alignment.with_control(&order);
+                    let keys: Vec<_> = keys.into_iter().flatten().collect();
+                    group_alignment = group_inputs.alignment(&keys);
+                    if let Some(order) = &group_alignment {
+                        alignment = alignment.with_control(order);
                     }
                 }
                 self.window_heights
@@ -2860,7 +2995,7 @@ impl<'a> Expressions<'a> {
                     && height.is_fixed()
                     && !height.has_series_literal
                     && alignment.is_empty()
-                    && positional_inputs.is_empty()
+                    && group_alignment.is_none()
                 {
                     return Ok(Rc::new(value));
                 }

@@ -1514,3 +1514,63 @@ fn validated_left_join_carries_composite_key_sequence_only_into_observed_order()
     assert!(actual.contains(&("dataframe_0", "k")), "{actual:?}");
     assert!(actual.contains(&("dataframe_1", "z")), "{actual:?}");
 }
+
+#[test]
+fn freshly_sorted_expression_observes_ordered_join_positions() {
+    let fields = ["id", "x", "y", "w"];
+    let mut graph = plan(
+        [
+            memory(0, &["id", "x", "y"]),
+            memory(1, &["id", "w"]),
+            PlanNode::Sort {
+                input: 1,
+                by: vec![named("w", 1)],
+                schema: schema(&["id", "w"]),
+            },
+            join(JoinKind::Left, None, &fields),
+            PlanNode::Select {
+                input: 3,
+                exprs: vec![named("out", 6)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("id"),
+            col("w"),
+            col("x"),
+            col("y"),
+            ExprNode::Sort { expr: 2 },
+            ExprNode::BinaryExpr {
+                left: 4,
+                op: "Operator.Multiply".into(),
+                right: 3,
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![5],
+            },
+        ],
+    );
+    for (order, observes_right_sort) in [
+        (JoinOrder::Right, true),
+        (JoinOrder::RightLeft, true),
+        (JoinOrder::Left, false),
+    ] {
+        let PlanNode::Join {
+            input_right,
+            maintain_order,
+            ..
+        } = graph.nodes.get_mut(&3).unwrap()
+        else {
+            unreachable!()
+        };
+        *input_right = 2;
+        *maintain_order = order;
+        let result = analyze(&graph).unwrap();
+        assert_eq!(
+            refs(deps(&result, "out")).contains(&("dataframe_1", "w")),
+            observes_right_sort,
+            "{order:?}",
+        );
+    }
+}

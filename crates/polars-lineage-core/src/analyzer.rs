@@ -57,6 +57,7 @@ impl SortDomain {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum OrderEpoch {
     FrameSort(NodeId),
+    OrderedJoin(NodeId),
     ExprPermutation(NodeId, ExprId, bool),
     IndependentSeries,
     GeneratedSeries(NodeId, ExprId, bool),
@@ -72,16 +73,6 @@ enum OrderEpoch {
 }
 
 impl OrderEpoch {
-    fn is_generated_series(&self) -> bool {
-        match self {
-            Self::GeneratedSeries(..) => true,
-            Self::CartesianSide(_, _, epoch)
-            | Self::JoinRight(_, epoch)
-            | Self::UnionArms(_, _, epoch) => epoch.is_generated_series(),
-            _ => false,
-        }
-    }
-
     fn relevant_to(&self, rows: &RowSources) -> bool {
         match self {
             Self::CartesianSide(node, right, epoch) => {
@@ -912,14 +903,7 @@ impl Analyzer<'_> {
                         .dataset_lineage
                         .extend(height.effects.all().dependencies());
                     value.rows = height.rows(&upstream.rows);
-                    let presence = Provenance::merge([
-                        height.effects.presence.clone(),
-                        height.value_controls.clone(),
-                    ]);
-                    let multiplicity = height.effects.multiplicity.clone();
-                    if !presence.is_empty() || !multiplicity.is_empty() {
-                        sibling_height = Some((presence, multiplicity));
-                    }
+                    sibling_height = height.sibling_height();
                     if !height.effects.ordering.is_empty() {
                         value.rows.record_position_order(id);
                     }
@@ -962,15 +946,10 @@ impl Analyzer<'_> {
                                 .insert(expr.output_name.clone(), binding);
                         }
                         if let Some(mut rows) = expressions.projected_rows(expr.expr)? {
-                            // A singleton operand can broadcast to a sibling's length.
+                            // All projected columns share the height of the Select.
                             if let Some((presence, multiplicity)) = &sibling_height {
-                                if expressions
-                                    .projection_height([expr.expr])?
-                                    .preserves_input_height()
-                                {
-                                    rows.add_presence(presence.clone());
-                                    rows.add_multiplicity(multiplicity.clone());
-                                }
+                                rows.add_presence(presence.clone());
+                                rows.add_multiplicity(multiplicity.clone());
                             }
                             value
                                 .rows
@@ -1050,6 +1029,7 @@ impl Analyzer<'_> {
                     .iter()
                     .map(|key| expressions.alignment_scope(key.expr))
                     .collect::<Result<Vec<_>, _>>()?;
+                let key_scopes: Vec<_> = key_scopes.into_iter().flatten().collect();
                 let drop_multiplicity = expressions.evaluated_elementwise()?;
                 let key_order = key_rows.as_ref().map(|rows| rows.ordering.clone());
                 let mut rows = upstream.rows.clone();
@@ -1074,18 +1054,13 @@ impl Analyzer<'_> {
                         .map(|(_, value)| value.clone().into_list_value().without_row_order()),
                 );
                 let mut agg_values = expressions.named(aggs)?;
-                if *kind == GroupKind::Keys && key_scopes.iter().any(Option::is_some) {
+                if *kind == GroupKind::Keys && !key_scopes.is_empty() {
                     for (agg, (_, value)) in aggs.iter().zip(&mut agg_values) {
-                        let inputs = expressions.positional_group_inputs(agg.expr)?;
-                        if !inputs.is_empty() {
-                            let alignment = RowSources::paired_order(
-                                inputs.iter().chain(key_scopes.iter().flatten()),
-                            );
+                        let inputs = expressions.group_inputs(agg.expr, &upstream.rows)?;
+                        if let Some(alignment) = inputs.alignment(&key_scopes) {
                             value.with_value_control(
-                                Provenance::merge(
-                                    std::iter::once(key_deps.clone()).chain(alignment),
-                                )
-                                .indirect(GroupEffect, "group by positional input"),
+                                Provenance::merge([key_deps.clone(), alignment])
+                                    .indirect(GroupEffect, "group by input membership"),
                             );
                         }
                     }
