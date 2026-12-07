@@ -3881,7 +3881,7 @@ def test_round19_stable_sort_alignment(reverse: bool, validate_event: Any) -> No
                 ).sum()
             ),
             11,
-            {"R.k", "R.x", "R.y"},
+            {"R.x", "R.y"},
         ),
         (
             frame.select(
@@ -4049,6 +4049,13 @@ def test_stable_sort_keys_require_complete_identity(reverse: bool, validate_even
     assert query.collect().item() == (10 if reverse else 11)
     assert _round20_refs(query, validate_event) == {"R.x", "R.y", "R.k"}
 
+    for key in (small, large, k.str.strip_chars()):
+        query = frame.select(
+            a=x.sort_by(key, maintain_order=True), b=y.sort_by(key, maintain_order=True)
+        ).select(out=(a * b).sum())
+        assert query.collect().item() == 11
+        assert _round20_refs(query, validate_event) == {"R.x", "R.y"}
+
     keys = [2, 1] if reverse else [1, 2]
     frame = _round20_source("R", x=[1, 2], y=[3, 4], k=keys, g=[0, 0])
     first = frame.with_columns(a=x.sort_by(k, maintain_order=True))
@@ -4207,17 +4214,50 @@ def test_composite_key_cardinality_tracks_horizontal_alignment(
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("key_kind", ["abs", "log1p", "ternary"])
+@pytest.mark.parametrize(
+    "key_kind", ["abs", "log1p", "ternary", "fill_null", "fill_with_zero", "clip", "round"]
+)
 def test_shared_stable_sort_expression(reverse: bool, key_kind: str, validate_event: Any) -> None:
     frame = _round20_source("A", x=[1, 2], y=[3, 4], k=[2, 1] if reverse else [1, 2])
     k = pl.col("k")
-    key = pl.when(k > 1).then(0).otherwise(1) if key_kind == "ternary" else getattr(k, key_kind)()
+    key = {
+        "abs": k.abs(),
+        "log1p": k.log1p(),
+        "ternary": pl.when(k > 1).then(0).otherwise(1),
+        "fill_null": k.fill_null(0),
+        "fill_with_zero": k.fill_null(strategy="zero"),
+        "clip": k.clip(0, 5),
+        "round": k.round(1),
+    }[key_kind]
     query = frame.select(
         a=pl.col("x").sort_by(key, maintain_order=True),
         b=pl.col("y").sort_by(key, maintain_order=True),
     ).select(out=(pl.col("a") * pl.col("b")).sum())
     assert query.collect().item() == 11
     assert _round20_refs(query, validate_event) == {"A.x", "A.y"}
+
+
+@pytest.mark.parametrize(
+    "key_kind", ["clip", "round", "cum_sum", "shift", "diff", "rank", "shuffle"]
+)
+def test_stable_sort_does_not_equate_distinct_or_row_order_keys(
+    key_kind: str, validate_event: Any
+) -> None:
+    frame = _round20_source("A", x=[1, 2], y=[3, 4], k=[9.02, 6.01])
+    x, y, k, a, b = map(pl.col, ("x", "y", "k", "a", "b"))
+    first, second = {
+        "clip": (k.clip(0, 5), k.clip(0, 10)),
+        "round": (k.round(1), k.round(2)),
+    }.get(key_kind, (None, None))
+    if first is None:
+        first = getattr(k, key_kind)()
+        second = getattr(k, key_kind)()
+    query = frame.select(
+        a=x.sort_by(first, maintain_order=True), b=y.sort_by(second, maintain_order=True)
+    ).select(out=(a * b).sum())
+    if key_kind == "clip":
+        assert query.collect().item() == 10
+    assert _round20_refs(query, validate_event) == {"A.k", "A.x", "A.y"}
 
 
 @pytest.mark.parametrize("remove_first", [False, True])
@@ -4428,7 +4468,9 @@ def test_opaque_expressions_observe_frame_sort(reverse: bool, validate_event: An
     left = _round20_source("A", xs=[None, [7]], x=[10, 20])
     right = _round20_source("B", n=[1, 1], y=[1, 2], s=[2, 1] if reverse else [1, 2])
     frame = pl.concat([left, right], how="horizontal").sort("s")
-    nulls = frame.select(out=pl.col("xs").get(pl.col("n").arg_max()).list.reverse().is_null())
+    # Give the tied values a positional tiebreaker so arg_max has a unique winner.
+    index = (pl.col("n") - pl.int_range(pl.len())).arg_max()
+    nulls = frame.select(out=pl.col("xs").get(index).list.reverse().is_null())
     assert nulls.collect().item() is (not reverse)
     assert {"A.xs", "B.n", "B.s"} <= _round20_refs(nulls, validate_event)
     opaque = pl.map_batches(
@@ -4444,7 +4486,7 @@ def test_opaque_expressions_observe_frame_sort(reverse: bool, validate_event: An
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("operator", ["group", "window"])
+@pytest.mark.parametrize("operator", ["group", "explode", "group_to_rows", "join"])
 def test_group_size_positions_observe_shared_key_order(
     reverse: bool, operator: str, validate_event: Any
 ) -> None:
@@ -4457,11 +4499,173 @@ def test_group_size_positions_observe_shared_key_order(
     if operator == "group":
         grouped = frame.group_by("a", "b", maintain_order=True).len(name="n")
     else:
-        grouped = frame.select(n=pl.len().over(["a", "b"], mapping_strategy="explode"))
+        grouped = frame.select(n=pl.len().over(["a", "b"], mapping_strategy=operator))
     first = grouped.select(out=pl.col("n").first())
     assert first.collect().item() == (1 if reverse else 2)
     assert _round20_refs(first, validate_event) == {"L.*", "L.x", "L.y", "L.k"}
-    for expression, expected in [(pl.len(), 2), (pl.col("n").sum(), 3)]:
+    compact = operator in {"group", "explode"}
+    indexed = grouped.with_row_index("i")
+    weighted = indexed.select(out=(pl.col("i") * pl.col("n")).sum())
+    assert weighted.collect().item() == (
+        (2 if reverse else 1) if compact else (6 if reverse else 4)
+    )
+    assert "L.k" in _round20_refs(weighted, validate_event)
+    for expression, expected in [
+        (pl.len(), 2 if compact else 3),
+        (pl.col("n").sum(), 3 if compact else 5),
+    ]:
         query = grouped.select(out=expression)
         assert query.collect().item() == expected
         assert "L.k" not in _round20_refs(query, validate_event)
+    assert "L.k" not in _round20_refs(indexed.select(out=pl.col("i")), validate_event)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("how", ["inner", "left", "full"])
+def test_many_to_many_join_payload_tracks_left_key_positions(
+    reverse: bool, how: Any, validate_event: Any
+) -> None:
+    c = pl.col
+    left = _round20_source(
+        "L", x=[1, 1, 2], y=[4, 4, 5], k=[2, 1, 0] if reverse else [0, 1, 2], p=[1, 2, 3]
+    ).select(
+        a=c("x").sort_by("k", maintain_order=True),
+        b=c("y").sort_by("k", maintain_order=True),
+        p="p",
+    )
+    right = _round20_source("R", a=[1, 2, 2], b=[4, 5, 5], z=[10, 20, 30])
+    query = left.join(right, on=["a", "b"], how=how).select(out=(c("p") * c("z")).sum())
+    assert query.collect().item() == (100 if reverse else 180)
+    assert "L.k" in _round20_refs(query, validate_event)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_joined_struct_member_tracks_left_key_positions(reverse: bool, validate_event: Any) -> None:
+    c = pl.col
+    left = _round20_source(
+        "L", x=[1, 1, 2], y=[4, 4, 5], k=[2, 1, 0] if reverse else [0, 1, 2], p=[1, 2, 3]
+    )
+    left = left.select(
+        a=c("x").sort_by("k", maintain_order=True),
+        b=c("y").sort_by("k", maintain_order=True),
+        p="p",
+    )
+    right = _round20_source("R", a=[1, 2], b=[4, 5], z=[10, 20], r=[0, 1]).select(
+        "a", "b", st=pl.struct(zzz=c("z").sort_by("r", maintain_order=True))
+    )
+    query = left.join(
+        right, on=["a", "b"], how="left", validate="m:1", maintain_order="left_right"
+    ).select(out=(c("p") * c("st").struct.field("zzz")).sum())
+    assert query.collect().item() == (70 if reverse else 90)
+    assert {"L.k", "R.r", "R.z"} <= _round20_refs(query, validate_event)
+
+
+@pytest.mark.parametrize("order", ["left", "left_right"])
+@pytest.mark.parametrize("expression_sort", [False, True])
+def test_validated_join_does_not_observe_secondary_tuple_order(
+    order: Any, expression_sort: bool, validate_event: Any
+) -> None:
+    c = pl.col
+    left = _round20_source("L", a=[1, 2], b=[4, 5])
+    right = _round20_source("R", a=[1, 2], b=[4, 5], z=[10, 20], rk=[2, 1])
+    right = (
+        right.select(*(c(name).sort_by("rk", maintain_order=True) for name in ("a", "b", "z")))
+        if expression_sort
+        else right.sort("rk")
+    )
+    query = left.join(
+        right, on=["a", "b"], how="left", validate="m:1", maintain_order=order
+    ).select(out=c("z").first())
+    assert query.collect().item() == 10
+    assert _round20_refs(query, validate_event) == {"L.*", "L.a", "L.b", "R.*", "R.a", "R.b", "R.z"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cross_join_order_after_right_filter(reverse: bool, validate_event: Any) -> None:
+    keys = [2, 1] if reverse else [1, 2]
+    left = _round20_source("L", v=[11, 22], lk=keys).sort("lk")
+    right = _round20_source("R", w=[5, 8], rk=keys).sort("rk")
+    joined = left.join(right, how="cross", maintain_order="left_right").filter(pl.col("w") < 8)
+    left_first = joined.select(out=pl.col("v").first())
+    assert left_first.collect().item() == (22 if reverse else 11)
+    assert _round20_refs(left_first, validate_event) == {"L.lk", "L.v", "R.*", "R.w"}
+    right_first = joined.select(out=pl.col("w").first())
+    assert right_first.collect().item() == 5
+    assert _round20_refs(right_first, validate_event) == {"L.*", "R.rk", "R.w"}
+
+
+@pytest.mark.parametrize(("how", "count", "sums"), [("semi", 2, (3, 5)), ("anti", 1, (3, 1))])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_single_key_membership_join_observes_permutation_only_with_payload(
+    how: Any, count: int, sums: tuple[int, int], reverse: bool, validate_event: Any
+) -> None:
+    c = pl.col
+    left = _round20_source("L", x=[1, 1, 2], k=[2, 1, 0] if reverse else [0, 1, 2], p=[1, 2, 3])
+    left = left.select(a=c("x").sort_by("k", maintain_order=True), p="p")
+    joined = left.join(_round20_source("R", a=[1]), on="a", how=how)
+    length = joined.select(out=pl.len())
+    assert length.collect().item() == count
+    assert "L.k" not in _round20_refs(length, validate_event)
+    total = joined.select(out=c("p").sum())
+    assert total.collect().item() == sums[reverse]
+    assert "L.k" in _round20_refs(total, validate_event)
+
+
+@pytest.mark.parametrize(
+    "operation", ["set_union", "set_difference", "set_intersection", "set_symmetric_difference"]
+)
+def test_list_set_null_mask_ignores_non_nullable_operand_permutation(
+    operation: str, validate_event: Any
+) -> None:
+    c = pl.col
+    frame = _round20_source("A", x=[7, 9], ys=[None, [2]], k=[2, 1])
+    lhs = pl.concat_list(c("x").sort_by("k", maintain_order=True))
+    query = frame.select(out=getattr(lhs.list, operation)(c("ys")).is_null())
+    assert query.collect()["out"].to_list() == [True, False]
+    assert _round20_refs(query, validate_event) == {"A.ys"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_opaque_batch_observes_projected_away_filter(reverse: bool, validate_event: Any) -> None:
+    c = pl.col
+    frame = _round20_source("A", v=[4, 7], k=[2, 1] if reverse else [1, 2])
+    frame = frame.filter(c("k") == 1).select("v")
+    batch = pl.map_batches(
+        ["v"], lambda values: values[0].sum(), return_dtype=pl.Int64, returns_scalar=True
+    )
+    query = frame.select(out=batch)
+    assert query.collect().item() == (7 if reverse else 4)
+    assert _round20_refs(query, validate_event) == {"A.k", "A.v"}
+    assert json.loads(query.lineage.to_json())["fields"]["out"]["confidence"] == "inferred"
+    assert _round20_refs(frame.select(out=batch.is_null()), validate_event) == {"A.k", "A.v"}
+
+
+def test_strict_null_masks_keep_only_the_nullable_operand_order(validate_event: Any) -> None:
+    c = pl.col
+    frame = _round20_source(
+        "A", x=[7, 9], ys=[None, [2]], y=pl.Series([None, 2], dtype=pl.UInt32), k=[2, 1]
+    )
+    non_null_list = pl.concat_list(c("x").sort_by("k", maintain_order=True))
+    for expression, value, refs in [
+        (pl.concat_list(non_null_list, c("ys")), [True, False], {"A.ys"}),
+        (non_null_list.list.len() + c("y"), [True, False], {"A.y"}),
+        (
+            c("ys").sort_by("k", maintain_order=True).list.set_union(pl.concat_list(c("x"))),
+            [False, True],
+            {"A.ys", "A.k"},
+        ),
+    ]:
+        query = frame.select(out=expression.is_null())
+        assert query.collect()["out"].to_list() == value
+        assert _round20_refs(query, validate_event) == refs
+
+
+def test_stable_sort_does_not_equate_inferred_date_formats(validate_event: Any) -> None:
+    c = pl.col
+    frame = _round20_source("A", x=[1, 2], y=[3, 4], k=["2026-12-07", "2026-12-06"])
+    key = c("k").str.to_date()
+    query = frame.select(
+        a=c("x").sort_by(key, maintain_order=True), b=c("y").sort_by(key, maintain_order=True)
+    ).select(out=(c("a") * c("b")).sum())
+    assert query.collect().item() == 11
+    assert _round20_refs(query, validate_event) == {"A.x", "A.y", "A.k"}

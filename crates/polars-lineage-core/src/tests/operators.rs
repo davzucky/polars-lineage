@@ -3037,3 +3037,107 @@ fn composite_key_counts_only_observe_different_permutations() {
         }
     }
 }
+
+#[test]
+fn grouped_sizes_keep_key_permutation_for_positional_consumers() {
+    let sort_by = |expr| ExprNode::SortBy {
+        expr,
+        by: vec![2],
+        stable: Some(StableSortOptions {
+            descending: vec![false],
+            nulls_last: vec![false],
+        }),
+    };
+    let agg = |name: &str, expr| ExprNode::Agg {
+        name: name.into(),
+        args: vec![expr],
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "y", "k"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("a", 3), named("b", 4)],
+                schema: schema(&["a", "b"]),
+            },
+            PlanNode::GroupBy {
+                input: 1,
+                kind: GroupKind::Keys,
+                maintain_order: true,
+                keys: vec![named("a", 5), named("b", 6)],
+                aggs: vec![named("n", 7)],
+                schema: schema(&["a", "b", "n"]),
+            },
+            PlanNode::MapFunction {
+                input: 2,
+                function: MapFunctionKind::RowIndex {
+                    name: "i".into(),
+                    offset: 0,
+                },
+                schema: schema(&["n", "i"]),
+            },
+            PlanNode::Select {
+                input: 3,
+                exprs: vec![
+                    named("weighted", 12),
+                    named("first", 11),
+                    named("total", 13),
+                    named("count", 7),
+                    named("index", 9),
+                ],
+                schema: schema(&["weighted", "first", "total", "count", "index"]),
+            },
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("k"),
+            sort_by(0),
+            sort_by(1),
+            col("a"),
+            col("b"),
+            ExprNode::Len,
+            col("n"),
+            col("i"),
+            ExprNode::BinaryExpr {
+                left: 8,
+                right: 9,
+                op: "Operator.Multiply".into(),
+            },
+            agg("first", 8),
+            agg("sum", 10),
+            agg("sum", 8),
+        ],
+    );
+    for mapping in ["group", "explode", "group_to_rows", "join"] {
+        if mapping != "group" {
+            graph.nodes.insert(
+                2,
+                PlanNode::Select {
+                    input: 1,
+                    exprs: vec![named("n", 14)],
+                    schema: schema(&["n"]),
+                },
+            );
+            graph.exprs.insert(
+                14,
+                ExprNode::Window {
+                    function: 7,
+                    partition_by: vec![5, 6],
+                    order_by: vec![],
+                    explode_mapping: mapping == "explode",
+                    join_mapping: mapping == "join",
+                    rolling: false,
+                },
+            );
+        }
+        let result = analyze(&graph).unwrap();
+        for name in ["weighted", "first", "count", "total", "index"] {
+            assert_eq!(
+                refs(deps(&result, name)).contains(&("dataframe_0", "k")),
+                matches!(name, "weighted" | "first"),
+                "{mapping} {name}"
+            );
+        }
+    }
+}

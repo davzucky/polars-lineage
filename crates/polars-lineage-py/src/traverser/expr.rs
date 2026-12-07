@@ -96,8 +96,28 @@ impl<'py> Walker<'_, 'py> {
                     continue;
                 }
             };
-            if let ExprNode::Function { name, args, .. } = &node {
+            if let ExprNode::Function {
+                name,
+                args,
+                height,
+                options,
+            } = &mut node
+            {
                 match name.as_str() {
+                    "StringFunction.ToInteger" | "StringFunction.Strptime" | "replace_strict"
+                        if *height == FunctionHeight::Elementwise =>
+                    {
+                        // The typed visitor omits the requested dtype for these functions.
+                        let dtype = self.in_expr_scope(scope, || {
+                            Ok(self.nt.call_method1("get_dtype", (raw,)))
+                        })?;
+                        *options = match (options.take(), dtype) {
+                            (Some(signature), Ok(dtype)) => {
+                                Some(format!("{signature} -> {}", string(&dtype)?))
+                            }
+                            _ => None,
+                        };
+                    }
                     "as_struct" => {
                         if let Some(fields) = self.struct_members(raw, args, scope)? {
                             node = ExprNode::Struct { fields };
@@ -106,7 +126,7 @@ impl<'py> Walker<'_, 'py> {
                     "ListFunction.Concat" => {
                         let length_args = self.in_expr_scope(scope, || {
                             let mut length_args = Vec::new();
-                            for &arg in args {
+                            for &arg in args.iter() {
                                 let Ok(dtype) = self.nt.call_method1("get_dtype", (arg,)) else {
                                     return Ok(None);
                                 };
@@ -475,11 +495,7 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                     _,
                 ) => ExprNode::Agg { name, args },
                 _ => {
-                    let options = if data.is_instance_of::<PyTuple>() && data.len()? > 1 {
-                        Some(data.repr()?.extract()?)
-                    } else {
-                        None
-                    };
+                    let options = function_options(&name, &data)?;
                     ExprNode::Function {
                         height: function_height(&name, &data)?,
                         name,
@@ -538,6 +554,27 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
     }))
 }
 
+fn function_options(name: &str, data: &Object<'_>) -> PyResult<Option<String>> {
+    if matches!(name, "ListFunction.Sample" | "StructFunction.MapFieldNames") {
+        return Ok(None);
+    }
+    let signature = if name == "bin_intervals" {
+        let bounds = data.get_item(1)?.call_method0("to_list")?;
+        (
+            name,
+            bounds,
+            data.get_item(2)?,
+            data.get_item(3)?,
+            data.get_item(4)?,
+        )
+            .into_pyobject(data.py())?
+            .repr()?
+    } else {
+        data.repr()?
+    };
+    Ok(Some(signature.extract()?))
+}
+
 fn function_height(name: &str, data: &Object<'_>) -> PyResult<FunctionHeight> {
     use FunctionHeight::*;
 
@@ -554,6 +591,11 @@ fn function_height(name: &str, data: &Object<'_>) -> PyResult<FunctionHeight> {
         | "argwhere"
         | "arg_where" => Generating,
         "StringFunction.Strptime" if data.get_item(1)?.is_none() => Preserving,
+        "fill_null_with_strategy"
+            if matches!(item::<String>(data, 1)?.as_str(), "zero" | "one") =>
+        {
+            Elementwise
+        }
         "diff" if item::<String>(data, 1)? == "drop" => Changing,
         "drop_nulls"
         | "drop_nans"

@@ -1724,7 +1724,7 @@ fn stable_sort_keys_keep_identity_only_when_the_ir_captures_it() {
         name: "abs".into(),
         args: vec![2],
         height: FunctionHeight::Elementwise,
-        options: None,
+        options: Some("('abs',)".into()),
     };
     let ternary = ExprNode::Ternary {
         predicate: 12,
@@ -1744,16 +1744,49 @@ fn stable_sort_keys_keep_identity_only_when_the_ir_captures_it() {
         name: "log1p".into(),
         args: vec![2],
         height: FunctionHeight::Elementwise,
-        options: None,
+        options: Some("('log1p',)".into()),
     };
-    for key in [abs, log1p, ternary] {
-        graph.exprs.insert(3, key.clone());
-        graph.exprs.insert(4, key);
+    let function = |name: &str, args, options: &str| ExprNode::Function {
+        name: name.into(),
+        args,
+        height: FunctionHeight::Elementwise,
+        options: Some(options.into()),
+    };
+    let fill_null = function("fill_null", vec![2, 11], "('fill_null',)");
+    let strip = function(
+        "StringFunction.StripChars",
+        vec![2, 11],
+        "(StringFunction.StripChars,)",
+    );
+    let clip = function("clip", vec![2, 11, 13], "('clip', True, True)");
+    let other_clip = function("clip", vec![2, 11, 14], "('clip', True, True)");
+    let to_integer = |dtype| function("StringFunction.ToInteger", vec![2, 11], dtype);
+    let bound = |value| ExprNode::Literal {
+        value,
+        dtype: "Int64".into(),
+        is_series: false,
+        non_null: true,
+    };
+    graph.exprs.insert(13, bound("5".into()));
+    graph.exprs.insert(14, bound("10".into()));
+    for (first, second, depends_on_key) in [
+        (abs.clone(), abs, false),
+        (log1p.clone(), log1p, false),
+        (ternary.clone(), ternary, false),
+        (fill_null.clone(), fill_null, false),
+        (strip.clone(), strip, false),
+        (clip.clone(), clip.clone(), false),
+        (clip, other_clip, true),
+        (to_integer("Int8"), to_integer("Int8"), false),
+        (to_integer("Int8"), to_integer("Int64"), true),
+    ] {
+        graph.exprs.insert(3, first);
+        graph.exprs.insert(4, second);
         let result = analyze(&graph).unwrap();
-        assert_eq!(
-            refs(deps(&result, "out")),
-            [("dataframe_0", "x"), ("dataframe_0", "y")]
-        );
+        let fields = refs(deps(&result, "out"));
+        assert_eq!(fields.contains(&("dataframe_0", "k")), depends_on_key);
+        assert!(fields.contains(&("dataframe_0", "x")));
+        assert!(fields.contains(&("dataframe_0", "y")));
     }
 
     graph.exprs.insert(5, sort(0, 2));
@@ -1952,6 +1985,116 @@ fn list_set_union_preserves_outer_order_from_either_operand() {
         assert_eq!(
             refs(deps(&result, "last")).contains(&("dataframe_0", "k")),
             matches!(operation, "union" | "symmetric_difference")
+        );
+    }
+}
+
+#[test]
+fn list_set_only_pairs_nullable_masks() {
+    let mut graph = plan(
+        [
+            memory(0, &["x", "ys", "k"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("out", 6)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("ys"),
+            col("k"),
+            ExprNode::SortBy {
+                expr: 0,
+                by: vec![2],
+                stable: None,
+            },
+            ExprNode::ConcatList {
+                args: vec![3],
+                length_args: vec![],
+            },
+            ExprNode::Function {
+                name: "ListFunction.SetOperation".into(),
+                args: vec![4, 1],
+                height: FunctionHeight::Elementwise,
+                options: None,
+            },
+            ExprNode::Function {
+                name: "BooleanFunction.IsNull".into(),
+                args: vec![5],
+                height: FunctionHeight::Elementwise,
+                options: None,
+            },
+        ],
+    );
+    for operation in [
+        "union",
+        "difference",
+        "intersection",
+        "symmetric_difference",
+    ] {
+        let ExprNode::Function { options, .. } = graph.exprs.get_mut(&5).unwrap() else {
+            unreachable!()
+        };
+        *options = Some(operation.into());
+        let result = analyze(&graph).unwrap();
+        assert_eq!(refs(deps(&result, "out")), [("dataframe_0", "ys")]);
+    }
+    // If the sorted operand is itself nullable, matching the two masks
+    // can observe its permutation.
+    graph.exprs.insert(4, graph.exprs[&3].clone());
+    let result = analyze(&graph).unwrap();
+    assert_eq!(
+        refs(deps(&result, "out")),
+        [
+            ("dataframe_0", "k"),
+            ("dataframe_0", "x"),
+            ("dataframe_0", "ys"),
+        ],
+    );
+}
+
+#[test]
+fn opaque_expression_and_its_mask_observe_filtered_rows_after_projection() {
+    let result = analyze(&plan(
+        [
+            memory(0, &["v", "k"]),
+            PlanNode::Filter {
+                input: 0,
+                predicate: named("k", 0),
+                schema: schema(&["v", "k"]),
+            },
+            PlanNode::SimpleProjection {
+                input: 1,
+                columns: vec!["v".into()],
+                schema: schema(&["v"]),
+            },
+            PlanNode::Select {
+                input: 2,
+                exprs: vec![named("out", 1), named("mask", 2)],
+                schema: schema(&["out", "mask"]),
+            },
+        ],
+        [
+            col("k"),
+            ExprNode::Opaque {
+                description: "opaque_udf:python expression".into(),
+                referenced_columns: vec!["v".into()],
+            },
+            ExprNode::Function {
+                name: "BooleanFunction.IsNull".into(),
+                args: vec![1],
+                height: FunctionHeight::Elementwise,
+                options: None,
+            },
+        ],
+    ))
+    .unwrap();
+    for field in ["out", "mask"] {
+        assert_eq!(result.fields[field].confidence, Confidence::Inferred);
+        assert_eq!(
+            refs(deps(&result, field)),
+            [("dataframe_0", "k"), ("dataframe_0", "v")]
         );
     }
 }

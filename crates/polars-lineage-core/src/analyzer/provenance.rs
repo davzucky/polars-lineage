@@ -198,6 +198,21 @@ impl Provenance {
         self
     }
 
+    pub fn clear_row_order(&mut self) {
+        self.row_order = None;
+        if let Some(mask) = &mut self.outer_nulls {
+            Rc::make_mut(mask).row_order = None;
+        }
+        if let Some(members) = &mut self.members {
+            for member in Rc::make_mut(members).values_mut() {
+                member.clear_row_order();
+            }
+        }
+        if let Some(member) = &mut self.opaque_members {
+            Rc::make_mut(member).clear_row_order();
+        }
+    }
+
     pub fn observe_list_order(mut self) -> Self {
         for order in std::mem::take(&mut self.list_order) {
             self.with_value_control(order.as_ref().clone());
@@ -611,7 +626,10 @@ impl Provenance {
             .outer_nulls
             .as_deref()
             .cloned()
-            .unwrap_or_else(|| self.value_paths());
+            .unwrap_or_else(|| Self {
+                row_order: self.row_order.clone(),
+                ..self.value_paths()
+            });
         value.inferred |= self.inferred;
         value.nullability = self.nullability.clone();
         value.exposed_nullability = self.exposed_nullability.clone();

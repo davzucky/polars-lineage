@@ -144,6 +144,7 @@ pub(super) struct Expressions<'a> {
     row_sources: &'a RowSources,
     nonempty_group: bool,
     window_heights: BTreeMap<ScopedExpr, ProjectionHeight>,
+    window_rows: BTreeMap<ScopedExpr, Rc<RowSources>>,
     struct_rows: BTreeMap<ScopedExpr, StructRows>,
     distinct_rows: BTreeMap<ScopedExpr, (Provenance, bool)>,
     memo: BTreeMap<ScopedExpr, Rc<Provenance>>,
@@ -169,6 +170,7 @@ impl<'a> Expressions<'a> {
             row_sources,
             nonempty_group: false,
             window_heights: BTreeMap::new(),
+            window_rows: BTreeMap::new(),
             struct_rows: BTreeMap::new(),
             distinct_rows: BTreeMap::new(),
             memo: BTreeMap::new(),
@@ -264,6 +266,15 @@ impl<'a> Expressions<'a> {
                         None,
                     );
                 }
+                ExprNode::Window {
+                    explode_mapping: false,
+                    ..
+                } => {
+                    break (
+                        self.window_rows.get(&(id, self.nonempty_group)).cloned(),
+                        None,
+                    );
+                }
                 ExprNode::Struct { .. } => {
                     break self.struct_rows.get(&(id, self.nonempty_group)).map_or(
                         (None, None),
@@ -311,6 +322,11 @@ impl<'a> Expressions<'a> {
         let mut rows = height.scoped_rows().or_else(|| {
             (include_frame && height.inherits_input).then(|| height.rows(self.row_sources))
         });
+        if let Some(keys) = self.window_rows.get(&(id, self.nonempty_group)) {
+            let rows = rows.get_or_insert_with(|| height.rows(self.row_sources));
+            rows.epochs.clone_from(&keys.epochs);
+            rows.branch_order.clone_from(&keys.branch_order);
+        }
         if let Some(scope) = &mut rows {
             if !scope.cartesian_sides.is_empty()
                 && (height.has_series_literal || !self.permutation_equivariant([id])?)
@@ -464,17 +480,16 @@ impl<'a> Expressions<'a> {
                     join_mapping,
                     ..
                 } => {
-                    height.uses_frame_rows = true;
                     if *explode_mapping {
+                        height.uses_frame_rows = true;
                         let mut partition = self.window_partitions(partition_by)?;
                         partition.inferred |= join_mapping;
                         presence.push(partition);
-                        let keys = self.referenced_rows(partition_by.iter().copied())?;
-                        let ordering = Provenance::merge(
-                            std::iter::once(self.row_sources.ordering.clone())
-                                .chain(keys.map(|rows| rows.ordering)),
-                        );
-                        height.effects.add_ordering(ordering);
+                        let ordering = self
+                            .window_rows
+                            .get(&(id, self.nonempty_group))
+                            .map_or(&self.row_sources.ordering, |rows| &rows.ordering);
+                        height.effects.add_ordering(ordering.clone());
                         let inner = &self.window_heights[&(id, self.nonempty_group)];
                         if inner.ignores_input_multiplicity() {
                             // Scalar and distinct results need the groups and their
@@ -493,6 +508,11 @@ impl<'a> Expressions<'a> {
                     } else {
                         height.inherits_input = true;
                         height.order_sensitive = true;
+                        if let Some(rows) = self.window_rows.get(&(id, self.nonempty_group)) {
+                            height.scopes.push(Rc::clone(rows));
+                        } else {
+                            height.uses_frame_rows = true;
+                        }
                     }
                     height.may_drop_rows |= explode_mapping;
                 }
@@ -798,11 +818,14 @@ impl<'a> Expressions<'a> {
                 falsy,
             } => vec![predicate, truthy, falsy],
             Function {
-                name,
                 args,
                 height: FunctionHeight::Elementwise,
-                options: None,
-            } if has_complete_sort_key_function_identity(name) => args.iter_mut().collect(),
+                options: Some(_),
+                ..
+            } => args.iter_mut().collect(),
+            ConcatList { args, length_args } => args.iter_mut().chain(length_args).collect(),
+            Struct { fields } => fields.iter_mut().map(|field| &mut field.expr).collect(),
+            StructField { expr, .. } => vec![expr],
             _ => return Ok(None),
         };
         for child in children {
@@ -1206,7 +1229,7 @@ impl<'a> Expressions<'a> {
                     Provenance::merge(length_args.iter().map(|&arg| self.get(arg).list_length()));
                 // Scalar and Array arguments are single elements, even when null.
                 // Only List arguments can nullify the resulting outer list.
-                let mut value = Provenance::merge(args.iter().map(|arg| {
+                Provenance::merge(args.iter().map(|arg| {
                     let value = self.get(*arg).into_list_value_with_deferred_order();
                     if length_args.contains(arg) {
                         value.with_value_nullability()
@@ -1215,14 +1238,7 @@ impl<'a> Expressions<'a> {
                     }
                 }))
                 .direct(Transformation, "ListFunction.Concat", false)
-                .with_list_length(Some(length));
-                value.outer_non_null = length_args.iter().all(|arg| self.get(*arg).outer_non_null);
-                value.outer_nulls = Some(Rc::new(Provenance::merge(
-                    length_args
-                        .iter()
-                        .map(|&arg| self.get(arg).outer_null_sources()),
-                )));
-                value
+                .with_list_length(Some(length))
             }
             ExprNode::Function {
                 name,
@@ -1244,9 +1260,6 @@ impl<'a> Expressions<'a> {
                 ("ListFunction.SetOperation", [left, right]) => {
                     let left = self.get(*left);
                     let mut right = self.get(*right);
-                    let non_null = left.outer_non_null && right.outer_non_null;
-                    let nulls =
-                        Provenance::merge([left.outer_null_sources(), right.outer_null_sources()]);
                     // Difference and intersection consult right membership only.
                     // Keep the inner levels because nested elements compare in order.
                     if matches!(options.as_deref(), Some("difference" | "intersection")) {
@@ -1266,13 +1279,9 @@ impl<'a> Expressions<'a> {
                             .skip(1)
                             .map(|order| order.as_ref().clone()),
                     );
-                    let mut value =
-                        values
-                            .with_control(&comparisons)
-                            .direct(Transformation, name, false);
-                    value.outer_non_null = non_null;
-                    value.outer_nulls = Some(Rc::new(nulls));
-                    value
+                    values
+                        .with_control(&comparisons)
+                        .direct(Transformation, name, false)
                 }
                 ("coalesce" | "fill_null", _) => {
                     Provenance::merge_choices(args.iter().map(|&arg| self.get(arg).observe_nulls()))
@@ -1453,10 +1462,11 @@ impl<'a> Expressions<'a> {
                     value.inferred = operand.inferred;
                     value
                 } else {
-                    let values =
-                        operand
-                            .outer_null_sources()
-                            .direct(Aggregation, name, is_masking(name));
+                    let values = operand.outer_null_sources().without_row_order().direct(
+                        Aggregation,
+                        name,
+                        is_masking(name),
+                    );
                     let rows = self
                         .projection_height([args[0]])?
                         .operand_rows(self.row_sources);
@@ -1623,6 +1633,16 @@ impl<'a> Expressions<'a> {
                         .chain(order_by.iter().copied().filter(|_| ordered_values)),
                     true,
                 )?;
+                if !rolling {
+                    if let Some(keys) = self.referenced_rows(partition_by.iter().copied())? {
+                        let mut rows = self.row_sources.frame_scope();
+                        rows.epochs.extend(keys.epochs);
+                        rows.branch_order.extend(keys.branch_order);
+                        rows.add_ordering(keys.ordering);
+                        self.window_rows
+                            .insert((id, self.nonempty_group), Rc::new(rows));
+                    }
+                }
                 if !rolling
                     && value.is_empty()
                     && value.outer_non_null
@@ -1759,6 +1779,13 @@ impl<'a> Expressions<'a> {
                     scope.add_ordering(order.clone());
                     rows = Some(Rc::new(scope));
                     if !by.is_empty() {
+                        if let Some(mask) = &mut values.outer_nulls {
+                            let mask = Rc::make_mut(mask);
+                            mask.row_order = Some(Rc::new(Provenance::merge(
+                                std::iter::once(order.clone())
+                                    .chain(mask.row_order.as_deref().cloned()),
+                            )));
+                        }
                         values.row_order = Some(Rc::new(Provenance::merge(
                             std::iter::once(order).chain(values.row_order.as_deref().cloned()),
                         )));
@@ -1833,11 +1860,11 @@ impl<'a> Expressions<'a> {
                 description,
                 referenced_columns,
             } => {
-                let mut value = self.opaque_inputs(referenced_columns)?.direct(
-                    Transformation,
-                    &format!("inferred: {description}"),
-                    false,
-                );
+                let controls = self.row_sources.all().without_row_counts();
+                let mut value = self
+                    .opaque_inputs(referenced_columns)?
+                    .direct(Transformation, &format!("inferred: {description}"), false)
+                    .with_control(&controls);
                 value.outer_non_null = false;
                 value.outer_nulls = Some(Rc::new(value.value_paths()));
                 value.inferred = true;
@@ -1866,32 +1893,59 @@ impl<'a> Expressions<'a> {
                 result = result.observe_row_order();
             }
         }
-        let result = match expr {
+        if matches!(
+            expr,
             ExprNode::BinaryExpr { .. }
-            | ExprNode::ConcatList { .. }
-            | ExprNode::Ternary { .. }
-            | ExprNode::Filter { .. }
-            | ExprNode::TopKBy { .. }
-            | ExprNode::Agg { .. }
-            | ExprNode::MinMaxBy { .. }
-            | ExprNode::Function { .. }
-            | ExprNode::Struct { .. } => {
-                let children = self.children(id)?;
-                if children.len() < 2 {
-                    result
+                | ExprNode::ConcatList { .. }
+                | ExprNode::Ternary { .. }
+                | ExprNode::Filter { .. }
+                | ExprNode::TopKBy { .. }
+                | ExprNode::Agg { .. }
+                | ExprNode::MinMaxBy { .. }
+                | ExprNode::Function { .. }
+                | ExprNode::Struct { .. }
+        ) {
+            let children = self.children(id)?;
+            if children.len() > 1 {
+                let control = self.paired_control(children.iter().copied(), false)?;
+                if matches!(expr, ExprNode::Struct { .. }) {
+                    result.with_value_control(control);
                 } else {
-                    let control = self.paired_control(children, false)?;
-                    if matches!(expr, ExprNode::Struct { .. }) {
-                        let mut result = result;
-                        result.with_value_control(control);
-                        result
-                    } else {
-                        result.with_control(&control)
-                    }
+                    result = result.with_control(&control);
                 }
             }
-            _ => result,
-        };
+            let null_operands = match expr {
+                ExprNode::ConcatList { length_args, .. } => Some(length_args.as_slice()),
+                ExprNode::Function { name, .. } if name == "ListFunction.SetOperation" => {
+                    Some(children.as_slice())
+                }
+                ExprNode::BinaryExpr { op, .. } if null_propagating_binary(op) => {
+                    Some(children.as_slice())
+                }
+                _ => None,
+            };
+            if let Some(operands) = null_operands {
+                let nullable: Vec<_> = operands
+                    .iter()
+                    .copied()
+                    .filter(|&arg| !self.get(arg).outer_non_null)
+                    .collect();
+                // Combining masks can observe alignment only between nullable operands.
+                let alignment = if nullable.len() > 1 {
+                    self.paired_control(nullable.iter().copied(), false)?
+                } else {
+                    Provenance::default()
+                };
+                let nulls = Provenance::merge(
+                    nullable
+                        .iter()
+                        .map(|&arg| self.get(arg).outer_null_sources())
+                        .chain([alignment]),
+                );
+                result.outer_non_null = nullable.is_empty();
+                result.outer_nulls = Some(Rc::new(nulls));
+            }
+        }
         Ok(Rc::new(result))
     }
 }
@@ -1907,6 +1961,22 @@ pub(super) fn column<'a>(
             node,
             column: name.to_owned(),
         })
+}
+
+fn null_propagating_binary(op: &str) -> bool {
+    matches!(
+        op,
+        "Operator.Plus"
+            | "Operator.Minus"
+            | "Operator.Multiply"
+            | "Operator.Eq"
+            | "Operator.NotEq"
+            | "Operator.Lt"
+            | "Operator.LtEq"
+            | "Operator.Gt"
+            | "Operator.GtEq"
+            | "Operator.Xor"
+    )
 }
 
 fn is_order_invariant_reduction(name: &str) -> bool {
@@ -1968,106 +2038,6 @@ fn reduction_can_return_null_on_empty(name: &str) -> bool {
             | "BitwiseFunction.And"
             | "BitwiseFunction.Or"
             | "BitwiseFunction.Xor"
-    )
-}
-
-fn has_complete_sort_key_function_identity(name: &str) -> bool {
-    // The Polars visitor can omit function parameters. Only intern functions
-    // whose semantics are determined by their name and visible expression args.
-    matches!(
-        name,
-        "abs"
-            | "sign"
-            | "negate"
-            | "floor"
-            | "ceil"
-            | "sqrt"
-            | "cbrt"
-            | "exp"
-            | "expm1"
-            | "erf"
-            | "erfc"
-            | "log"
-            | "log1p"
-            | "sin"
-            | "cos"
-            | "tan"
-            | "cot"
-            | "arcsin"
-            | "arccos"
-            | "arctan"
-            | "sinh"
-            | "cosh"
-            | "tanh"
-            | "arcsinh"
-            | "arccosh"
-            | "arctanh"
-            | "degrees"
-            | "radians"
-            | "to_physical"
-            | "BooleanFunction.Not"
-            | "BitwiseFunction.CountOnes"
-            | "BitwiseFunction.CountZeros"
-            | "BitwiseFunction.LeadingOnes"
-            | "BitwiseFunction.LeadingZeros"
-            | "BitwiseFunction.TrailingOnes"
-            | "BitwiseFunction.TrailingZeros"
-            | "BooleanFunction.IsNull"
-            | "BooleanFunction.IsNotNull"
-            | "BooleanFunction.IsNan"
-            | "BooleanFunction.IsNotNan"
-            | "BooleanFunction.IsFinite"
-            | "BooleanFunction.IsInfinite"
-            | "StringFunction.LenBytes"
-            | "StringFunction.LenChars"
-            | "StringFunction.Lowercase"
-            | "StringFunction.Uppercase"
-            | "StringFunction.Titlecase"
-            | "StringFunction.Reverse"
-            | "StringFunction.EscapeRegex"
-            | "StringFunction.FromCodePoint"
-            | "TemporalFunction.Millennium"
-            | "TemporalFunction.Century"
-            | "TemporalFunction.Year"
-            | "TemporalFunction.IsLeapYear"
-            | "TemporalFunction.IsoYear"
-            | "TemporalFunction.Quarter"
-            | "TemporalFunction.Month"
-            | "TemporalFunction.Week"
-            | "TemporalFunction.WeekDay"
-            | "TemporalFunction.Day"
-            | "TemporalFunction.DaysInMonth"
-            | "TemporalFunction.OrdinalDay"
-            | "TemporalFunction.Hour"
-            | "TemporalFunction.Minute"
-            | "TemporalFunction.Second"
-            | "TemporalFunction.Millisecond"
-            | "TemporalFunction.Microsecond"
-            | "TemporalFunction.Nanosecond"
-            | "TemporalFunction.Date"
-            | "TemporalFunction.Time"
-            | "TemporalFunction.MonthStart"
-            | "TemporalFunction.MonthEnd"
-            | "TemporalFunction.BaseUtcOffset"
-            | "TemporalFunction.DSTOffset"
-            | "ListFunction.Length"
-            | "ListFunction.Min"
-            | "ListFunction.Max"
-            | "ListFunction.Mean"
-            | "ListFunction.Median"
-            | "ListFunction.Sum"
-            | "ListFunction.ArgMin"
-            | "ListFunction.ArgMax"
-            | "ListFunction.DropNulls"
-            | "ArrayFunction.Length"
-            | "ArrayFunction.Min"
-            | "ArrayFunction.Max"
-            | "ArrayFunction.Mean"
-            | "ArrayFunction.Median"
-            | "ArrayFunction.Sum"
-            | "ArrayFunction.ArgMin"
-            | "ArrayFunction.ArgMax"
-            | "ArrayFunction.ToList"
     )
 }
 

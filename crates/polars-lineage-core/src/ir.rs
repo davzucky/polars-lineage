@@ -376,6 +376,7 @@ pub enum ExprNode {
         args: Vec<ExprId>,
         #[serde(default)]
         height: FunctionHeight,
+        // Elementwise functions need a complete option signature to share sort keys.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         options: Option<String>,
     },

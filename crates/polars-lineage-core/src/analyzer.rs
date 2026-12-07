@@ -58,7 +58,7 @@ enum OrderEpoch {
     FrameSort(NodeId),
     ExprSort(NodeId, ExprId, bool),
     StableExprSort(usize),
-    JoinPosition(NodeId),
+    FramePosition(NodeId),
     CartesianSide(NodeId, bool, Box<Self>),
     JoinRight(NodeId, Box<Self>),
     UnionArms(NodeId, Vec<usize>, Box<Self>),
@@ -130,18 +130,18 @@ impl RowSources {
         self.ordering = Provenance::merge([std::mem::take(&mut self.ordering), sources]);
     }
 
-    fn filter_cartesian_order(&mut self, order: &Provenance, primary: Option<(NodeId, bool)>) {
+    fn filter_cartesian_order(&mut self, order: &Provenance, independent: Option<NodeId>) {
         for rows in self.column_rows.values_mut() {
-            Rc::make_mut(rows).filter_cartesian_order(order, primary);
+            Rc::make_mut(rows).filter_cartesian_order(order, independent);
         }
-        if !primary.is_some_and(|(node, right)| {
-            self.is_opposite_cartesian_side(node, right)
-                || self.is_opposite_cartesian_side(node, !right)
+        if !independent.is_some_and(|node| {
+            self.is_opposite_cartesian_side(node, true)
+                || self.is_opposite_cartesian_side(node, false)
         }) {
             self.ordering = Provenance::merge([std::mem::take(&mut self.ordering), order.clone()]);
         }
         self.cartesian_sides
-            .retain(|(node, _)| primary.is_some_and(|(join, _)| *node == join));
+            .retain(|(node, _)| independent == Some(*node));
     }
 
     fn sort_order(&mut self, order: &Provenance, keys: &[Self]) {
@@ -201,6 +201,14 @@ impl RowSources {
             cartesian_sides: self.cartesian_sides.clone(),
             branch_order: self.branch_order.clone(),
             ..Self::default()
+        }
+    }
+
+    fn record_position_order(&mut self, node: NodeId) {
+        self.position_epochs.clear();
+        if !self.ordering.is_empty() {
+            self.position_epochs
+                .insert(OrderEpoch::FramePosition(node), self.ordering.clone());
         }
     }
 
@@ -861,6 +869,9 @@ impl Analyzer<'_> {
                         .dataset_lineage
                         .extend(height.effects.all().dependencies());
                     value.rows = height.rows(&upstream.rows);
+                    if !height.effects.ordering.is_empty() {
+                        value.rows.record_position_order(id);
+                    }
                     if height.preserves_input_height() {
                         value.sort_domain = upstream.sort_domain.clone();
                     }
@@ -989,6 +1000,7 @@ impl Analyzer<'_> {
                     if let Some(order) = key_order {
                         value.rows.add_ordering(order);
                     }
+                    value.rows.record_position_order(id);
                 }
                 if *kind == GroupKind::Rolling {
                     value.add_dataset_lineage(key_deps, GroupEffect, "group by");
@@ -1247,11 +1259,11 @@ impl Analyzer<'_> {
         if !expressions.evaluated_elementwise()? {
             value.rows.include_multiplicity_in_presence();
         }
-        // A predicate confined to the primary side keeps each factor's
-        // endpoint order independent of the other factor.
-        let primary = predicate_rows.as_ref().and_then(|rows| {
+        // A predicate confined to either factor preserves the product's
+        // independent endpoint orders.
+        let independent_join = predicate_rows.as_ref().and_then(|rows| {
             let mut epochs = value.rows.position_epochs.keys();
-            let (Some(OrderEpoch::JoinPosition(join)), None) = (epochs.next(), epochs.next())
+            let (Some(OrderEpoch::FramePosition(join)), None) = (epochs.next(), epochs.next())
             else {
                 return None;
             };
@@ -1263,13 +1275,12 @@ impl Analyzer<'_> {
             else {
                 return None;
             };
-            let right = match maintain_order {
-                JoinOrder::LeftRight => false,
-                JoinOrder::RightLeft => true,
-                _ => return None,
-            };
-            rows.is_opposite_cartesian_side(*join, !right)
-                .then_some((*join, right))
+            if !matches!(maintain_order, JoinOrder::LeftRight | JoinOrder::RightLeft) {
+                return None;
+            }
+            (rows.is_opposite_cartesian_side(*join, true)
+                || rows.is_opposite_cartesian_side(*join, false))
+            .then_some(*join)
         });
         value.rows.activate(predicate_rows, &value.columns);
         if value
@@ -1280,7 +1291,7 @@ impl Analyzer<'_> {
         {
             value
                 .rows
-                .filter_cartesian_order(&value.rows.ordering.clone(), primary);
+                .filter_cartesian_order(&value.rows.ordering.clone(), independent_join);
         } else {
             value.rows.clear_cartesian_sides();
         }
