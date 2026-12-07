@@ -2923,3 +2923,87 @@ fn composite_group_counts_track_alignment_between_branches() {
         }
     }
 }
+
+#[test]
+fn composite_key_counts_only_observe_different_permutations() {
+    let keys = &["a", "b"];
+    let sort = |expr| ExprNode::SortBy {
+        expr,
+        by: vec![2],
+        stable: Some(StableSortOptions {
+            descending: vec![false],
+            nulls_last: vec![false],
+        }),
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "y", "k"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("a", 3), named("b", 4)],
+                schema: schema(keys),
+            },
+            PlanNode::Distinct {
+                input: 1,
+                subset: None,
+                keep: None,
+                schema: schema(keys),
+            },
+            PlanNode::Select {
+                input: 2,
+                exprs: vec![named("out", 7)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("k"),
+            sort(0),
+            sort(1),
+            col("a"),
+            col("b"),
+            ExprNode::Len,
+            ExprNode::Window {
+                function: 7,
+                partition_by: vec![5, 6],
+                order_by: vec![],
+                explode_mapping: true,
+                join_mapping: false,
+                rolling: false,
+            },
+        ],
+    );
+    for operator in [
+        graph.nodes[&2].clone(),
+        PlanNode::GroupBy {
+            input: 1,
+            kind: GroupKind::default(),
+            keys: vec![named("a", 5), named("b", 6)],
+            aggs: vec![],
+            schema: schema(keys),
+        },
+        PlanNode::Select {
+            input: 1,
+            exprs: vec![named("n", 8)],
+            schema: schema(&["n"]),
+        },
+    ] {
+        graph.nodes.insert(2, operator);
+        for shared in [false, true] {
+            graph
+                .exprs
+                .insert(4, if shared { sort(1) } else { col("y") });
+            let result = analyze(&graph).unwrap();
+            let fields = refs(deps(&result, "out"));
+            assert!(fields.contains(&("dataframe_0", "x")));
+            assert!(fields.contains(&("dataframe_0", "y")));
+            assert_eq!(
+                fields.contains(&("dataframe_0", "k")),
+                !shared,
+                "{:?}",
+                graph.nodes[&2]
+            );
+        }
+    }
+}

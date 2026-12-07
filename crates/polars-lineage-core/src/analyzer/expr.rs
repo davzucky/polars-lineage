@@ -788,7 +788,17 @@ impl<'a> Expressions<'a> {
             Alias { expr, .. } => return Ok(self.canonical_keys[expr]),
             Cast { expr, dtype, .. } if !dtype.is_empty() => vec![expr],
             BinaryExpr { left, right, .. } => vec![left, right],
-            // Generic visitor functions may omit parameters even when options are present.
+            Ternary {
+                predicate,
+                truthy,
+                falsy,
+            } => vec![predicate, truthy, falsy],
+            Function {
+                name,
+                args,
+                height: FunctionHeight::Elementwise,
+                options: None,
+            } if has_complete_sort_key_function_identity(name) => args.iter_mut().collect(),
             _ => return Ok(None),
         };
         for child in children {
@@ -889,9 +899,11 @@ impl<'a> Expressions<'a> {
     }
 
     fn window_partitions(&self, keys: &[ExprId]) -> Result<Provenance, LineageError> {
-        let mut deps = self
-            .many(keys)
-            .with_control(&self.paired_control(keys.iter().copied(), false)?);
+        let mut deps = Provenance::merge(
+            keys.iter()
+                .map(|&key| self.get(key).into_list_value().without_row_order()),
+        )
+        .with_control(&self.paired_control(keys.iter().copied(), false)?);
         if let Some(rows) = self.referenced_rows(keys.iter().copied())? {
             let controls = rows.all().without_covered_row_counts(&deps);
             deps = deps.with_control(&controls);
@@ -1054,11 +1066,17 @@ impl<'a> Expressions<'a> {
     }
 
     fn opaque_inputs(&self, inputs: &[String]) -> Result<Provenance, LineageError> {
-        inputs
+        let values = inputs
             .iter()
             .map(|name| column(self.columns, self.node, name).map(Provenance::output_value))
-            .collect::<Result<Vec<_>, _>>()
-            .map(Provenance::merge)
+            .collect::<Result<Vec<_>, _>>()?;
+        let frame = self.row_sources.frame_scope();
+        let alignment = RowSources::paired_order(
+            inputs
+                .iter()
+                .map(|name| self.row_sources.column_scope(name, &frame)),
+        );
+        Ok(Provenance::merge(values.into_iter().chain(alignment)))
     }
 
     fn expression(&self, id: ExprId) -> Result<&'a ExprNode, LineageError> {
@@ -1214,6 +1232,25 @@ impl<'a> Expressions<'a> {
                     length.outer_nulls = Some(Rc::new(receiver.outer_null_sources()));
                     length
                 }
+                ("ListFunction.SetOperation", _) => {
+                    let values = Provenance::merge(
+                        args.iter()
+                            .map(|&arg| self.get(arg).into_list_value_with_deferred_order()),
+                    );
+                    // Set operations preserve operand order. Nested lists are
+                    // compared in order, which can also change the output length.
+                    let comparisons = Provenance::merge(
+                        values
+                            .list_order
+                            .iter()
+                            .skip(1)
+                            .map(|order| order.as_ref().clone()),
+                    );
+                    values
+                        .with_control(&comparisons)
+                        .direct(Transformation, name, false)
+                        .with_value_nullability()
+                }
                 ("coalesce" | "fill_null", _) => {
                     Provenance::merge_choices(args.iter().map(|&arg| self.get(arg).observe_nulls()))
                         .transform_struct(name)
@@ -1332,19 +1369,10 @@ impl<'a> Expressions<'a> {
                     let mut values = if length.is_some() {
                         Provenance::merge([first, self.many(&args[1..])])
                     } else {
-                        let rest = args.get(1..).unwrap_or_default();
-                        let rest = if name == "ListFunction.SetOperation" {
-                            Provenance::merge(rest.iter().map(|&arg| {
-                                let mut value = self.get(arg);
-                                if !value.list_order.is_empty() {
-                                    value.list_order.remove(0);
-                                }
-                                value.into_list_value()
-                            }))
-                        } else {
-                            self.many(rest)
-                        };
-                        Provenance::merge([first.into_list_value(), rest])
+                        Provenance::merge([
+                            first.into_list_value(),
+                            self.many(args.get(1..).unwrap_or_default()),
+                        ])
                     }
                     .direct(Transformation, name, is_masking(name))
                     .with_list_length(length);
@@ -1920,6 +1948,37 @@ fn reduction_can_return_null_on_empty(name: &str) -> bool {
     )
 }
 
+fn has_complete_sort_key_function_identity(name: &str) -> bool {
+    // The Polars visitor can omit function parameters. Only intern functions
+    // whose semantics are determined by their name and visible expression args.
+    matches!(
+        name,
+        "abs"
+            | "sign"
+            | "negate"
+            | "floor"
+            | "ceil"
+            | "sqrt"
+            | "cbrt"
+            | "exp"
+            | "log"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "BooleanFunction.IsNull"
+            | "BooleanFunction.IsNotNull"
+            | "BooleanFunction.IsNan"
+            | "BooleanFunction.IsNotNan"
+            | "BooleanFunction.IsFinite"
+            | "BooleanFunction.IsInfinite"
+            | "StringFunction.LenBytes"
+            | "StringFunction.LenChars"
+            | "StringFunction.Lowercase"
+            | "StringFunction.Uppercase"
+            | "ListFunction.Length"
+    )
+}
+
 fn list_ignores_element_order(name: &str) -> bool {
     matches!(
         name,
@@ -1933,7 +1992,6 @@ fn list_ignores_element_order(name: &str) -> bool {
             | "ListFunction.NUnique"
             | "ListFunction.CountMatches"
             | "ListFunction.Contains"
-            | "ListFunction.SetOperation"
             | "ListFunction.Any"
             | "ListFunction.All"
             | "ListFunction.NullCount"

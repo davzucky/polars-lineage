@@ -4204,3 +4204,141 @@ def test_composite_key_cardinality_tracks_horizontal_alignment(
         assert "A.g" in refs
         assert ("B.h" in refs) == (len(columns) == 2)
         assert ("B.s" in refs) == (len(columns) == 2)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("key_kind", ["abs", "ternary"])
+def test_shared_stable_sort_expression(reverse: bool, key_kind: str, validate_event: Any) -> None:
+    frame = _round20_source("A", x=[1, 2], y=[3, 4], k=[2, 1] if reverse else [1, 2])
+    k = pl.col("k")
+    key = k.abs() if key_kind == "abs" else pl.when(k > 1).then(0).otherwise(1)
+    query = frame.select(
+        a=pl.col("x").sort_by(key, maintain_order=True),
+        b=pl.col("y").sort_by(key, maintain_order=True),
+    ).select(out=(pl.col("a") * pl.col("b")).sum())
+    assert query.collect().item() == 11
+    assert _round20_refs(query, validate_event) == {"A.x", "A.y"}
+
+
+@pytest.mark.parametrize("remove_first", [False, True])
+@pytest.mark.parametrize("order", ["right", "right_left"])
+def test_left_join_order_observes_right_filter(
+    remove_first: bool, order: Any, validate_event: Any
+) -> None:
+    left = _round20_source("L", x=[1, 2], y=[10, 20])
+    right = _round20_source("R", x=[1, 2], keep=[not remove_first, True]).filter("keep")
+    query = left.join(right, on="x", how="left", validate="m:1", maintain_order=order).select(
+        out=pl.col("y").first()
+    )
+    assert query.collect().item() == (20 if remove_first else 10)
+    assert _round20_refs(query, validate_event) == {"L.x", "L.y", "R.x", "R.keep"}
+
+
+@pytest.mark.parametrize("validation", ["m:1", "1:1"])
+def test_left_join_order_skips_unique_secondary_side(validation: Any, validate_event: Any) -> None:
+    left = _round20_source("L", x=[1, 2], y=[10, 20])
+    right = _round20_source("R", x=[1, 2], k=[2, 1]).sort("k")
+    query = left.join(
+        right, on="x", how="left", validate=validation, maintain_order="left_right"
+    ).select(out=pl.col("y").first())
+    assert query.collect().item() == 10
+    assert _round20_refs(query, validate_event) == {"L.y"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cross_join_order_after_left_filter(reverse: bool, validate_event: Any) -> None:
+    left = _round20_source("L", x=[1, 2, 3], y=[10, 20, 30], lk=[3, 2, 1]).sort("lk")
+    right = _round20_source("R", z=[7, 8], rk=[2, 1] if reverse else [1, 2]).sort("rk")
+    joined = left.join(right, how="cross", maintain_order="left_right").filter(pl.col("x") < 3)
+    left_first = joined.select(out=pl.col("y").first())
+    right_first = joined.select(out=pl.col("z").first())
+    assert left_first.collect().item() == 20
+    assert right_first.collect().item() == (8 if reverse else 7)
+    assert _round20_refs(left_first, validate_event) == {"L.lk", "L.x", "L.y", "R.*"}
+    assert _round20_refs(right_first, validate_event) == {"L.lk", "L.x", "L.*", "R.rk", "R.z"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("consumes", ["first", "last", "length"])
+def test_list_set_union_tracks_both_operand_orders(
+    reverse: bool, consumes: str, validate_event: Any
+) -> None:
+    frame = _round20_source("A", x=[1, 2], k=[2, 1] if reverse else [1, 2])
+    bag = pl.col("x").sort_by("k", maintain_order=True).implode()
+    extra = pl.lit([3])
+    if consumes == "first":
+        out, expected = bag.list.set_union(extra).list.first(), 2 if reverse else 1
+    elif consumes == "last":
+        out, expected = extra.list.set_union(bag).list.last(), 1 if reverse else 2
+    else:
+        out, expected = bag.list.set_union(extra).list.len(), 3
+    query = frame.select(out=out)
+    assert query.collect().item() == expected
+    assert _round20_refs(query, validate_event) == (
+        {"A.*", "A.x"} | ({"A.k"} if consumes != "length" else set())
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_recovered_list_reverse_observes_cross_branch_selection(
+    reverse: bool, validate_event: Any
+) -> None:
+    left = _round20_source("A", xs=[None, [7]])
+    right = _round20_source("B", n=[0, 1], s=[2, 1] if reverse else [1, 2]).sort("s")
+    frame = pl.concat([left, right], how="horizontal")
+    values = frame.select(out=pl.col("xs").get(pl.col("n").arg_max()).list.reverse())
+    nulls = frame.select(out=pl.col("xs").get(pl.col("n").arg_max()).list.reverse().is_null())
+    assert nulls.collect().item() == reverse
+    for query in (values, nulls):
+        assert {"A.xs", "B.n", "B.s"} <= _round20_refs(query, validate_event)
+        assert json.loads(query.lineage.to_json())["fields"]["out"]["confidence"] == "inferred"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("operator", ["group", "distinct", "window"])
+def test_composite_key_count_ignores_shared_permutation(
+    reverse: bool, operator: str, validate_event: Any
+) -> None:
+    frame = _round20_source(
+        "R", x=[1, 1, 2, 2], y=[2, 2, 3, 3], k=[0, 2, 1, 3] if reverse else [0, 1, 2, 3]
+    ).select(
+        a=pl.col("x").sort_by("k", maintain_order=True),
+        b=pl.col("y").sort_by("k", maintain_order=True),
+    )
+    if operator == "group":
+        grouped = frame.group_by("a", "b").len()
+    elif operator == "distinct":
+        grouped = frame.unique(subset=["a", "b"])
+    else:
+        grouped = frame.select(pl.len().over(["a", "b"], mapping_strategy="explode"))
+    query = grouped.select(out=pl.len())
+    assert query.collect().item() == 2
+    assert _round20_refs(query, validate_event) == {"R.*", "R.x", "R.y"}
+
+
+@pytest.mark.parametrize("how", ["inner", "semi"])
+@pytest.mark.parametrize("shared", [True, False])
+def test_composite_join_cardinality_pairs_key_epochs(
+    how: Any, shared: bool, validate_event: Any
+) -> None:
+    left = _round20_source(
+        "L", x=[1, 1, 2, 2], y=[2, 2, 3, 3], k=[0, 2, 1, 3], payload=[1, 2, 3, 4]
+    )
+    right = _round20_source("R", a=[1, 2], b=[2, 3])
+    x, y = pl.col("x"), pl.col("y")
+    keyed = left.select(
+        a=x.sort_by("k", maintain_order=True),
+        b=y.sort_by("k", maintain_order=True) if shared else y,
+        c=pl.col("payload"),
+    )
+    joined = keyed.join(right, on=["a", "b"], how=how)
+    count = joined.select(out=pl.len())
+    assert count.collect().item() == (4 if shared else 2)
+    expected = {"L.*", "L.x", "L.y", "R.*", "R.a", "R.b"}
+    assert _round20_refs(count, validate_event) == expected | ({"L.k"} if not shared else set())
+
+    payload = keyed.join(right.filter(pl.col("a") == 1), on=["a", "b"], how=how).select(
+        out=pl.col("c").sum()
+    )
+    assert payload.collect().item() == (4 if shared else 1)
+    assert {"L.k", "L.payload"} <= _round20_refs(payload, validate_event)

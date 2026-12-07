@@ -193,6 +193,11 @@ impl Provenance {
         self
     }
 
+    pub fn without_row_order(mut self) -> Self {
+        self.row_order = None;
+        self
+    }
+
     pub fn observe_list_order(mut self) -> Self {
         for order in std::mem::take(&mut self.list_order) {
             self.with_value_control(order.as_ref().clone());

@@ -854,3 +854,143 @@ fn cartesian_positions_and_pair_filters_can_observe_another_columns_permutation(
     graph.nodes.insert(4, filtered_join);
     assert_eq!(refs(deps(&analyze(&graph).unwrap(), "out")), expected);
 }
+
+#[test]
+fn validated_left_join_order_tracks_the_right_side_only_when_observed() {
+    let mut graph = plan(
+        [
+            memory(0, &["id", "y"]),
+            memory(1, &["id", "keep", "rk"]),
+            PlanNode::Filter {
+                input: 1,
+                predicate: named("keep", 1),
+                schema: schema(&["id", "keep", "rk"]),
+            },
+            PlanNode::Sort {
+                input: 2,
+                by: vec![named("rk", 2)],
+                schema: schema(&["id", "keep", "rk"]),
+            },
+            join(JoinKind::Left, None, &["id", "y", "keep", "rk"]),
+            PlanNode::Select {
+                input: 4,
+                exprs: vec![named("out", 4)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("id"),
+            col("keep"),
+            col("rk"),
+            col("y"),
+            ExprNode::Agg {
+                name: "first".into(),
+                args: vec![3],
+            },
+        ],
+    );
+    for (order, validation, observes_order, observes_filter) in [
+        (JoinOrder::Right, JoinValidation::ManyToOne, true, true),
+        (JoinOrder::RightLeft, JoinValidation::ManyToOne, true, true),
+        (
+            JoinOrder::LeftRight,
+            JoinValidation::ManyToOne,
+            false,
+            false,
+        ),
+        (JoinOrder::LeftRight, JoinValidation::OneToOne, false, false),
+        (JoinOrder::LeftRight, JoinValidation::ManyToMany, true, true),
+        (JoinOrder::LeftRight, JoinValidation::OneToMany, true, true),
+        (JoinOrder::LeftRight, JoinValidation::Unknown, true, true),
+    ] {
+        let PlanNode::Join {
+            input_right,
+            maintain_order,
+            validation: join_validation,
+            ..
+        } = graph.nodes.get_mut(&4).unwrap()
+        else {
+            unreachable!()
+        };
+        *input_right = 3;
+        *maintain_order = order;
+        *join_validation = validation;
+        let result = analyze(&graph).unwrap();
+        let fields = refs(deps(&result, "out"));
+        assert_eq!(
+            fields.contains(&("dataframe_1", "rk")),
+            observes_order,
+            "{order:?} {validation:?}"
+        );
+        assert_eq!(
+            fields.contains(&("dataframe_1", "keep")),
+            observes_filter,
+            "{order:?} {validation:?}"
+        );
+    }
+}
+
+#[test]
+fn left_filtered_cartesian_product_scopes_secondary_order() {
+    let fields = &["x", "y", "lk", "z", "rk"];
+    let mut cross = join(JoinKind::Cross, None, fields);
+    let PlanNode::Join {
+        input_left,
+        input_right,
+        maintain_order,
+        ..
+    } = &mut cross
+    else {
+        unreachable!()
+    };
+    *input_left = 2;
+    *input_right = 3;
+    *maintain_order = JoinOrder::LeftRight;
+    let first = |expr| ExprNode::Agg {
+        name: "first".into(),
+        args: vec![expr],
+    };
+    let graph = plan(
+        [
+            memory(0, &["x", "y", "lk"]),
+            memory(1, &["z", "rk"]),
+            PlanNode::Sort {
+                input: 0,
+                by: vec![named("lk", 0)],
+                schema: schema(&["x", "y", "lk"]),
+            },
+            PlanNode::Sort {
+                input: 1,
+                by: vec![named("rk", 1)],
+                schema: schema(&["z", "rk"]),
+            },
+            cross,
+            PlanNode::Filter {
+                input: 4,
+                predicate: named("keep", 2),
+                schema: schema(fields),
+            },
+            PlanNode::Select {
+                input: 5,
+                exprs: vec![named("left_first", 5), named("right_first", 6)],
+                schema: schema(&["left_first", "right_first"]),
+            },
+        ],
+        [
+            col("lk"),
+            col("rk"),
+            col("x"),
+            col("y"),
+            col("z"),
+            first(3),
+            first(4),
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    for (field, uses_right_order) in [("left_first", false), ("right_first", true)] {
+        let fields = refs(deps(&result, field));
+        assert!(fields.contains(&("dataframe_0", "lk")));
+        assert!(fields.contains(&("dataframe_0", "x")));
+        assert_eq!(fields.contains(&("dataframe_1", "rk")), uses_right_order);
+    }
+}

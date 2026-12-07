@@ -11,8 +11,8 @@ use std::rc::Rc;
 
 use crate::error::LineageError;
 use crate::ir::{
-    DatasetSpec, ExprId, ExprNode, FieldSchema, GroupKind, JobSpec, MapFunctionKind, NamedExpr,
-    NodeId, OutputOverrides, PlanGraph, PlanNode,
+    DatasetSpec, ExprId, ExprNode, FieldSchema, GroupKind, JobSpec, JoinKind, JoinOrder,
+    MapFunctionKind, NamedExpr, NodeId, OutputOverrides, PlanGraph, PlanNode,
 };
 use crate::model::{
     Confidence, DatasetId, DatasetInfo, InputFieldDep, LineageResult, OutputFieldLineage,
@@ -128,6 +128,17 @@ impl RowSources {
             Rc::make_mut(rows).add_ordering(sources.clone());
         }
         self.ordering = Provenance::merge([std::mem::take(&mut self.ordering), sources]);
+    }
+
+    fn filter_cartesian_order(&mut self, order: &Provenance, primary: Option<(NodeId, bool)>) {
+        for rows in self.column_rows.values_mut() {
+            Rc::make_mut(rows).filter_cartesian_order(order, primary);
+        }
+        if !primary.is_some_and(|(node, right)| self.is_opposite_cartesian_side(node, !right)) {
+            self.ordering = Provenance::merge([std::mem::take(&mut self.ordering), order.clone()]);
+        }
+        self.cartesian_sides
+            .retain(|(node, _)| primary.is_some_and(|(join, _)| *node == join));
     }
 
     fn sort_order(&mut self, order: &Provenance, keys: &[Self]) {
@@ -286,13 +297,17 @@ impl RowSources {
         let frame = self.frame_scope();
         let rows: Vec<_> = columns
             .iter()
-            .map(|name| self.column_rows.get(name).map_or(&frame, Rc::as_ref))
+            .map(|name| self.column_scope(name, &frame))
             .collect();
         let mut scope = Self::combine_scopes(rows.iter().copied())?;
         if let Some(order) = Self::paired_order(rows) {
             scope.add_presence(order);
         }
         Some(scope)
+    }
+
+    fn column_scope<'a>(&'a self, name: &str, frame: &'a Self) -> &'a Self {
+        self.column_rows.get(name).map_or(frame, Rc::as_ref)
     }
 
     fn member_scope(self: &Rc<Self>, name: &str) -> Option<Rc<Self>> {
@@ -955,7 +970,7 @@ impl Analyzer<'_> {
                 let key_deps = Provenance::merge(
                     key_values
                         .iter()
-                        .map(|(_, value)| value.clone().into_list_value()),
+                        .map(|(_, value)| value.clone().into_list_value().without_row_order()),
                 );
                 let mut value = NodeLineage {
                     columns: key_values.into_iter().chain(aggs).collect(),
@@ -1016,7 +1031,10 @@ impl Analyzer<'_> {
                 }
                 value.rows.activate(key_rows, &value.columns);
                 value.add_row_dependencies(
-                    Provenance::merge(keys.into_iter().map(Provenance::into_list_value)),
+                    Provenance::merge(
+                        keys.into_iter()
+                            .map(|key| key.into_list_value().without_row_order()),
+                    ),
                     FilterEffect,
                     "distinct",
                 );
@@ -1134,6 +1152,7 @@ impl Analyzer<'_> {
             HStack { .. }
             | SimpleProjection { .. }
             | Sort { .. }
+            | Filter { .. }
             | Join { .. }
             | Cache { .. }
             | Sink { .. } => {}
@@ -1218,6 +1237,30 @@ impl Analyzer<'_> {
         if !expressions.evaluated_elementwise()? {
             value.rows.include_multiplicity_in_presence();
         }
+        // A predicate confined to the primary side still keeps that
+        // side's copies contiguous. Other columns can observe both orders.
+        let primary = predicate_rows.as_ref().and_then(|rows| {
+            let mut epochs = value.rows.position_epochs.keys();
+            let (Some(OrderEpoch::JoinPosition(join)), None) = (epochs.next(), epochs.next())
+            else {
+                return None;
+            };
+            let PlanNode::Join {
+                join_type: JoinKind::Cross,
+                maintain_order,
+                ..
+            } = self.plan.nodes.get(join)?
+            else {
+                return None;
+            };
+            let right = match maintain_order {
+                JoinOrder::LeftRight => false,
+                JoinOrder::RightLeft => true,
+                _ => return None,
+            };
+            rows.is_opposite_cartesian_side(*join, !right)
+                .then_some((*join, right))
+        });
         value.rows.activate(predicate_rows, &value.columns);
         if value
             .rows
@@ -1225,7 +1268,11 @@ impl Analyzer<'_> {
             .values()
             .any(|rows| !rows.cartesian_sides.is_empty())
         {
-            value.rows.add_ordering(value.rows.ordering.clone());
+            value
+                .rows
+                .filter_cartesian_order(&value.rows.ordering.clone(), primary);
+        } else {
+            value.rows.clear_cartesian_sides();
         }
         value.add_row_dependencies(deps, subtype, description);
         Ok(())

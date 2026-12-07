@@ -1718,6 +1718,36 @@ fn stable_sort_keys_keep_identity_only_when_the_ir_captures_it() {
         ]
     );
 
+    let abs = ExprNode::Function {
+        name: "abs".into(),
+        args: vec![2],
+        height: FunctionHeight::Elementwise,
+        options: None,
+    };
+    let ternary = ExprNode::Ternary {
+        predicate: 12,
+        truthy: 11,
+        falsy: 2,
+    };
+    graph.exprs.insert(11, literal());
+    graph.exprs.insert(
+        12,
+        ExprNode::BinaryExpr {
+            left: 2,
+            right: 11,
+            op: "Operator.Gt".into(),
+        },
+    );
+    for key in [abs, ternary] {
+        graph.exprs.insert(3, key.clone());
+        graph.exprs.insert(4, key);
+        let result = analyze(&graph).unwrap();
+        assert_eq!(
+            refs(deps(&result, "out")),
+            [("dataframe_0", "x"), ("dataframe_0", "y")]
+        );
+    }
+
     graph.exprs.insert(5, sort(0, 2));
     graph.exprs.insert(6, sort(1, 4));
     graph.exprs.insert(
@@ -1837,5 +1867,57 @@ fn recovered_list_reverse_keeps_selected_outer_null_dependencies() {
         let fields = refs(deps(&result, "out"));
         assert!(fields.contains(&("dataframe_0", "xs")));
         assert!(fields.contains(&sort));
+    }
+}
+
+#[test]
+fn list_set_union_preserves_outer_order_from_either_operand() {
+    let function = |name: &str, args| ExprNode::Function {
+        name: name.into(),
+        args,
+        height: FunctionHeight::Elementwise,
+        options: None,
+    };
+    let graph = plan(
+        [
+            memory(0, &["x", "k"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("first", 7), named("last", 8), named("length", 9)],
+                schema: schema(&["first", "last", "length"]),
+            },
+        ],
+        [
+            col("x"),
+            col("k"),
+            ExprNode::SortBy {
+                expr: 0,
+                by: vec![1],
+                stable: None,
+            },
+            ExprNode::Agg {
+                name: "implode".into(),
+                args: vec![2],
+            },
+            ExprNode::Literal {
+                value: "[3]".into(),
+                dtype: "List(Int64)".into(),
+                is_series: false,
+                non_null: true,
+            },
+            function("ListFunction.SetOperation", vec![3, 4]),
+            function("ListFunction.SetOperation", vec![4, 3]),
+            function("ListFunction.First", vec![5]),
+            function("ListFunction.Last", vec![6]),
+            function("ListFunction.Length", vec![5]),
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    for field in ["first", "last", "length"] {
+        assert_eq!(
+            refs(deps(&result, field)).contains(&("dataframe_0", "k")),
+            field != "length",
+            "{field}"
+        );
     }
 }
