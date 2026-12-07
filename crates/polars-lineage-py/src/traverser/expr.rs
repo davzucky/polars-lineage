@@ -1358,6 +1358,14 @@ fn recover_builtin(
             .iter()
             .any(|field| field.name == name)
             .then_some(ExprNode::Column(name))?
+    } else if display == "Series" {
+        // Polars elides the literal's contents and dtype in the plan display.
+        ExprNode::Literal {
+            value: display.into(),
+            dtype: String::new(),
+            is_series: true,
+            non_null: false,
+        }
     } else if is_display_scalar(display) {
         ExprNode::Literal {
             value: display.into(),

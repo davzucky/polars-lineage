@@ -4307,3 +4307,247 @@ fn masked_list_aggregation_absorbs_transformed_receiver_null_path() {
         (Direct, &Some(Transformation), true)
     );
 }
+
+#[test]
+fn materialized_reverse_respects_row_and_partition_boundaries() {
+    let columns = schema(&["x", "y", "w", "g", "keep"]);
+    let extended = schema(&["x", "y", "w", "g", "keep", "rx", "ry", "rp", "rl"]);
+    let reverse = |arg| ExprNode::Function {
+        name: "reverse".into(),
+        args: vec![arg],
+        height: FunctionHeight::Preserving,
+        options: None,
+    };
+    let multiply = |left, right| ExprNode::BinaryExpr {
+        left,
+        op: "Operator.Multiply".into(),
+        right,
+    };
+    let sum = |arg| ExprNode::Agg {
+        name: "sum".into(),
+        args: vec![arg],
+    };
+    let select = |input, arg| PlanNode::Select {
+        input,
+        exprs: vec![named("out", arg)],
+        schema: schema(&["out"]),
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "y", "w", "g", "keep"]),
+            PlanNode::Sort {
+                input: 0,
+                by: vec![named("w", 2)],
+                schema: columns,
+            },
+            PlanNode::HStack {
+                input: 1,
+                exprs: vec![
+                    named("rx", 6),
+                    named("ry", 7),
+                    named("rp", 9),
+                    named("rl", 11),
+                ],
+                schema: extended.clone(),
+            },
+            PlanNode::GroupBy {
+                input: 2,
+                kind: GroupKind::Keys,
+                maintain_order: false,
+                keys: vec![named("g", 3)],
+                aggs: vec![named("out", 22)],
+                schema: schema(&["g", "out"]),
+            },
+            select(2, 23),
+            PlanNode::Filter {
+                input: 2,
+                predicate: named("keep", 4),
+                schema: extended.clone(),
+            },
+            select(5, 22),
+            PlanNode::Slice {
+                input: 2,
+                offset: 0,
+                len: Some(3),
+                schema: extended,
+            },
+            select(7, 22),
+            PlanNode::MapFunction {
+                input: 2,
+                function: MapFunctionKind::RowIndex {
+                    name: "i".into(),
+                    offset: 0,
+                },
+                schema: schema(&["i", "x", "y", "w", "g", "keep", "rx", "ry", "rp", "rl"]),
+            },
+            select(9, 22),
+            select(9, 25),
+            select(2, 27),
+            select(2, 28),
+            select(2, 29),
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("w"),
+            col("g"),
+            col("keep"),
+            ExprNode::Len,
+            reverse(0),
+            reverse(1),
+            ExprNode::Function {
+                name: "RangeFunction.IntRange".into(),
+                args: vec![17, 5],
+                height: FunctionHeight::Generating,
+                options: None,
+            },
+            reverse(8),
+            ExprNode::Literal {
+                value: "[1, 2, 3]".into(),
+                dtype: "Int64".into(),
+                is_series: true,
+                non_null: true,
+            },
+            reverse(10),
+            col("rx"),
+            col("ry"),
+            col("rp"),
+            col("rl"),
+            col("i"),
+            literal(),
+            reverse(12),
+            multiply(18, 0),
+            multiply(18, 16),
+            multiply(12, 13),
+            sum(19),
+            ExprNode::Window {
+                function: 22,
+                partition_by: vec![3],
+                order_by: vec![],
+                order_options: None,
+                explode_mapping: false,
+                join_mapping: false,
+                rolling: false,
+            },
+            multiply(12, 14),
+            sum(20),
+            multiply(12, 15),
+            sum(24),
+            sum(26),
+            sum(21),
+        ],
+    );
+
+    for (root, expected) in [
+        (3, &["w", "x"][..]),
+        (4, &["g", "w", "x"][..]),
+        (6, &["keep", "w", "x"][..]),
+        (8, &["w", "x"][..]),
+        (10, &["x"][..]),
+        (11, &["w", "x"][..]),
+        (12, &["*", "w", "x"][..]),
+        (13, &["w", "x"][..]),
+        (14, &["x", "y"][..]),
+    ] {
+        graph.root = root;
+        let result = analyze(&graph).unwrap();
+        let fields: Vec<_> = deps(&result, "out")
+            .iter()
+            .map(|dep| dep.field.as_str())
+            .collect();
+        assert_eq!(fields, expected, "root {root}");
+    }
+}
+
+#[test]
+fn list_aggregation_height_distinguishes_anchored_and_broadcast_bodies() {
+    let mut lists = schema(&["x"]);
+    lists[0].dtype = "List(Int64)".into();
+    let mut graph = plan(
+        [
+            PlanNode::DataFrameScan {
+                scan_id: 0,
+                schema: lists,
+                projection: None,
+                selection: None,
+            },
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("v", 9)],
+                schema: schema(&["v"]),
+            },
+            PlanNode::MapFunction {
+                input: 1,
+                function: MapFunctionKind::RowIndex {
+                    name: "i".into(),
+                    offset: 0,
+                },
+                schema: schema(&["i", "v"]),
+            },
+            PlanNode::Select {
+                input: 2,
+                exprs: vec![named("out", 11)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            ExprNode::Element,
+            ExprNode::Agg {
+                name: "implode".into(),
+                args: vec![1],
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![1],
+            },
+            ExprNode::ListAgg {
+                input: 2,
+                function: 3,
+            },
+            literal(),
+            ExprNode::ListAgg {
+                input: 2,
+                function: 5,
+            },
+            ExprNode::Function {
+                name: "reverse".into(),
+                args: vec![5],
+                height: FunctionHeight::Preserving,
+                options: None,
+            },
+            ExprNode::Function {
+                name: "abs".into(),
+                args: vec![5],
+                height: FunctionHeight::Elementwise,
+                options: None,
+            },
+            ExprNode::ListAgg {
+                input: 0,
+                function: 4,
+            },
+            col("i"),
+            ExprNode::Agg {
+                name: "max".into(),
+                args: vec![10],
+            },
+        ],
+    );
+
+    for (function, expected) in [
+        (4, &["*"][..]),
+        (6, &["*", "x"][..]),
+        (7, &["*"][..]),
+        (8, &["*", "x"][..]),
+    ] {
+        graph
+            .exprs
+            .insert(9, ExprNode::ListAgg { input: 0, function });
+        let result = analyze(&graph).unwrap();
+        let fields: Vec<_> = deps(&result, "out")
+            .iter()
+            .map(|dep| dep.field.as_str())
+            .collect();
+        assert_eq!(fields, expected, "list body {function}");
+    }
+}

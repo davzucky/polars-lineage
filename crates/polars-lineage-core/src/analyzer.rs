@@ -59,7 +59,7 @@ enum OrderEpoch {
     FrameSort(NodeId),
     ExprPermutation(NodeId, ExprId, bool),
     StableExprSort(usize),
-    Reversed(NodeId, Rc<expr::SortScope>),
+    Reversed(ReverseDomain, Rc<expr::SortScope>),
     ExplodedWindow(Rc<ExplodedWindowPermutation>),
     FramePosition(NodeId),
     ScopedInput(NodeId, ExprId, bool),
@@ -81,12 +81,27 @@ impl OrderEpoch {
 
 type OrderEpochs = BTreeMap<OrderEpoch, Provenance>;
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ReverseDomain {
+    Frame(NodeId),
+    Group(NodeId),
+    Expression(NodeId, ExprId),
+}
+
+impl Default for ReverseDomain {
+    fn default() -> Self {
+        Self::Frame(0)
+    }
+}
+
 #[derive(Clone, Default)]
 struct RowSources {
     presence: Provenance,
     // These sources can duplicate an input row, but cannot remove it.
     multiplicity: Provenance,
     ordering: Provenance,
+    // Reversals cancel only over the same sequence of rows within a scope.
+    reverse_domain: ReverseDomain,
     epochs: OrderEpochs,
     // New row indices and series literals start at the frame's current position.
     position_epochs: OrderEpochs,
@@ -207,6 +222,7 @@ impl RowSources {
             presence: self.presence.clone(),
             multiplicity: self.multiplicity.clone(),
             ordering: self.ordering.clone(),
+            reverse_domain: self.reverse_domain,
             epochs: self.epochs.clone(),
             position_epochs: self.position_epochs.clone(),
             cartesian_sides: self.cartesian_sides.clone(),
@@ -886,6 +902,8 @@ impl Analyzer<'_> {
                     }
                     if height.preserves_input_height() {
                         value.sort_domain = upstream.sort_domain.clone();
+                    } else {
+                        value.rows.reverse_domain = ReverseDomain::Frame(id);
                     }
                 }
                 if !matches!(node, Reduce { .. }) {
@@ -982,6 +1000,7 @@ impl Analyzer<'_> {
                 let key_order = key_rows.as_ref().map(|rows| rows.ordering.clone());
                 let mut rows = upstream.rows.clone();
                 rows.activate(key_rows, &upstream.columns);
+                rows.reverse_domain = ReverseDomain::Group(id);
                 if !key_alignment.is_empty() {
                     rows.add_presence(key_alignment.clone());
                 }
@@ -1219,6 +1238,20 @@ impl Analyzer<'_> {
                 base: id,
                 ..SortDomain::default()
             };
+        }
+        match node {
+            HStack { .. } | Select { .. } | SimpleProjection { .. } | Sink { .. } => {}
+            Cache { cache_id, .. } if !self.plan.source_tags.contains_key(cache_id) => {}
+            MapFunction {
+                function:
+                    MapFunctionKind::Hint
+                    | MapFunctionKind::Rename { .. }
+                    | MapFunctionKind::RowIndex { .. }
+                    | MapFunctionKind::Unnest { .. }
+                    | MapFunctionKind::Rechunk,
+                ..
+            } => {}
+            _ => value.rows.reverse_domain = ReverseDomain::Frame(id),
         }
         value
             .sort_domain

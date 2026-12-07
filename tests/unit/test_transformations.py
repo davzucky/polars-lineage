@@ -6422,3 +6422,104 @@ def test_reverse_does_not_cancel_across_different_frame_orders(validate_event: A
         )
         assert query.collect().item() == expected
         assert _round20_refs(query, validate_event) == {"A.k", "A.w", "A.x"}
+
+
+@pytest.mark.parametrize(
+    ("keys", "group", "filtered", "sliced", "indexed"),
+    [([0, 1, 2, 3], 25, 111, 62, 42), ([3, 2, 0, 1], 20, 46, 72, 17)],
+)
+def test_materialized_reverse_respects_row_and_partition_boundaries(
+    keys: list[int], group: int, filtered: int, sliced: int, indexed: int, validate_event: Any
+) -> None:
+    x = pl.col("x")
+    rx = pl.col("rx").reverse()
+    product = (rx * x).sum()
+    frame = _round20_source(
+        "A", x=[1, 2, 5, 10], g=[0, 0, 1, 1], w=keys, keep=[True, False, True, True]
+    )
+    ordered = frame.sort("w").with_columns(rx=x.reverse())
+    with_index = ordered.with_row_index("i")
+    renamed = ordered.select("rx", "x", "w").rename({"rx": "r"}).drop("w")
+    for query, expected, refs in [
+        (ordered.group_by("g").agg(out=product).sort("g"), [group] * 2, {"A.w", "A.x"}),
+        (ordered.select(out=product.over("g")), [group] * 4, {"A.g", "A.w", "A.x"}),
+        (ordered.filter("keep").select(out=product), [filtered], {"A.keep", "A.w", "A.x"}),
+        (ordered.slice(0, 3).select(out=product), [sliced], {"A.w", "A.x"}),
+        (with_index.select(out=product), [130], {"A.x"}),
+        (with_index.select(out=(rx * pl.col("i")).sum()), [indexed], {"A.w", "A.x"}),
+        (renamed.select(out=(pl.col("r").reverse() * x).sum()), [130], {"A.x"}),
+    ]:
+        assert query.collect()["out"].to_list() == expected
+        assert _round20_refs(query, validate_event) == refs
+
+
+@pytest.mark.parametrize(
+    ("keys", "position", "literal"), [([0, 1, 2], 12, 20), ([1, 0, 2], 11, 19)]
+)
+def test_reverse_preserves_base_alignment(
+    keys: list[int], position: int, literal: int, validate_event: Any
+) -> None:
+    frame = _round20_source("A", x=[1, 2, 5], y=[2, 3, 4], w=keys).sort("w")
+    for other, expected, refs in [
+        (pl.int_range(pl.len()), position, {"A.*", "A.w", "A.x"}),
+        (pl.lit(pl.Series([1, 2, 3])), literal, {"A.w", "A.x"}),
+        (pl.col("y"), 28, {"A.x", "A.y"}),
+    ]:
+        query = frame.with_columns(a=pl.col("x").reverse(), b=other.reverse()).select(
+            out=(pl.col("a") * pl.col("b")).sum()
+        )
+        assert query.collect().item() == expected
+        assert _round20_refs(query, validate_event) == refs
+
+
+def test_reverse_preserves_distinct_expression_sorts(validate_event: Any) -> None:
+    for keys, expected in [([0, 1, 2], 28), ([1, 0, 2], 27)]:
+        frame = _round20_source("A", x=[1, 2, 5], y=[2, 3, 4], w=[0, 1, 2], k=keys)
+        x = pl.col("x").sort_by("w", maintain_order=True).reverse()
+        y = pl.col("y").sort_by("k", maintain_order=True).reverse()
+        query = frame.with_columns(a=x, b=y).select(out=(pl.col("a") * pl.col("b")).sum())
+        assert query.collect().item() == expected
+        assert _round20_refs(query, validate_event) == {"A.k", "A.w", "A.x", "A.y"}
+
+
+@pytest.mark.parametrize(
+    ("body", "regular", "nullable", "empty_and_null"),
+    [
+        (pl.element().implode().list.agg(pl.element().sum()), [3, 3], [3, None], [0, None]),
+        (pl.element().implode().list.agg(pl.len()), [2, 1], [2, None], [0, None]),
+        (pl.lit(1).reverse(), [1, 1], [1, None], [1, None]),
+        (pl.lit(1).sort(), [1, 1], [1, None], [1, None]),
+        (pl.lit(1).unique(), [[1], [1]], [[1], None], [[1], None]),
+        (pl.lit(1).first(), [1, 1], [1, None], [1, None]),
+        (pl.lit(1).sum(), [1, 1], [1, None], [1, None]),
+        (pl.lit(pl.Series([1, 2])).reverse(), [[2, 1], [2, 1]], [[2, 1], None], [[2, 1], None]),
+    ],
+    ids=["nested-sum", "nested-len", "reverse", "sort", "unique", "first", "sum", "series-reverse"],
+)
+def test_list_aggregation_preserves_height_for_anchored_bodies(
+    body: pl.Expr,
+    regular: list[Any],
+    nullable: list[Any],
+    empty_and_null: list[Any],
+    validate_event: Any,
+) -> None:
+    for lists, expected in [
+        ([[1, 2], [3]], regular),
+        ([[1, 2], None], nullable),
+        ([[], None], empty_and_null),
+    ]:
+        frame = _round20_source("A", x=pl.Series(lists, dtype=pl.List(pl.Int64)))
+        values = frame.select(v=pl.col("x").list.agg(body))
+        assert values.collect()["v"].to_list() == expected
+        height = values.with_row_index("i").select(out=pl.col("i").max())
+        assert height.collect().item() == 1
+        assert _round20_refs(height, validate_event) == {"A.*"}
+
+
+def test_list_aggregation_broadcast_keeps_the_nullable_list_height(validate_event: Any) -> None:
+    frame = _round20_source("A", x=pl.Series([[], None], dtype=pl.List(pl.Int64)))
+    for body in (pl.lit(1), pl.lit(-1).abs(), pl.lit(1) + pl.lit(2)):
+        values = frame.select(v=pl.col("x").list.agg(body))
+        assert values.collect().height == 0
+        height = values.with_row_index("i").select(out=pl.col("i").max())
+        assert _round20_refs(height, validate_event) == {"A.*", "A.x"}
