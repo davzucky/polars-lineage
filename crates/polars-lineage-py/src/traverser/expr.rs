@@ -516,18 +516,29 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
         "Literal" => {
             let value = expr.getattr("value")?;
             let series = kind(&value)? == "PySeries";
+            let is_series = series && value.call_method0("len")?.extract::<usize>()? != 1;
             let non_null = if series {
                 !value.call_method0("has_nulls")?.extract::<bool>()?
             } else {
                 !value.is_none()
             };
+            let dtype = expr.getattr("dtype")?;
+            let value = if series
+                && !is_series
+                && (dtype.call_method0("is_integer")?.is_truthy()? || string(&dtype)? == "Boolean")
+            {
+                // A singleton integer or Boolean series broadcasts a lossless scalar.
+                value.call_method1("get_index", (0,))?
+            } else {
+                value
+            };
             ExprNode::Literal {
-                is_series: series && value.call_method0("len")?.extract::<usize>()? != 1,
+                is_series,
                 non_null,
                 value: string(&value)?,
-                // Temporal scalars and single-element series can have lossy displays.
-                dtype: if scalar_option(&value) {
-                    string(&expr.getattr("dtype")?)?
+                // Only lossless scalars can serve as canonical sort keys.
+                dtype: if is_series || scalar_option(&value) {
+                    string(&dtype)?
                 } else {
                     String::new()
                 },

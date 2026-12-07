@@ -3402,13 +3402,18 @@ def test_permutation_invariant_reductions_omit_sort_keys(validate_event: Any) ->
         any=b.any(),
         all=b.all(),
         quantile=x.quantile(0.5),
-        cast=x.cast(pl.Float64).sum(),
+        int_cast=x.cast(pl.Int64).sum(),
+        float_cast=x.cast(pl.Float64).sum(),
         multiply=(x * 2).sum(),
         conditional=pl.when(pl.lit(True)).then(x.abs()).otherwise(0).sum(),
     )
     assert query.collect()["null_count"].item() == 1
-    for field in _validated_facet(query, validate_event)["fields"].values():
-        assert {dep["name"] for dep in field["inputFields"]} <= {"left"}
+    for name, field in _validated_facet(query, validate_event)["fields"].items():
+        refs = {(dep["name"], dep["field"]) for dep in field["inputFields"]}
+        if name in {"float_cast", "mean", "std", "var"}:
+            assert ("right", "k") in refs
+        else:
+            assert {source for source, _ in refs} <= {"left"}
 
     query = frame.sort("k").select(
         size=pl.col("x").implode().list.len(), values=pl.col("x").implode()
@@ -3533,10 +3538,10 @@ def test_wrapped_sorted_reductions_preserve_key_height(include: bool, validate_e
         product=x.product(), quantile=x.quantile(0.5), cast=x.cast(pl.Float64).sum()
     )
     assert query.collect().row(0) == ((2, 2.0, 2.0) if include else (1, None, 0.0))
-    for field in _validated_facet(query, validate_event)["fields"].values():
+    for name, field in _validated_facet(query, validate_event)["fields"].items():
         refs = {(dep["name"], dep["field"]) for dep in field["inputFields"]}
         assert {("left", "x"), ("right", "keep")} <= refs
-        assert ("right", "k") not in refs
+        assert (("right", "k") in refs) == (name == "cast")
 
 
 def test_sorted_reduction_keeps_sort_key_when_pairing_two_columns(validate_event: Any) -> None:
@@ -3644,7 +3649,8 @@ def test_sorted_column_multiset_survives_materialization_and_struct_fields(
         (frame.select(struct.struct.field("a").sum()), [30], {"x"}),
         (frame.with_columns(s=struct).unnest("s").select(a.sum()), [30], {"x"}),
         (materialized.select(a.sum()), [30], {"x"}),
-        (materialized.select(a.cast(pl.Float64).sum()), [30.0], {"x"}),
+        (materialized.select(a.cast(pl.Int64).sum()), [30], {"x"}),
+        (materialized.select(a.cast(pl.Float64).sum()), [30.0], {"k", "x"}),
         (materialized.select((a * y).sum()), [100 if reverse else 110], {"k", "x", "y"}),
         (materialized.filter(a > 10).select(y.sum()), [3 if reverse else 4], {"k", "x", "y"}),
         (materialized.select(a.over("y")), [20, 10] if reverse else [10, 20], {"k", "x", "y"}),
@@ -5111,3 +5117,106 @@ def test_ordered_exploded_window_integer_mean_observes_float_output(
         query = frame.select(out=window.sum())
         assert query.collect().item() == pytest.approx(0.0 if reorder else 1 / 3)
         assert _round20_refs(query, validate_event) == {"A.g", "A.w", "A.x"}
+
+
+@pytest.mark.parametrize("dtype", [pl.Int64, pl.Float64])
+@pytest.mark.parametrize("projected", [False, True])
+def test_downstream_window_sum_observes_float_order(
+    dtype: Any, projected: bool, validate_event: Any
+) -> None:
+    x = pl.col("x")
+    for w in ([0, 1, 2], [0, 2, 1]):
+        frame = _round20_source(
+            "A", g=[0, 0, 0], x=pl.Series([10**16, -(10**16), 1], dtype=dtype), w=w
+        )
+        values = x.over("g", order_by="w", mapping_strategy="explode")
+        if projected:
+            frame = frame.select(x=values)
+            values = x
+        query = frame.select(out=values.sum())
+        result = query.collect().item()
+        expected = {"A.g", "A.x"}
+        if dtype == pl.Float64:
+            expected.add("A.w")
+            # Polars can use a different reduction tree depending on the pool size.
+            assert result in {0, 1}
+        else:
+            assert result == 1
+        assert _round20_refs(query, validate_event) == expected
+
+
+@pytest.mark.parametrize("dtype", [pl.Int64, pl.Float64])
+def test_frame_sort_order_is_observed_by_float_sum(dtype: Any, validate_event: Any) -> None:
+    frame = _round20_source(
+        "A", x=pl.Series([10**16, -(10**16), 1], dtype=dtype), w=[0, 2, 1]
+    ).sort("w")
+    query = frame.select(out=pl.col("x").sum())
+    expected = {"A.x", "A.w"} if dtype == pl.Float64 else {"A.x"}
+    assert _round20_refs(query, validate_event) == expected
+
+
+def test_downstream_sum_of_window_counts_ignores_order(validate_event: Any) -> None:
+    frame = _round20_source("A", x=[1.0, 2.0, 3.0], g=[0, 1, 0], w=[1, 2, 0])
+    for count, expected in [(pl.col("x").count(), {"A.x"}), (pl.len(), set())]:
+        window = count.over("g", order_by="w", mapping_strategy="explode")
+        query = frame.select(out=window.sum())
+        assert query.collect().item() == 3
+        assert _round20_refs(query, validate_event) == {"A.*", "A.g"} | expected
+
+
+@pytest.mark.parametrize("mapping", ["group_to_rows", "join", "explode"])
+@pytest.mark.parametrize("projected", [False, True])
+def test_float_window_sum_observes_sorted_key_permutation(
+    mapping: Any, projected: bool, validate_event: Any
+) -> None:
+    for s, expected in [([0, 1, 2], 1.0), ([0, 2, 1], 0.0)]:
+        frame = _round20_source("A", g=[0, 0, 0], x=[1e16, -1e16, 1.0], w=[0, 1, 2], s=s)
+        key = pl.col("w").sort_by("s", maintain_order=True)
+        if projected:
+            frame = frame.with_columns(key=key)
+            key = pl.col("key")
+        window = pl.col("x").sum().over("g", order_by=key, mapping_strategy=mapping)
+        query = frame.select(out=window.min())
+        assert query.collect().item() == expected
+        assert _round20_refs(query, validate_event) == {"A.g", "A.s", "A.w", "A.x"}
+
+
+@pytest.mark.parametrize("name", ["min", "max", "nan_min", "nan_max"])
+@pytest.mark.parametrize("dtype", [pl.Float64, pl.Int64])
+def test_window_extrema_observe_signed_zero_order(
+    name: str, dtype: Any, validate_event: Any
+) -> None:
+    results = []
+    for w in ([0, 1, 2], [2, 1, 0]):
+        values = [-0.0, 0.0, 0.0] if dtype == pl.Float64 else [1, 1, 1]
+        frame = _round20_source("A", g=[0, 0, 0], x=pl.Series(values, dtype=dtype), w=w)
+        extremum = getattr(pl.col("x"), name)()
+        window = extremum.over("g", order_by="w", mapping_strategy="explode")
+        query = frame.select(out=(1.0 / window).sum() if dtype == pl.Float64 else window.sum())
+        results.append(query.collect().item())
+        expected = {"A.g", "A.x"}
+        if dtype == pl.Float64:
+            expected.add("A.w")
+        assert _round20_refs(query, validate_event) == expected
+    assert set(results) == ({float("inf"), float("-inf")} if dtype == pl.Float64 else {1})
+
+
+@pytest.mark.parametrize(
+    ("operand", "value", "observes_order"),
+    [
+        (pl.col("x") + 1, 9, False),
+        (pl.col("x") + 1.0, 9.0, True),
+        (pl.col("x") / 2, 3.0, True),
+    ],
+)
+def test_window_sum_observes_inline_operand_dtype(
+    operand: pl.Expr, value: float, observes_order: bool, validate_event: Any
+) -> None:
+    frame = _round20_source("A", g=[0, 0, 0], x=[1, 3, 2], w=[2, 0, 1])
+    window = operand.sum().over("g", order_by="w", mapping_strategy="explode")
+    query = frame.select(out=window.sum())
+    assert query.collect().item() == value
+    expected = {"A.g", "A.x"}
+    if observes_order:
+        expected.add("A.w")
+    assert _round20_refs(query, validate_event) == expected

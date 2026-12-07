@@ -768,7 +768,7 @@ impl<'a> Expressions<'a> {
             if !visited.insert(id) {
                 continue;
             }
-            if self.reads_row_positions(id)? {
+            if self.observes_input_order(id)? {
                 return Ok(true);
             }
             pending.extend(self.children(id)?);
@@ -789,33 +789,9 @@ impl<'a> Expressions<'a> {
                     is_series: false, ..
                 } => {}
                 ExprNode::Agg { name, args } => {
-                    let invariant = match name.as_str() {
-                        "sum" | "product" => {
-                            args.first().is_some_and(|&arg| self.has_exact_dtype(arg))
-                        }
-                        // Even integer inputs can produce floating-point statistics.
-                        "mean" | "std" | "var" => false,
-                        "count"
-                        | "len"
-                        | "null_count"
-                        | "has_nulls"
-                        | "BooleanFunction.HasNulls"
-                        | "n_unique"
-                        | "approx_n_unique"
-                        | "min"
-                        | "max"
-                        | "nan_min"
-                        | "nan_max"
-                        | "median"
-                        | "quantile"
-                        | "any"
-                        | "all"
-                        | "BooleanFunction.Any"
-                        | "BooleanFunction.All"
-                        | "BooleanFunction.Any(ignore_nulls=false)"
-                        | "BooleanFunction.All(ignore_nulls=false)" => true,
-                        _ => false,
-                    };
+                    let invariant = self
+                        .numeric_reduction_is_order_invariant(name, args)
+                        .unwrap_or_else(|| is_order_invariant_cardinality_or_boolean(name));
                     if !invariant || !self.permutation_equivariant(args.iter().copied())? {
                         return Ok(false);
                     }
@@ -836,38 +812,117 @@ impl<'a> Expressions<'a> {
         Ok(true)
     }
 
-    fn has_exact_dtype(&self, mut id: ExprId) -> bool {
-        let dtype = loop {
+    fn numeric_reduction_is_order_invariant(&self, name: &str, args: &[ExprId]) -> Option<bool> {
+        match name {
+            "sum" | "product" | "min" | "max" | "nan_min" | "nan_max" | "median" | "quantile" => {
+                Some(args.first().is_some_and(|&arg| self.has_exact_dtype(arg)))
+            }
+            // Even integer inputs can produce floating-point statistics.
+            "mean" | "std" | "var" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn is_order_invariant_reduction(&self, name: &str, args: &[ExprId]) -> bool {
+        self.numeric_reduction_is_order_invariant(name, args)
+            .unwrap_or_else(|| {
+                is_order_invariant_cardinality_or_boolean(name)
+                    || matches!(name, "skew" | "kurtosis" | "entropy")
+            })
+    }
+
+    fn has_exact_dtype(&self, id: ExprId) -> bool {
+        use ExprNode::*;
+
+        let mut pending = vec![id];
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
             match self.arena.get(&id) {
-                Some(ExprNode::Alias { expr, .. }) => id = *expr,
-                Some(ExprNode::Column(name)) => {
-                    break self
+                Some(Column(name)) => {
+                    if !self
                         .schema
                         .iter()
-                        .find(|field| field.name == *name)
-                        .map_or("", |field| field.dtype.as_str());
+                        .any(|field| field.name == *name && is_exact_dtype(&field.dtype))
+                    {
+                        return false;
+                    }
                 }
-                Some(ExprNode::Cast { dtype, .. } | ExprNode::Literal { dtype, .. }) => {
-                    break dtype
+                Some(Cast { dtype, .. } | Literal { dtype, .. }) if is_exact_dtype(dtype) => {}
+                Some(Len) => {}
+                Some(Agg { name, .. }) if is_order_invariant_cardinality_or_boolean(name) => {}
+                Some(
+                    Alias { expr, .. }
+                    | Sort { expr }
+                    | SortBy { expr, .. }
+                    | Filter { input: expr, .. },
+                ) => {
+                    pending.push(*expr);
+                }
+                Some(StructField { expr, name }) => match self.unaliased(*expr) {
+                    Ok(Struct { fields }) => {
+                        let Some(field) = fields.iter().find(|field| field.output_name == *name)
+                        else {
+                            return false;
+                        };
+                        pending.push(field.expr);
+                    }
+                    Ok(Column(column))
+                        if self.schema.iter().any(|field| {
+                            field.name == *column
+                                && field.children.iter().any(|field| {
+                                    field.name == *name && is_exact_dtype(&field.dtype)
+                                })
+                        }) => {}
+                    _ => return false,
+                },
+                Some(Window {
+                    function,
+                    join_mapping: false,
+                    ..
+                }) => pending.push(*function),
+                Some(BinaryExpr { left, op, right })
+                    if matches!(
+                        op.strip_prefix("Operator.").unwrap_or(op),
+                        "Plus"
+                            | "Minus"
+                            | "Multiply"
+                            | "FloorDivide"
+                            | "Modulus"
+                            | "And"
+                            | "Or"
+                            | "Xor"
+                    ) =>
+                {
+                    pending.extend([*left, *right])
+                }
+                Some(Ternary { truthy, falsy, .. }) => pending.extend([*truthy, *falsy]),
+                Some(Function {
+                    name,
+                    args,
+                    height: FunctionHeight::Elementwise,
+                    ..
+                }) if matches!(
+                    name.as_str(),
+                    "negate" | "BooleanFunction.Not" | "abs" | "sign" | "fill_null" | "coalesce"
+                ) && !args.is_empty() =>
+                {
+                    pending.extend(args);
+                }
+                Some(Agg { name, args })
+                    if matches!(
+                        name.as_str(),
+                        "sum" | "product" | "min" | "max" | "nan_min" | "nan_max"
+                    ) && args.len() == 1 =>
+                {
+                    pending.push(args[0]);
                 }
                 _ => return false,
             }
-        };
-        matches!(
-            dtype,
-            "Boolean"
-                | "Int8"
-                | "Int16"
-                | "Int32"
-                | "Int64"
-                | "Int128"
-                | "UInt8"
-                | "UInt16"
-                | "UInt32"
-                | "UInt64"
-                | "UInt128"
-                | "Null"
-        )
+        }
+        true
     }
 
     fn window_body_has_known_permutation(&self, id: ExprId) -> Result<bool, LineageError> {
@@ -1087,22 +1142,24 @@ impl<'a> Expressions<'a> {
         )))
     }
 
-    fn reads_row_positions(&self, id: ExprId) -> Result<bool, LineageError> {
+    fn observes_input_order(&self, id: ExprId) -> Result<bool, LineageError> {
         Ok(match self.expression(id)? {
             ExprNode::Gather { .. } | ExprNode::Slice { .. } | ExprNode::MinMaxBy { .. } => true,
-            ExprNode::Agg { name, .. } => matches!(
-                name.as_str(),
-                "first"
-                    | "last"
-                    | "first_non_null"
-                    | "last_non_null"
-                    | "item"
-                    | "arg_min"
-                    | "arg_max"
-                    | "index_of"
-                    | "implode"
-                    | "BooleanFunction.IsSorted"
-            ),
+            ExprNode::Agg { name, args } => {
+                matches!(
+                    name.as_str(),
+                    "first"
+                        | "last"
+                        | "first_non_null"
+                        | "last_non_null"
+                        | "item"
+                        | "arg_min"
+                        | "arg_max"
+                        | "index_of"
+                        | "implode"
+                        | "BooleanFunction.IsSorted"
+                ) || self.numeric_reduction_is_order_invariant(name, args) == Some(false)
+            }
             ExprNode::Function { name, height, .. } => {
                 (*height == FunctionHeight::Preserving
                     && !matches!(
@@ -1362,6 +1419,10 @@ impl<'a> Expressions<'a> {
 
     fn evaluate(&mut self, id: ExprId) -> Result<Rc<Provenance>, LineageError> {
         let expr = self.expression(id)?;
+        let discards_order = matches!(
+            expr,
+            ExprNode::Agg { name, args } if self.is_order_invariant_reduction(name, args)
+        );
         let result = match expr {
             ExprNode::Column(name) => column(self.columns, self.node, name)?.clone(),
             ExprNode::Literal {
@@ -1736,7 +1797,7 @@ impl<'a> Expressions<'a> {
                             .observe_nulls()
                             .direct(Aggregation, name, true),
                         _ => {
-                            let values = if is_order_invariant_reduction(name) {
+                            let values = if discards_order {
                                 self.unordered_values(args)
                             } else {
                                 self.many(args)
@@ -1852,6 +1913,7 @@ impl<'a> Expressions<'a> {
                         || body_uses_order
                         || (*explode_mapping && (one_row_per_group || !height.is_fixed())));
                 let ordering = self.window_order(value_order_by, ordered_values)?;
+                // Independently sorted keys can change window values for any mapping.
                 let alignment = self.paired_control(
                     std::iter::once(*function)
                         .chain(partition_by.iter().copied())
@@ -2155,7 +2217,7 @@ impl<'a> Expressions<'a> {
             }
         };
         let mut result = result;
-        if self.reads_row_positions(id)? {
+        if self.observes_input_order(id)? {
             let operands = self.children(id)?;
             let scope = self.referenced_rows(operands.iter().copied())?;
             let rows = scope.as_ref().unwrap_or(self.row_sources);
@@ -2176,8 +2238,8 @@ impl<'a> Expressions<'a> {
                 result = result.with_control(&order);
             }
         }
-        if let ExprNode::Agg { name, .. } = expr {
-            if is_order_invariant_reduction(name) {
+        if let ExprNode::Agg { .. } = expr {
+            if discards_order {
                 result.row_order = None;
             } else {
                 result = result.observe_row_order();
@@ -2269,26 +2331,38 @@ fn null_propagating_binary(op: &str) -> bool {
     )
 }
 
-fn is_order_invariant_reduction(name: &str) -> bool {
+fn is_order_invariant_cardinality_or_boolean(name: &str) -> bool {
     matches!(
         name.strip_suffix("(ignore_nulls=false)").unwrap_or(name),
         "count"
-            | "sum"
-            | "product"
-            | "min"
-            | "max"
-            | "nan_min"
-            | "nan_max"
-            | "mean"
-            | "median"
-            | "quantile"
-            | "skew"
-            | "kurtosis"
-            | "entropy"
-            | "std"
-            | "var"
+            | "len"
+            | "null_count"
+            | "has_nulls"
+            | "BooleanFunction.HasNulls"
+            | "n_unique"
+            | "approx_n_unique"
+            | "any"
+            | "all"
             | "BooleanFunction.Any"
             | "BooleanFunction.All"
+    )
+}
+
+fn is_exact_dtype(dtype: &str) -> bool {
+    matches!(
+        dtype,
+        "Boolean"
+            | "Int8"
+            | "Int16"
+            | "Int32"
+            | "Int64"
+            | "Int128"
+            | "UInt8"
+            | "UInt16"
+            | "UInt32"
+            | "UInt64"
+            | "UInt128"
+            | "Null"
     )
 }
 

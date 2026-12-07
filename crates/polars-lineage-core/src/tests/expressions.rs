@@ -1217,7 +1217,7 @@ fn invariant_reductions_strip_only_permutations_of_their_receiver() {
             assert!(fields.contains(&("dataframe_0", "a")), "{fields:?}");
             assert_eq!(
                 fields.contains(&("dataframe_0", "b")),
-                operand == 7,
+                matches!(operand, 5 | 7),
                 "{fields:?}"
             );
             assert_eq!(
@@ -2681,6 +2681,224 @@ fn exploded_windows_compare_key_epochs_and_body_permutations() {
                 ("dataframe_0", "x"),
                 ("dataframe_0", "y")
             ]
+        );
+    }
+}
+
+#[test]
+fn downstream_window_sum_observes_float_order() {
+    let sum = |arg| ExprNode::Agg {
+        name: "sum".into(),
+        args: vec![arg],
+    };
+    for (dtype, observes_order) in [("Float64", true), ("Int64", false), ("Unknown", true)] {
+        let typed = |names: &[&str]| {
+            let mut fields = schema(names);
+            fields[0].dtype = dtype.into();
+            fields
+        };
+        let mut source = memory(0, &["x", "g", "w"]);
+        let PlanNode::DataFrameScan { schema, .. } = &mut source else {
+            unreachable!()
+        };
+        *schema = typed(&["x", "g", "w"]);
+        for projected in [false, true] {
+            let graph = plan(
+                [
+                    source.clone(),
+                    PlanNode::Select {
+                        input: 0,
+                        exprs: vec![named("a", 3)],
+                        schema: typed(&["a"]),
+                    },
+                    PlanNode::Select {
+                        input: usize::from(projected),
+                        exprs: vec![named("out", 5)],
+                        schema: typed(&["out"]),
+                    },
+                ],
+                [
+                    col("x"),
+                    col("g"),
+                    col("w"),
+                    ExprNode::Window {
+                        function: 0,
+                        partition_by: vec![1],
+                        order_by: vec![2],
+                        order_options: Some(WindowOrderOptions::default()),
+                        explode_mapping: true,
+                        join_mapping: false,
+                        rolling: false,
+                    },
+                    col("a"),
+                    sum(if projected { 4 } else { 3 }),
+                ],
+            );
+            let result = analyze(&graph).unwrap();
+            let mut expected = vec![("dataframe_0", "g"), ("dataframe_0", "x")];
+            if observes_order {
+                expected.insert(1, ("dataframe_0", "w"));
+            }
+            assert_eq!(
+                refs(deps(&result, "out")),
+                expected,
+                "{dtype}, projected={projected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn float_window_sum_observes_sorted_key_permutation() {
+    for (explode_mapping, join_mapping) in [(false, false), (false, true), (true, false)] {
+        for projected in [false, true] {
+            let mut source = memory(0, &["x", "g", "w", "s"]);
+            let PlanNode::DataFrameScan { schema: fields, .. } = &mut source else {
+                unreachable!()
+            };
+            fields[0].dtype = "Float64".into();
+            let mut projected_schema = fields.clone();
+            projected_schema.extend(schema(&["key"]));
+            let graph = plan(
+                [
+                    source,
+                    PlanNode::HStack {
+                        input: 0,
+                        exprs: vec![named("key", 4)],
+                        schema: projected_schema,
+                    },
+                    PlanNode::Select {
+                        input: usize::from(projected),
+                        exprs: vec![named("out", 9)],
+                        schema: schema(&["out"]),
+                    },
+                ],
+                [
+                    col("x"),
+                    col("g"),
+                    col("w"),
+                    col("s"),
+                    ExprNode::SortBy {
+                        expr: 2,
+                        by: vec![3],
+                        stable: None,
+                    },
+                    col("key"),
+                    ExprNode::Agg {
+                        name: "sum".into(),
+                        args: vec![0],
+                    },
+                    ExprNode::Window {
+                        function: 6,
+                        partition_by: vec![1],
+                        order_by: vec![if projected { 5 } else { 4 }],
+                        order_options: Some(WindowOrderOptions::default()),
+                        explode_mapping,
+                        join_mapping,
+                        rolling: false,
+                    },
+                    ExprNode::Cast {
+                        expr: 7,
+                        dtype: "Int64".into(),
+                        options: None,
+                    },
+                    ExprNode::Agg {
+                        name: "min".into(),
+                        args: vec![8],
+                    },
+                ],
+            );
+            let result = analyze(&graph).unwrap();
+            assert_eq!(
+                refs(deps(&result, "out")),
+                [
+                    ("dataframe_0", "g"),
+                    ("dataframe_0", "s"),
+                    ("dataframe_0", "w"),
+                    ("dataframe_0", "x")
+                ],
+                "explode={explode_mapping}, join={join_mapping}, projected={projected}",
+            );
+        }
+    }
+}
+
+#[test]
+fn window_reductions_observe_operand_dtype() {
+    let binary = |op: &str, right| ExprNode::BinaryExpr {
+        left: 0,
+        op: op.into(),
+        right,
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "g", "w"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("out", 8)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("g"),
+            col("w"),
+            literal(),
+            ExprNode::Literal {
+                value: "1.0".into(),
+                dtype: "Float64".into(),
+                is_series: false,
+                non_null: true,
+            },
+            binary("Operator.Plus", 3),
+            binary("Operator.Plus", 4),
+            binary("Operator.TrueDivide", 3),
+            ExprNode::Window {
+                function: 9,
+                partition_by: vec![1],
+                order_by: vec![2],
+                order_options: Some(WindowOrderOptions::default()),
+                explode_mapping: true,
+                join_mapping: false,
+                rolling: false,
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![0],
+            },
+        ],
+    );
+    let cases = ["min", "max", "nan_min", "nan_max"]
+        .into_iter()
+        .flat_map(|name| {
+            [("Int64", false), ("Float64", true)].map(|(dtype, order)| (name, 0, dtype, order))
+        })
+        .chain([
+            ("sum", 5, "Int64", false),
+            ("sum", 6, "Int64", true),
+            ("sum", 7, "Int64", true),
+        ]);
+    for (name, arg, dtype, observes_order) in cases {
+        let PlanNode::DataFrameScan { schema, .. } = graph.nodes.get_mut(&0).unwrap() else {
+            unreachable!()
+        };
+        schema[0].dtype = dtype.into();
+        graph.exprs.insert(
+            9,
+            ExprNode::Agg {
+                name: name.into(),
+                args: vec![arg],
+            },
+        );
+        let result = analyze(&graph).unwrap();
+        let mut expected = vec![("dataframe_0", "g"), ("dataframe_0", "x")];
+        if observes_order {
+            expected.insert(1, ("dataframe_0", "w"));
+        }
+        assert_eq!(
+            refs(deps(&result, "out")),
+            expected,
+            "{name}, {dtype}, arg={arg}"
         );
     }
 }
