@@ -1266,6 +1266,19 @@ fn opaque_operands<'a>(expr: &str, markers: &'a [&'a str]) -> Vec<Operand<'a>> {
             _ => {}
         }
     }
+    if markers.contains(&".list.agg(") {
+        // The visitor stops at the outer evaluation. Its display can contain
+        // more evaluations in the receiver or body of that same operand.
+        calls.sort_by_key(|&(_, start, _, _, end)| (start, std::cmp::Reverse(end)));
+        let mut covered_until = 0;
+        calls.retain(|&(_, start, pos, _, end)| {
+            if pos < covered_until {
+                return false;
+            }
+            covered_until = end.unwrap_or(start);
+            true
+        });
+    }
     calls
         .into_iter()
         .map(|(_, start, marker_pos, marker, end)| {
@@ -1390,18 +1403,18 @@ fn recover_builtin(
             }
             (
                 "",
-                "implode" | "first" | "last" | "min" | "max" | "sum" | "mean" | "median"
-                | "product" | "count" | "len" | "null_count" | "n_unique" | "approx_n_unique"
-                | "arg_min" | "arg_max" | "nan_min" | "nan_max" | "std" | "var" | "skew"
-                | "kurtosis" | "entropy" | "has_nulls",
+                "implode" | "first" | "last" | "first_non_null" | "last_non_null" | "item" | "sum"
+                | "mean" | "median" | "product" | "count" | "len" | "null_count" | "n_unique"
+                | "approx_n_unique" | "arg_min" | "arg_max" | "nan_min" | "nan_max",
                 "",
-            ) => ExprNode::Agg {
-                name: if method == "has_nulls" {
-                    "BooleanFunction.HasNulls"
-                } else {
-                    method
-                }
-                .into(),
+            )
+            | ("", "min" | "max", "" | "propagate_nulls" | "ignore_nulls")
+            | ("", "std" | "var" | "skew" | "kurtosis" | "entropy", _) => ExprNode::Agg {
+                name: method.into(),
+                args: vec![expr],
+            },
+            ("", "has_nulls", "") => ExprNode::Agg {
+                name: "BooleanFunction.HasNulls".into(),
                 args: vec![expr],
             },
             ("", "quantile", arguments) => {
@@ -1417,16 +1430,23 @@ fn recover_builtin(
                     args: vec![expr, positional_arg(quantile)],
                 }
             }
-            ("", "any_ignore_nulls" | "all_ignore_nulls" | "any" | "all", "") => ExprNode::Agg {
-                name: match method {
-                    "any_ignore_nulls" => "BooleanFunction.Any",
-                    "all_ignore_nulls" => "BooleanFunction.All",
-                    "any" => "BooleanFunction.Any(ignore_nulls=false)",
-                    _ => "BooleanFunction.All(ignore_nulls=false)",
+            ("", "any_ignore_nulls" | "all_ignore_nulls" | "any" | "all", arguments) => {
+                let name = match (method, arguments) {
+                    ("any_ignore_nulls", "") | ("any", "ignore_nulls" | "ignore_nulls=true") => {
+                        "BooleanFunction.Any"
+                    }
+                    ("all_ignore_nulls", "") | ("all", "ignore_nulls" | "ignore_nulls=true") => {
+                        "BooleanFunction.All"
+                    }
+                    ("any", "" | "ignore_nulls=false") => "BooleanFunction.Any(ignore_nulls=false)",
+                    ("all", "" | "ignore_nulls=false") => "BooleanFunction.All(ignore_nulls=false)",
+                    _ => return None,
+                };
+                ExprNode::Agg {
+                    name: name.into(),
+                    args: vec![expr],
                 }
-                .into(),
-                args: vec![expr],
-            },
+            }
             (
                 "",
                 "abs" | "reverse" | "unique" | "unique_stable" | "drop_nulls" | "drop_nans",
@@ -1485,6 +1505,36 @@ fn recover_builtin(
                 height: FunctionHeight::Changing,
                 options: None,
             },
+            ("list", "sort" | "drop_nulls", "") => ExprNode::Function {
+                name: if method == "sort" {
+                    "ListFunction.Sort"
+                } else {
+                    "ListFunction.DropNulls"
+                }
+                .into(),
+                args: vec![expr],
+                height: FunctionHeight::Elementwise,
+                options: None,
+            },
+            ("list", "slice" | "gather_every", arguments) => {
+                let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                if !rest.is_empty() || parts.len() != 2 {
+                    return None;
+                }
+                ExprNode::Function {
+                    name: if method == "slice" {
+                        "ListFunction.Slice"
+                    } else {
+                        "ListFunction.GatherEvery"
+                    }
+                    .into(),
+                    args: std::iter::once(expr)
+                        .chain(parts.into_iter().map(positional_arg))
+                        .collect(),
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                }
+            }
             ("list", "concat", "") => {
                 let ExprNode::Column(name) = &nodes[expr] else {
                     return None;

@@ -57,7 +57,7 @@ impl SortDomain {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum OrderEpoch {
     FrameSort(NodeId),
-    ExprSort(NodeId, ExprId, bool),
+    ExprPermutation(NodeId, ExprId, bool),
     StableExprSort(usize),
     ExplodedWindow(Rc<ExplodedWindowPermutation>),
     FramePosition(NodeId),

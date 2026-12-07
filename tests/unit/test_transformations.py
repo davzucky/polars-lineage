@@ -6069,3 +6069,164 @@ def test_list_aggregation_recovers_scalar_reductions(
             for field, kind, subtype, _ in steps
         )
     assert ("A.w" in _round20_refs(query, validate_event)) == observes_order
+
+
+@pytest.mark.parametrize("mapping", ["group_to_rows", "join", "explode", "list"])
+@pytest.mark.parametrize("operation", ["reverse", "shift"])
+def test_positional_pairing_in_ordered_window_or_list_aggregation(
+    mapping: Any, operation: str, validate_event: Any
+) -> None:
+    x, e = pl.col("x"), pl.element()
+    for keys, reverse, shift in [([0, 1, 2], 14, 12), ([1, 0, 2], 21, 7)]:
+        frame = _round20_source("A", x=[1, 2, 5], g=[0] * 3, w=keys)
+        operand = e if mapping == "list" else x
+        moved = operand.reverse() if operation == "reverse" else operand.shift(1)
+        body = (moved * operand).sum()
+        if mapping == "list":
+            expr = x.over("g", order_by="w", mapping_strategy="join").list.agg(body)
+        else:
+            expr = body.over("g", order_by="w", mapping_strategy=mapping)
+        query = frame.select(out=expr)
+        expected = reverse if operation == "reverse" else shift
+        assert query.collect()["out"].to_list() == [expected] * (1 if mapping == "explode" else 3)
+        refs = {"A.g", "A.w", "A.x"}
+        if mapping == "list":
+            refs.add("A.*")
+        assert _round20_refs(query, validate_event) == refs
+
+
+@pytest.mark.parametrize(
+    ("values", "body", "uses_order"),
+    [
+        ([1, 2, 5], pl.element().sort().first(), False),
+        ([-0.0, 0.0], pl.element().sort().first(), True),
+        ([1, None, 5], pl.element().drop_nulls().first(), True),
+        ([1, None, 5], pl.element().drop_nulls().last(), True),
+        ([1], pl.element().item(), True),
+    ],
+)
+def test_list_aggregation_scalar_value_and_height(
+    values: list[int | float | None], body: pl.Expr, uses_order: bool, validate_event: Any
+) -> None:
+    frame = _round20_source("A", x=values, g=[0] * len(values), w=list(range(len(values))))
+    items = pl.col("x").over("g", order_by="w", mapping_strategy="join")
+    query = frame.select(out=items.list.agg(body))
+    assert query.collect().height == len(values)
+    refs = {"A.*", "A.g", "A.x"} | ({"A.w"} if uses_order else set())
+    assert _round20_refs(query, validate_event) == refs
+    height = query.with_row_index("i").select(out=pl.col("i").max())
+    assert height.collect().item() == len(values) - 1
+    assert _round20_refs(height, validate_event) == {"A.*"}
+
+
+def test_list_aggregation_min_with_null_propagation_retains_signed_zero_order(
+    validate_event: Any,
+) -> None:
+    signs = set()
+    for keys in ([0, 1], [1, 0]):
+        frame = _round20_source("A", x=[-0.0, 0.0], g=[0, 0], w=keys)
+        items = pl.col("x").over("g", order_by="w", mapping_strategy="join")
+        scalar = frame.select(out=1.0 / items.list.agg(pl.element().sort().first()))
+        signs.update(scalar.collect()["out"].to_list())
+        assert _round20_refs(scalar, validate_event) == {"A.*", "A.g", "A.w", "A.x"}
+    assert signs == {float("inf"), float("-inf")}
+
+
+@pytest.mark.parametrize(
+    ("body", "expected", "masked"),
+    [
+        (pl.len().abs(), [2, 0, None], True),
+        (pl.len() + 1, [3, 1, None], True),
+        (pl.element().len().abs(), [2, 0, None], True),
+        (pl.len().cast(pl.Int64), [2, 0, None], True),
+        (pl.element().sum().abs(), [1, 0, None], False),
+    ],
+)
+def test_list_aggregation_keeps_transformed_null_paths(
+    body: pl.Expr, expected: list[int | None], masked: bool, validate_event: Any
+) -> None:
+    frame = _round20_source("A", x=[[1, None], [], None])
+    query = frame.select(out=pl.col("x").list.agg(body))
+    assert query.collect()["out"].to_list() == expected
+    steps = _steps(_validated_facet(query, validate_event), "out")
+    assert ("x", "DIRECT", "IDENTITY", False) not in steps
+    assert ("x", "DIRECT", "AGGREGATION", masked) in steps
+    assert ("x", "DIRECT", "TRANSFORMATION", masked) in steps
+
+
+@pytest.mark.parametrize(
+    ("bodies", "length", "refs"),
+    [
+        ([pl.element().reverse()], 3, {"A.*", "A.g"}),
+        ([pl.element().reverse()] * 2, 3, {"A.*", "A.g"}),
+        ([pl.element().unique(maintain_order=True)], 2, {"A.*", "A.g", "A.x"}),
+    ],
+)
+def test_inline_list_aggregation_chain_matches_projection(
+    bodies: list[pl.Expr], length: int, refs: set[str], validate_event: Any
+) -> None:
+    frame = _round20_source("A", x=[3, 1, 3], g=[0] * 3, w=[1, 0, 2])
+    inline = pl.col("x").over("g", order_by="w", mapping_strategy="join")
+    projected = frame.select(v=inline)
+    for body in bodies:
+        inline = inline.list.agg(body)
+        projected = projected.select(v=pl.col("v").list.agg(body))
+    inline_query = frame.select(out=inline.list.agg(pl.len()))
+    projected_query = projected.select(out=pl.col("v").list.agg(pl.len()))
+    collected = inline_query.collect()
+    assert collected.equals(projected_query.collect())
+    assert collected["out"].to_list() == [length] * 3
+    assert _round20_refs(inline_query, validate_event) == refs
+    assert _round20_refs(projected_query, validate_event) == refs
+    assert (
+        json.loads(inline_query.lineage.to_json())["fields"]
+        == json.loads(projected_query.lineage.to_json())["fields"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "length"),
+    [("reverse", (), 3), ("sort", (), 3), ("slice", (0, 2), 2), ("gather_every", (2,), 2)],
+)
+def test_list_aggregation_recovers_nested_list_receiver(
+    method: str, args: tuple[int, ...], length: int, validate_event: Any
+) -> None:
+    frame = _round20_source("A", x=[3, 1, 3], g=[0] * 3, w=[1, 0, 2])
+    items = pl.col("x").over("g", order_by="w", mapping_strategy="join")
+    nested = getattr(items.list, method)(*args)
+    inline = frame.select(out=nested.list.agg(pl.len()))
+    projected = frame.select(v=nested).select(out=pl.col("v").list.agg(pl.len()))
+    collected = inline.collect()
+    assert collected.equals(projected.collect())
+    assert collected["out"].to_list() == [length] * 3
+    assert _round20_refs(inline, validate_event) == {"A.*", "A.g"}
+    assert (
+        json.loads(inline.lineage.to_json())["fields"]
+        == json.loads(projected.lineage.to_json())["fields"]
+    )
+
+
+def test_exact_self_sort_discards_only_order_dependencies(validate_event: Any) -> None:
+    x = pl.col("x")
+    for keys, pair, head in [([0, 1, 2], 4, 2), ([1, 0, 2], 6, 2), ([0, 2, 1], 6, 3)]:
+        frame = _round20_source("A", x=[3, 2, 3], g=[0] * 3, w=keys)
+        for body, first, uses_order in [
+            (x.reverse().unique(maintain_order=True), 2, False),
+            (x.reverse().reverse().unique().drop_nulls(), 2, False),
+            (x.filter(x > 1).reverse().drop_nulls(), 2, False),
+            (x.reverse() * x, pair, True),
+            (x.head(2), head, True),
+        ]:
+            items = body.sort().over("g", order_by="w", mapping_strategy="join")
+            query = frame.select(out=items.list.first())
+            assert query.collect()["out"].to_list() == [first] * 3
+            refs = {"A.*", "A.g", "A.x"} | ({"A.w"} if uses_order else set())
+            assert _round20_refs(query, validate_event) == refs, body
+
+    for keys, sign in [([0, 1], float("inf")), ([1, 0], float("-inf"))]:
+        frame = _round20_source("A", x=[-0.0, 0.0], g=[0] * 2, w=keys)
+        body = x.reverse().unique(maintain_order=True).sort()
+        items = body.over("g", order_by="w", mapping_strategy="join")
+        query = frame.select(out=1.0 / items.list.first())
+        assert query.collect()["out"].to_list() == [sign] * 2
+        assert _round20_refs(query, validate_event) == {"A.*", "A.g", "A.w", "A.x"}

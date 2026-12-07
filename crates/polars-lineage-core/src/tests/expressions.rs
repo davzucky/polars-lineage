@@ -3373,7 +3373,7 @@ fn joined_window_sort_canonicalizes_distinct_values_only_for_exact_scalars() {
                 source,
                 PlanNode::Select {
                     input: 0,
-                    exprs: vec![named("out", 6)],
+                    exprs: vec![named("out", 7)],
                     schema: schema(&["out"]),
                 },
             ],
@@ -3382,14 +3382,20 @@ fn joined_window_sort_canonicalizes_distinct_values_only_for_exact_scalars() {
                 col("g"),
                 col("w"),
                 ExprNode::Function {
-                    name: "unique_stable".into(),
+                    name: "reverse".into(),
                     args: vec![0],
+                    height: FunctionHeight::Preserving,
+                    options: None,
+                },
+                ExprNode::Function {
+                    name: "unique_stable".into(),
+                    args: vec![3],
                     height: FunctionHeight::Changing,
                     options: None,
                 },
-                ExprNode::Sort { expr: 3 },
+                ExprNode::Sort { expr: 4 },
                 ExprNode::Window {
-                    function: 4,
+                    function: 5,
                     partition_by: vec![1],
                     order_by: vec![2],
                     order_options: Some(WindowOrderOptions::default()),
@@ -3399,7 +3405,7 @@ fn joined_window_sort_canonicalizes_distinct_values_only_for_exact_scalars() {
                 },
                 ExprNode::Function {
                     name: "ListFunction.First".into(),
-                    args: vec![5],
+                    args: vec![6],
                     height: FunctionHeight::Elementwise,
                     options: None,
                 },
@@ -3633,6 +3639,23 @@ fn list_lengths_mask_original_values() {
             name: "len".into(),
             args: vec![1],
         },
+        ExprNode::Function {
+            name: "abs".into(),
+            args: vec![2],
+            height: FunctionHeight::Elementwise,
+            options: None,
+        },
+        ExprNode::Function {
+            name: "abs".into(),
+            args: vec![4],
+            height: FunctionHeight::Elementwise,
+            options: None,
+        },
+        ExprNode::BinaryExpr {
+            left: 2,
+            op: "Operator.Plus".into(),
+            right: 3,
+        },
         ExprNode::Cast {
             expr: 2,
             dtype: "Int64".into(),
@@ -3643,10 +3666,15 @@ fn list_lengths_mask_original_values() {
             col("a"),
             ExprNode::Element,
             ExprNode::Len,
+            literal(),
+            ExprNode::Agg {
+                name: "len".into(),
+                args: vec![1],
+            },
             body,
             ExprNode::ListAgg {
                 input: 0,
-                function: 3,
+                function: 5,
             },
         ]);
         let deps = deps(&result, "out");
@@ -3835,6 +3863,277 @@ fn positional_window_after_sort_observes_order_for_ties_and_row_mapping() {
             fields.contains(&("dataframe_0", "w")),
             observes_order,
             "{dtype}, {by_key}, {scalar}"
+        );
+    }
+}
+
+#[test]
+fn order_sensitive_pairing_survives_integer_sum_in_windows_and_lists() {
+    for name in ["reverse", "shift"] {
+        for (list, join, explode) in [
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, false),
+        ] {
+            let window = |function| ExprNode::Window {
+                function,
+                partition_by: vec![1],
+                order_by: vec![2],
+                order_options: Some(WindowOrderOptions::default()),
+                join_mapping: join,
+                explode_mapping: explode,
+                rolling: false,
+            };
+            let result = expressions([
+                col("a"),
+                col("b"),
+                col("c"),
+                if list { ExprNode::Element } else { col("a") },
+                literal(),
+                ExprNode::Function {
+                    name: name.into(),
+                    args: if name == "shift" { vec![3, 4] } else { vec![3] },
+                    height: FunctionHeight::Preserving,
+                    options: None,
+                },
+                ExprNode::BinaryExpr {
+                    left: 5,
+                    op: "Operator.Multiply".into(),
+                    right: 3,
+                },
+                ExprNode::Agg {
+                    name: "sum".into(),
+                    args: vec![6],
+                },
+                window(0),
+                if list {
+                    ExprNode::ListAgg {
+                        input: 8,
+                        function: 7,
+                    }
+                } else {
+                    window(7)
+                },
+            ]);
+            let mut expected = vec![
+                ("dataframe_0", "a"),
+                ("dataframe_0", "b"),
+                ("dataframe_0", "c"),
+            ];
+            if list {
+                expected.insert(0, ("dataframe_0", "*"));
+            }
+            assert_eq!(
+                refs(deps(&result, "out")),
+                expected,
+                "{name}, {list}, {join}, {explode}"
+            );
+            assert_eq!(result.fields["out"].confidence, Confidence::Exact);
+        }
+    }
+}
+
+#[test]
+fn list_aggregation_scalar_reducers_preserve_frame_height() {
+    for (dtype, name, ordered) in [
+        ("Int64", "min", false),
+        ("Float64", "min", true),
+        ("Int64", "first_non_null", true),
+        ("Int64", "last_non_null", true),
+        ("Int64", "item", true),
+    ] {
+        let mut source = memory(0, &["x", "g", "w"]);
+        let PlanNode::DataFrameScan { schema: fields, .. } = &mut source else {
+            unreachable!()
+        };
+        fields[0].dtype = dtype.into();
+        let result = analyze(&plan(
+            [
+                source,
+                PlanNode::Select {
+                    input: 0,
+                    exprs: vec![named("value", 6)],
+                    schema: schema(&["value"]),
+                },
+                PlanNode::MapFunction {
+                    input: 1,
+                    function: MapFunctionKind::RowIndex {
+                        name: "i".into(),
+                        offset: 0,
+                    },
+                    schema: schema(&["i", "value"]),
+                },
+                PlanNode::Select {
+                    input: 2,
+                    exprs: vec![named("value", 7), named("height", 9)],
+                    schema: schema(&["value", "height"]),
+                },
+            ],
+            [
+                col("x"),
+                col("g"),
+                col("w"),
+                ExprNode::Window {
+                    function: 0,
+                    partition_by: vec![1],
+                    order_by: vec![2],
+                    order_options: Some(WindowOrderOptions::default()),
+                    join_mapping: true,
+                    explode_mapping: false,
+                    rolling: false,
+                },
+                ExprNode::Element,
+                ExprNode::Agg {
+                    name: name.into(),
+                    args: vec![4],
+                },
+                ExprNode::ListAgg {
+                    input: 3,
+                    function: 5,
+                },
+                col("value"),
+                col("i"),
+                ExprNode::Agg {
+                    name: "max".into(),
+                    args: vec![8],
+                },
+            ],
+        ))
+        .unwrap();
+        let mut expected = vec![
+            ("dataframe_0", "*"),
+            ("dataframe_0", "g"),
+            ("dataframe_0", "x"),
+        ];
+        if ordered {
+            expected.insert(2, ("dataframe_0", "w"));
+        }
+        assert_eq!(refs(deps(&result, "value")), expected, "{dtype}, {name}");
+        assert_eq!(refs(deps(&result, "height")), [("dataframe_0", "*")]);
+    }
+}
+
+#[test]
+fn nested_list_aggregation_preserves_length_lineage() {
+    for (name, expected) in [
+        ("reverse", vec![("dataframe_0", "*"), ("dataframe_0", "b")]),
+        (
+            "unique_stable",
+            vec![
+                ("dataframe_0", "*"),
+                ("dataframe_0", "a"),
+                ("dataframe_0", "b"),
+            ],
+        ),
+    ] {
+        let result = expressions([
+            col("a"),
+            col("b"),
+            col("c"),
+            ExprNode::Window {
+                function: 0,
+                partition_by: vec![1],
+                order_by: vec![2],
+                order_options: Some(WindowOrderOptions::default()),
+                join_mapping: true,
+                explode_mapping: false,
+                rolling: false,
+            },
+            ExprNode::Element,
+            ExprNode::Function {
+                name: name.into(),
+                args: vec![4],
+                height: if name == "reverse" {
+                    FunctionHeight::Preserving
+                } else {
+                    FunctionHeight::Changing
+                },
+                options: None,
+            },
+            ExprNode::ListAgg {
+                input: 3,
+                function: 5,
+            },
+            ExprNode::Function {
+                name: "reverse".into(),
+                args: vec![4],
+                height: FunctionHeight::Preserving,
+                options: None,
+            },
+            ExprNode::ListAgg {
+                input: 6,
+                function: 7,
+            },
+            ExprNode::Len,
+            ExprNode::ListAgg {
+                input: 8,
+                function: 9,
+            },
+        ]);
+        assert_eq!(refs(deps(&result, "out")), expected, "{name}");
+        assert_eq!(result.fields["out"].confidence, Confidence::Exact);
+    }
+}
+
+#[test]
+fn exact_sort_preserves_order_dependencies_that_change_values() {
+    for (body, label) in [
+        (
+            ExprNode::BinaryExpr {
+                left: 3,
+                op: "Operator.Multiply".into(),
+                right: 0,
+            },
+            "positional product",
+        ),
+        (
+            ExprNode::Slice {
+                input: 0,
+                offset: 4,
+                length: 4,
+            },
+            "head",
+        ),
+    ] {
+        let result = expressions([
+            col("a"),
+            col("b"),
+            col("c"),
+            ExprNode::Function {
+                name: "reverse".into(),
+                args: vec![0],
+                height: FunctionHeight::Preserving,
+                options: None,
+            },
+            literal(),
+            body,
+            ExprNode::Sort { expr: 5 },
+            ExprNode::Window {
+                function: 6,
+                partition_by: vec![1],
+                order_by: vec![2],
+                order_options: Some(WindowOrderOptions::default()),
+                join_mapping: true,
+                explode_mapping: false,
+                rolling: false,
+            },
+            ExprNode::Function {
+                name: "ListFunction.First".into(),
+                args: vec![7],
+                height: FunctionHeight::Elementwise,
+                options: None,
+            },
+        ]);
+        assert_eq!(
+            refs(deps(&result, "out")),
+            [
+                ("dataframe_0", "*"),
+                ("dataframe_0", "a"),
+                ("dataframe_0", "b"),
+                ("dataframe_0", "c")
+            ],
+            "{label}"
         );
     }
 }

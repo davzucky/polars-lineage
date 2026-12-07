@@ -5,7 +5,7 @@ use crate::ir::FieldSchema;
 use crate::model::{
     ColumnRef, DatasetId, InputFieldDep, Transformation, TransformationSubtype, TransformationType,
 };
-use TransformationSubtype::Identity;
+use TransformationSubtype::{Aggregation, Identity};
 use TransformationType::{Direct, Indirect};
 
 pub(super) type Columns = BTreeMap<String, Provenance>;
@@ -634,6 +634,33 @@ impl Provenance {
         value.nullability = self.nullability.clone();
         value.exposed_nullability = self.exposed_nullability.clone();
         value.observe_nulls()
+    }
+
+    pub fn with_aggregated_null_paths(mut self, value: &Self) -> Self {
+        let mut replacements = BTreeMap::new();
+        for (path, steps) in &value.paths {
+            if path.kind == Direct && steps.iter().any(|step| step.subtype == Some(Aggregation)) {
+                let identity = Path {
+                    source: path.source.clone(),
+                    kind: Direct,
+                    masking: false,
+                };
+                if self
+                    .paths
+                    .get(&identity)
+                    .is_some_and(|steps| steps.iter().all(|step| step.subtype == Some(Identity)))
+                {
+                    replacements.insert(path.clone(), (identity, steps.clone()));
+                }
+            }
+        }
+        for (identity, _) in replacements.values() {
+            self.paths.remove(identity);
+        }
+        for (path, (_, steps)) in replacements {
+            self.paths.entry(path).or_default().extend(steps);
+        }
+        self
     }
 
     pub fn observe_nulls(mut self) -> Self {
