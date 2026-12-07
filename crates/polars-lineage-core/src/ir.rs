@@ -112,6 +112,9 @@ pub enum MapFunctionKind {
         columns: Vec<String>,
         #[serde(default)]
         preserves_rows: bool,
+        // (empty_as_null, keep_nulls), if exposed by the traverser.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<(bool, bool)>,
     },
     Unnest {
         columns: Vec<String>,
@@ -400,6 +403,10 @@ pub enum ExprNode {
         args: Vec<ExprId>,
         length_args: Vec<ExprId>,
     },
+    ConcatArray {
+        args: Vec<ExprId>,
+        array_args: Vec<ExprId>,
+    },
     Struct {
         fields: Vec<NamedExpr>,
     },
@@ -440,6 +447,9 @@ pub enum ExprNode {
         expr: ExprId,
         #[serde(default)]
         preserves_rows: bool,
+        // (empty_as_null, keep_nulls), if exposed by the traverser.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<(bool, bool)>,
     },
     Len,
     Inferred {

@@ -484,6 +484,7 @@ fn explode_transforms_only_exploded_columns() {
                 MapFunctionKind::Explode {
                     columns: vec!["a".into()],
                     preserves_rows: false,
+                    options: None,
                 },
                 &["a", "b"],
             ),
@@ -504,6 +505,7 @@ fn explode_cardinality_survives_projection_and_reaches_row_count() {
                 MapFunctionKind::Explode {
                     columns: vec!["items".into()],
                     preserves_rows: false,
+                    options: None,
                 },
                 &["id", "items"],
             ),
@@ -1826,6 +1828,7 @@ fn strict_concat_sorts_only_activate_key_rows_for_order_or_height() {
             ExprNode::Explode {
                 expr: 14,
                 preserves_rows: false,
+                options: None,
             },
             ExprNode::SortBy {
                 expr: 1,

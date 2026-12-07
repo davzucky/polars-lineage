@@ -724,10 +724,14 @@ impl<'py> Walker<'_, 'py> {
                     .unwrap_or_else(|| "variable".into()),
                 value_name: item::<Option<String>>(&function, 4)?.unwrap_or_else(|| "value".into()),
             },
-            "explode" => MapFunctionKind::Explode {
-                columns: item(&function, 1)?,
-                preserves_rows: item::<bool>(&function, 2)? && item::<bool>(&function, 3)?,
-            },
+            "explode" => {
+                let options = (item::<bool>(&function, 2)?, item::<bool>(&function, 3)?);
+                MapFunctionKind::Explode {
+                    columns: item(&function, 1)?,
+                    preserves_rows: options.0 && options.1,
+                    options: Some(options),
+                }
+            }
             "unnest" => MapFunctionKind::Unnest {
                 columns: item(&function, 1)?,
                 separator: if function.len()? > 2 {

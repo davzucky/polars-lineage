@@ -99,6 +99,7 @@ fn fixed_projections_preserve_membership_for_value_dependent_counts() {
             ExprNode::Explode {
                 expr: 2,
                 preserves_rows: true,
+                options: None,
             },
             agg("len", 12),
             window(15, vec![0]),
@@ -162,6 +163,7 @@ fn fixed_projections_preserve_membership_for_value_dependent_counts() {
             function: MapFunctionKind::Explode {
                 columns: vec!["l".into()],
                 preserves_rows: true,
+                options: None,
             },
             schema: schema(&["l"]),
         },
@@ -460,4 +462,465 @@ fn mixed_window_keys_ignore_only_the_broadcast_scalar() {
     let result = analyze(&graph).unwrap();
     assert!(deps(&result, "constant").is_empty());
     assert_eq!(refs(deps(&result, "mixed")), [("dataframe_0", "n")]);
+}
+
+#[test]
+fn implode_reads_membership_even_when_its_list_length_is_fixed() {
+    let graph = plan(
+        [
+            memory(0, &["x", "y", "keep"]),
+            filter(0, 1, &["x", "y", "keep"]),
+            select(1, &[("x", 0), ("y", 2), ("r", 3)]),
+            select(2, &[("out", 4), ("r", 5)]),
+        ],
+        [
+            col("x"),
+            col("keep"),
+            col("y"),
+            series(2),
+            agg("implode", 0),
+            col("r"),
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    assert_eq!(
+        refs(deps(&result, "out")),
+        vec![("dataframe_0", "keep"), ("dataframe_0", "x")]
+    );
+}
+
+#[test]
+fn exact_slice_height_is_independent_of_sort_order() {
+    let graph = plan(
+        [
+            memory(0, &["x", "k"]),
+            select(0, &[("x", 0), ("k", 1), ("r", 2)]),
+            PlanNode::Sort {
+                input: 1,
+                by: vec![named("k", 1)],
+                schema: schema(&["x", "k", "r"]),
+            },
+            PlanNode::Slice {
+                input: 2,
+                offset: -2,
+                len: Some(2),
+                schema: schema(&["x", "k", "r"]),
+            },
+            select(3, &[("count", 3), ("sum", 4)]),
+        ],
+        [col("x"), col("k"), series(3), ExprNode::Len, agg("sum", 0)],
+    );
+    let result = analyze(&graph).unwrap();
+    assert!(deps(&result, "count").is_empty());
+    assert!(refs(deps(&result, "sum")).contains(&("dataframe_0", "k")));
+}
+
+#[test]
+fn sorted_partition_keys_change_which_rows_receive_window_results() {
+    let sorted = ExprNode::SortBy {
+        expr: 0,
+        by: vec![1],
+        stable: None,
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "w"]),
+            select(0, &[("x", 0), ("w", 1), ("r", 2)]),
+            select(1, &[("x", 0), ("w", 1), ("r", 3), ("k", 4)]),
+            select(2, &[("out", 8), ("r", 3)]),
+        ],
+        [
+            col("x"),
+            col("w"),
+            series(5),
+            col("r"),
+            sorted,
+            col("k"),
+            ExprNode::Len,
+            literal(),
+            window(6, vec![7, 5]),
+        ],
+    );
+    for key in [4, 5] {
+        graph.exprs.insert(8, window(6, vec![7, key]));
+        let result = analyze(&graph).unwrap();
+        assert_eq!(
+            refs(deps(&result, "out")),
+            [("dataframe_0", "w"), ("dataframe_0", "x")]
+        );
+    }
+}
+
+#[test]
+fn imploded_struct_elements_keep_their_own_fields_and_row_membership() {
+    let graph = plan(
+        [
+            memory(0, &["x", "y", "keep"]),
+            filter(0, 2, &["x", "y", "keep"]),
+            select(1, &[("x", 0), ("y", 1), ("r", 3)]),
+            select(2, &[("out", 7)]),
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("keep"),
+            series(2),
+            ExprNode::Struct {
+                fields: vec![named("x", 0), named("y", 1)],
+            },
+            agg("implode", 4),
+            ExprNode::Explode {
+                expr: 5,
+                preserves_rows: true,
+                options: None,
+            },
+            ExprNode::StructField {
+                expr: 6,
+                name: "x".into(),
+            },
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    assert_eq!(result.fields["out"].confidence, Confidence::Exact);
+    assert_eq!(
+        refs(deps(&result, "out")),
+        [("dataframe_0", "keep"), ("dataframe_0", "x")]
+    );
+}
+
+#[test]
+fn explode_counts_use_fixed_width_only_for_compatible_nulls() {
+    let mut graph = plan(
+        [
+            memory(0, &["x", "a", "keep"]),
+            filter(0, 2, &["x", "a", "keep"]),
+            select(1, &[("x", 0), ("a", 1), ("r", 3)]),
+            select(2, &[("out", 9)]),
+        ],
+        [
+            col("x"),
+            col("a"),
+            col("keep"),
+            series(2),
+            ExprNode::ConcatList {
+                args: vec![0, 0],
+                length_args: vec![],
+            },
+            ExprNode::ConcatArray {
+                args: vec![0],
+                array_args: vec![],
+            },
+            ExprNode::ConcatArray {
+                args: vec![1, 0],
+                array_args: vec![1],
+            },
+            ExprNode::ConcatList {
+                args: vec![1, 0],
+                length_args: vec![1],
+            },
+            ExprNode::Explode {
+                expr: 4,
+                preserves_rows: false,
+                options: Some((false, true)),
+            },
+            agg("len", 8),
+        ],
+    );
+    let PlanNode::Select { schema, .. } = graph.nodes.get_mut(&2).unwrap() else {
+        unreachable!()
+    };
+    schema[1].dtype = "Array(Int64, shape=(2,))".into();
+    for (expr, fixed) in [(4, true), (5, true), (6, false), (7, false)] {
+        graph.exprs.insert(
+            8,
+            ExprNode::Explode {
+                expr,
+                preserves_rows: false,
+                options: Some((false, true)),
+            },
+        );
+        let result = analyze(&graph).unwrap();
+        let inputs = refs(deps(&result, "out"));
+        if fixed {
+            assert!(inputs.is_empty(), "{expr}: {inputs:?}");
+        } else {
+            assert!(inputs.contains(&("dataframe_0", "a")), "{expr}: {inputs:?}");
+            assert!(
+                inputs.contains(&("dataframe_0", "keep")),
+                "{expr}: {inputs:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn opaque_node_reads_only_the_live_fixed_projection() {
+    let mut graph = plan(
+        [
+            memory(0, &["n", "keep"]),
+            filter(0, 1, &["n", "keep"]),
+            select(1, &[("r", 2)]),
+            PlanNode::Opaque {
+                inputs: vec![2],
+                description: "map batches".into(),
+                schema: schema(&["r"]),
+            },
+            select(3, &[("out", 3)]),
+        ],
+        [
+            col("n"),
+            col("keep"),
+            series(2),
+            ExprNode::Len,
+            agg("max", 0),
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    assert!(deps(&result, "out").is_empty());
+    assert_eq!(result.fields["out"].confidence, Confidence::Inferred);
+    graph.nodes.insert(2, select(1, &[("r", 2), ("g", 4)]));
+    let result = analyze(&graph).unwrap();
+    assert!(refs(deps(&result, "out")).contains(&("dataframe_0", "n")));
+    assert_eq!(result.fields["out"].confidence, Confidence::Inferred);
+}
+
+#[test]
+fn trailing_padding_is_visible_to_null_sensitive_reductions() {
+    let graph = plan(
+        [
+            memory(0, &["x"]),
+            select(0, &[("x", 0), ("r", 1)]),
+            memory(1, &["y", "keep"]),
+            filter(2, 2, &["y", "keep"]),
+            PlanNode::HConcat {
+                inputs: vec![1, 3],
+                strict: false,
+                schema: schema(&["x", "r", "y", "keep"]),
+            },
+            select(
+                4,
+                &[
+                    ("sum", 3),
+                    ("first", 4),
+                    ("count", 5),
+                    ("last", 6),
+                    ("null_count", 7),
+                    ("len", 8),
+                ],
+            ),
+        ],
+        [
+            col("x"),
+            series(2),
+            col("keep"),
+            agg("sum", 0),
+            agg("first", 0),
+            agg("count", 0),
+            agg("last", 0),
+            agg("null_count", 0),
+            agg("len", 0),
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    for field in ["sum", "first", "count"] {
+        let inputs = refs(deps(&result, field));
+        assert!(inputs.contains(&("dataframe_0", "x")));
+        assert!(inputs.iter().all(|(source, _)| *source == "dataframe_0"));
+    }
+    for field in ["last", "null_count", "len"] {
+        let inputs = refs(deps(&result, field));
+        assert!(inputs.contains(&("dataframe_1", "*")));
+        assert!(inputs.contains(&("dataframe_1", "keep")));
+    }
+}
+
+#[test]
+fn padding_a_broadcast_scalar_can_create_a_new_partition() {
+    let mut graph = plan(
+        [
+            memory(0, &["n"]),
+            select(0, &[("c", 1), ("a", 2)]),
+            memory(1, &["z"]),
+            select(2, &[("b", 3)]),
+            PlanNode::HConcat {
+                inputs: vec![1, 3],
+                strict: false,
+                schema: schema(&["c", "a", "b"]),
+            },
+            PlanNode::GroupBy {
+                input: 4,
+                kind: GroupKind::Keys,
+                maintain_order: false,
+                keys: vec![named("c", 4), named("b", 5)],
+                aggs: vec![],
+                schema: schema(&["c", "b"]),
+            },
+            select(5, &[("count", 6), ("key", 4)]),
+        ],
+        [
+            col("n"),
+            agg("max", 0),
+            series(4),
+            series(4),
+            col("c"),
+            col("b"),
+            ExprNode::Len,
+            window(6, vec![4, 5]),
+        ],
+    );
+    let grouped = graph.nodes[&5].clone();
+    for (count, padded) in [(4, false), (2, true)] {
+        graph.exprs.insert(2, series(count));
+        graph.nodes.insert(5, grouped.clone());
+        graph
+            .nodes
+            .insert(6, select(5, &[("count", 6), ("key", 4)]));
+        let result = analyze(&graph).unwrap();
+        assert_eq!(
+            refs(deps(&result, "count")).contains(&("dataframe_0", "n")),
+            padded
+        );
+        assert!(refs(deps(&result, "key")).contains(&("dataframe_0", "n")));
+        graph.nodes.insert(6, select(4, &[("count", 7)]));
+        let result = analyze(&graph).unwrap();
+        assert_eq!(
+            refs(deps(&result, "count")).contains(&("dataframe_0", "n")),
+            padded
+        );
+    }
+}
+
+#[test]
+fn exact_empty_arm_prevents_any_cross_join_rows() {
+    let graph = plan(
+        [
+            memory(0, &["x"]),
+            select(0, &[("r", 0)]),
+            memory(1, &["y", "keep"]),
+            filter(2, 1, &["y", "keep"]),
+            PlanNode::Join {
+                input_left: 1,
+                input_right: 3,
+                left_on: vec![],
+                right_on: vec![],
+                join_type: JoinKind::Cross,
+                validation: JoinValidation::Unknown,
+                maintain_order: JoinOrder::None,
+                suffix: "_right".into(),
+                predicate: None,
+                coalesce: None,
+                schema: schema(&["r", "y", "keep"]),
+            },
+            select(4, &[("count", 2)]),
+        ],
+        [series(0), col("keep"), ExprNode::Len],
+    );
+    assert!(deps(&analyze(&graph).unwrap(), "count").is_empty());
+}
+
+#[test]
+fn gather_defers_index_permutation_and_observes_receiver_permutation() {
+    let sort = |expr, key| ExprNode::SortBy {
+        expr,
+        by: vec![key],
+        stable: None,
+    };
+    let gather = |expr, idx| ExprNode::Gather {
+        expr,
+        idx,
+        scalar: false,
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "i", "w", "u"]),
+            select(0, &[("total", 8), ("first", 9), ("receiver_total", 10)]),
+        ],
+        [
+            col("x"),
+            col("i"),
+            col("w"),
+            col("u"),
+            sort(1, 2),
+            sort(0, 3),
+            gather(0, 4),
+            gather(5, 1),
+            agg("sum", 6),
+            agg("first", 6),
+            agg("sum", 7),
+        ],
+    );
+    for (dtype, order_sensitive) in [("Int64", false), ("Float64", true)] {
+        let PlanNode::DataFrameScan { schema, .. } = graph.nodes.get_mut(&0).unwrap() else {
+            unreachable!()
+        };
+        schema[0].dtype = dtype.into();
+        let result = analyze(&graph).unwrap();
+        assert_eq!(
+            refs(deps(&result, "total")).contains(&("dataframe_0", "w")),
+            order_sensitive
+        );
+        assert!(refs(deps(&result, "first")).contains(&("dataframe_0", "w")));
+        assert!(refs(deps(&result, "receiver_total")).contains(&("dataframe_0", "u")));
+    }
+}
+
+#[test]
+fn broadcast_scalars_do_not_rank_rows_or_pair_reverse_positions() {
+    let reverse = ExprNode::Function {
+        name: "reverse".into(),
+        args: vec![0],
+        height: FunctionHeight::Preserving,
+        options: None,
+    };
+    let mut ordered = window(9, vec![8]);
+    let ExprNode::Window { order_by, .. } = &mut ordered else {
+        unreachable!()
+    };
+    *order_by = vec![6, 10];
+    let graph = plan(
+        [
+            memory(0, &["x", "w", "n"]),
+            select(0, &[("x", 0), ("w", 1), ("c", 3), ("r", 4)]),
+            PlanNode::Sort {
+                input: 1,
+                by: vec![named("w", 1)],
+                schema: schema(&["x", "w", "c", "r"]),
+            },
+            select(2, &[("ordered", 11), ("non_null", 15)]),
+        ],
+        [
+            col("x"),
+            col("w"),
+            col("n"),
+            agg("max", 2),
+            series(4),
+            col("r"),
+            col("c"),
+            literal(),
+            binary("FloorDivide", 5, 7),
+            agg("first", 5),
+            ExprNode::Function {
+                name: "negate".into(),
+                args: vec![5],
+                height: FunctionHeight::Elementwise,
+                options: None,
+            },
+            ordered,
+            reverse,
+            binary("Plus", 12, 6),
+            ExprNode::Function {
+                name: "drop_nulls".into(),
+                args: vec![13],
+                height: FunctionHeight::Changing,
+                options: None,
+            },
+            agg("len", 14),
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    assert!(!refs(deps(&result, "ordered")).contains(&("dataframe_0", "n")));
+    let non_null = refs(deps(&result, "non_null"));
+    assert!(non_null.contains(&("dataframe_0", "x")));
+    assert!(non_null.contains(&("dataframe_0", "n")));
+    assert!(!non_null.contains(&("dataframe_0", "w")));
 }

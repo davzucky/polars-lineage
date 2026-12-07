@@ -312,6 +312,7 @@ fn sort_sortby_gather_slice_and_explode_separate_values_from_controls() {
             ExprNode::Explode {
                 expr: 0,
                 preserves_rows: false,
+                options: None,
             },
             "explode",
             None,
@@ -426,6 +427,7 @@ fn window_height_distinguishes_distinct_counts_from_runs() {
                         function: MapFunctionKind::Explode {
                             columns: vec!["items".into()],
                             preserves_rows: true,
+                            options: None,
                         },
                         schema: schema(&["g", "items", "o", "x"]),
                     },
@@ -542,6 +544,7 @@ fn concat_list_null_checks_ignore_length_and_explode_retains_it() {
             ExprNode::Explode {
                 expr: 6,
                 preserves_rows: true,
+                options: None,
             },
             ExprNode::Agg {
                 name: "len".into(),
@@ -5461,6 +5464,7 @@ fn literal_list_bodies_distinguish_broadcasts_from_fixed_outer_height() {
             ExprNode::Explode {
                 expr: 13,
                 preserves_rows: true,
+                options: None,
             },
             ExprNode::Agg {
                 name: "len".into(),
@@ -5962,6 +5966,7 @@ fn select_height_broadcasts_singletons_and_is_fixed_by_non_singletons() {
             function: MapFunctionKind::Explode {
                 columns: vec!["l".into()],
                 preserves_rows: true,
+                options: None,
             },
             schema: schema(&cols),
         },

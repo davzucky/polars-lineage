@@ -10,7 +10,45 @@ use super::{
 use pyo3::prelude::*;
 use serde_json::Value;
 
-pub(super) type RowEncodingOrders = BTreeMap<Vec<String>, Option<WindowOrderOptions>>;
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum RowEncodingKey {
+    Column(String),
+    NegatedColumn(String),
+}
+
+pub(super) type RowEncodingOrders = BTreeMap<Vec<RowEncodingKey>, Option<WindowOrderOptions>>;
+
+impl RowEncodingKey {
+    fn from_display(display: &str) -> Option<Self> {
+        if let Some(column) = display.trim().strip_suffix(".negate()") {
+            displayed_column(column).map(Self::NegatedColumn)
+        } else {
+            displayed_column(display).map(Self::Column)
+        }
+    }
+
+    fn from_serialized(value: &Value) -> Option<Self> {
+        if let Some(column) = value.get("Column").and_then(Value::as_str) {
+            return Some(Self::Column(column.to_owned()));
+        }
+        let function = value.get("Function")?;
+        if function.get("function")?.as_str()? != "Negate" {
+            return None;
+        }
+        let [column] = function.get("input")?.as_array()?.as_slice() else {
+            return None;
+        };
+        Some(Self::NegatedColumn(
+            column.get("Column")?.as_str()?.to_owned(),
+        ))
+    }
+
+    fn column(&self) -> &str {
+        match self {
+            Self::Column(name) | Self::NegatedColumn(name) => name,
+        }
+    }
+}
 
 impl<'py> Walker<'_, 'py> {
     pub(super) fn named_exprs(
@@ -132,23 +170,32 @@ impl<'py> Walker<'_, 'py> {
                             node = ExprNode::Struct { fields };
                         }
                     }
-                    "ListFunction.Concat" => {
-                        let length_args = self.in_expr_scope(scope, || {
-                            let mut length_args = Vec::new();
+                    "ListFunction.Concat" | "ArrayFunction.Concat" => {
+                        let is_array = name == "ArrayFunction.Concat";
+                        let container = if is_array { "Array" } else { "List" };
+                        let container_args = self.in_expr_scope(scope, || {
+                            let mut container_args = Vec::new();
                             for &arg in args.iter() {
                                 let Ok(dtype) = self.nt.call_method1("get_dtype", (arg,)) else {
                                     return Ok(None);
                                 };
-                                if string(&dtype.call_method0("base_type")?)? == "List" {
-                                    length_args.push(arg);
+                                if string(&dtype.call_method0("base_type")?)? == container {
+                                    container_args.push(arg);
                                 }
                             }
-                            Ok(Some(length_args))
+                            Ok(Some(container_args))
                         })?;
-                        if let Some(length_args) = length_args {
-                            node = ExprNode::ConcatList {
-                                args: args.clone(),
-                                length_args,
+                        if let Some(container_args) = container_args {
+                            node = if is_array {
+                                ExprNode::ConcatArray {
+                                    args: args.clone(),
+                                    array_args: container_args,
+                                }
+                            } else {
+                                ExprNode::ConcatList {
+                                    args: args.clone(),
+                                    length_args: container_args,
+                                }
                             };
                         }
                     }
@@ -433,13 +480,13 @@ impl<'py> Walker<'_, 'py> {
         if tail != ")" {
             return None;
         }
-        let columns: Vec<_> = std::iter::once(receiver)
+        let keys: Vec<_> = std::iter::once(receiver)
             .chain(arguments)
-            .map(displayed_column)
+            .map(RowEncodingKey::from_display)
             .collect::<Option<_>>()?;
-        if !columns
+        if !keys
             .iter()
-            .all(|name| scope.iter().any(|field| field.name == *name))
+            .all(|key| scope.iter().any(|field| field.name == key.column()))
         {
             return None;
         }
@@ -447,15 +494,31 @@ impl<'py> Walker<'_, 'py> {
             self.row_encoding_orders =
                 Some(self.serialized_row_encoding_orders().unwrap_or_default());
         }
-        let options = self.row_encoding_orders.as_ref()?.get(&columns)?.as_ref()?;
+        let options = self.row_encoding_orders.as_ref()?.get(&keys)?.as_ref()?;
         let options = serde_json::to_string(options).ok()?;
-        let args = columns
-            .into_iter()
-            .map(|name| {
+        let args = keys
+            .iter()
+            .map(|key| {
                 let id = *next;
                 *next += 1;
-                self.exprs.insert(id, ExprNode::Column(name));
-                id
+                self.exprs
+                    .insert(id, ExprNode::Column(key.column().to_owned()));
+                if matches!(key, RowEncodingKey::NegatedColumn(_)) {
+                    let negated = *next;
+                    *next += 1;
+                    self.exprs.insert(
+                        negated,
+                        ExprNode::Function {
+                            name: "negate".into(),
+                            args: vec![id],
+                            height: FunctionHeight::Elementwise,
+                            options: None,
+                        },
+                    );
+                    negated
+                } else {
+                    id
+                }
             })
             .collect();
         Some(ExprNode::Function {
@@ -493,11 +556,11 @@ impl<'py> Walker<'_, 'py> {
             if let Some(encoding) = value.pointer("/Function/function/RowEncode") {
                 // A non-column expression can lower to a plain column in explain().
                 // In that case the display is insufficient to identify the encoder.
-                let columns: Vec<_> = value
+                let keys: Vec<_> = value
                     .pointer("/Function/input")?
                     .as_array()?
                     .iter()
-                    .map(|arg| arg.get("Column")?.as_str().map(str::to_owned))
+                    .map(RowEncodingKey::from_serialized)
                     .collect::<Option<_>>()?;
                 let options = encoding.get("Ordered").and_then(|ordered| {
                     if !ordered.get("broadcast_nulls")?.is_null() {
@@ -507,9 +570,9 @@ impl<'py> Walker<'_, 'py> {
                         serde_json::from_value(ordered.get("descending")?.clone()).ok()?;
                     let nulls_last =
                         serde_json::from_value(ordered.get("nulls_last")?.clone()).ok()?;
-                    uniform_row_order(columns.len(), descending, nulls_last)
+                    uniform_row_order(keys.len(), descending, nulls_last)
                 });
-                let entry = orders.entry(columns).or_insert(options);
+                let entry = orders.entry(keys).or_insert(options);
                 if *entry != options {
                     *entry = None;
                 }
@@ -557,7 +620,11 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
             };
             ExprNode::Literal {
                 is_series,
-                known_len,
+                known_len: if series && !is_series {
+                    None
+                } else {
+                    known_len
+                },
                 non_null,
                 value: string(&value)?,
                 // Only lossless scalars can serve as canonical sort keys.
@@ -664,10 +731,14 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                         height: FunctionHeight::Elementwise,
                     }
                 }
-                ("ArrayFunction.Explode", [expr]) => ExprNode::Explode {
-                    expr: *expr,
-                    preserves_rows: item::<bool>(&data, 1)? && item::<bool>(&data, 2)?,
-                },
+                ("ArrayFunction.Explode", [expr]) => {
+                    let options = (item::<bool>(&data, 1)?, item::<bool>(&data, 2)?);
+                    ExprNode::Explode {
+                        expr: *expr,
+                        preserves_rows: options.0 && options.1,
+                        options: Some(options),
+                    }
+                }
                 ("min_by" | "max_by", [expr, by]) => ExprNode::MinMaxBy {
                     name,
                     expr: *expr,
@@ -767,6 +838,7 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
             ExprNode::Explode {
                 expr: attr(expr, "expr")?,
                 preserves_rows: empty_as_null && keep_nulls,
+                options: Some((empty_as_null, keep_nulls)),
             }
         }
         "Len" => ExprNode::Len,
@@ -1010,6 +1082,7 @@ pub(super) fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut Exp
         | Explode { expr, .. } => visit(expr),
         Agg { args, .. } | Function { args, .. } => args.iter_mut().for_each(visit),
         ConcatList { args, length_args } => args.iter_mut().chain(length_args).for_each(visit),
+        ConcatArray { args, array_args } => args.iter_mut().chain(array_args).for_each(visit),
         Struct { fields } => fields.iter_mut().for_each(|field| visit(&mut field.expr)),
         BinaryExpr { left, right, .. }
         | MinMaxBy {

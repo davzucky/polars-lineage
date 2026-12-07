@@ -20,7 +20,7 @@ use crate::model::{
 };
 use crate::uri::{parse_dataset_uri, parse_polars_path};
 
-use self::expr::{column, ExplodedWindowPermutation, Expressions, SortInterner};
+use self::expr::{array_width, column, ExplodedWindowPermutation, Expressions, SortInterner};
 use self::provenance::{normalize, Columns, Provenance};
 use TransformationSubtype::{
     Filter as FilterEffect, GroupBy as GroupEffect, Identity, Sort as SortEffect,
@@ -33,16 +33,38 @@ struct NodeLineage {
     schema_node: Option<NodeId>,
     dataset_lineage: Vec<InputFieldDep>,
     rows: RowSources,
-    height_kind: FrameHeightKind,
+    exact_height: Option<usize>,
     sort_domain: SortDomain,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum FrameHeightKind {
-    // Includes deterministic singletons, which can broadcast in projections.
-    #[default]
-    Unknown,
-    FixedNonOne,
+// Non-singleton operands determine the length of a successful broadcast.
+fn broadcast_height(heights: impl IntoIterator<Item = Option<usize>>) -> Option<usize> {
+    let mut heights = heights.into_iter().peekable();
+    let mut all_singletons = heights.peek().is_some();
+    for height in heights {
+        match height {
+            Some(1) => {}
+            Some(n) => return Some(n),
+            None => all_singletons = false,
+        }
+    }
+    all_singletons.then_some(1)
+}
+
+fn slice_height(height: usize, offset: i128, len: Option<usize>) -> usize {
+    if offset < 0 {
+        let from_end = offset.unsigned_abs();
+        let start = (height as u128).saturating_sub(from_end) as usize;
+        let clipped = from_end.saturating_sub(height as u128);
+        let len = len.map_or(usize::MAX, |len| {
+            (len as u128).saturating_sub(clipped) as usize
+        });
+        height.saturating_sub(start).min(len)
+    } else {
+        height
+            .saturating_sub(usize::try_from(offset).unwrap_or(usize::MAX))
+            .min(len.unwrap_or(usize::MAX))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -530,6 +552,12 @@ impl RowSources {
     }
 }
 
+fn sum_heights(inputs: &[Rc<NodeLineage>]) -> Option<usize> {
+    inputs
+        .iter()
+        .try_fold(0usize, |sum, input| sum.checked_add(input.exact_height?))
+}
+
 impl NodeLineage {
     fn inherit(&mut self, inputs: &[Rc<Self>]) {
         self.dataset_lineage.extend(
@@ -840,6 +868,7 @@ impl Analyzer<'_> {
                 }
                 match node {
                     Union { .. } => {
+                        value.exact_height = sum_heights(&branches);
                         value.columns = union_columns(schema, &branches);
                         value.rows.epochs =
                             RowSources::union_epochs(id, branches.iter().map(|b| &b.rows.epochs));
@@ -866,17 +895,22 @@ impl Analyzer<'_> {
                                     .insert(field.name.clone(), Rc::new(rows));
                             }
                         }
+                        if value.exact_height.is_some() {
+                            value.rows.clear_height();
+                        }
                     }
                     HConcat { strict, .. } => {
-                        let fixed = |branch: &Rc<NodeLineage>| {
-                            branch.height_kind == FrameHeightKind::FixedNonOne
+                        let mut heights = branches.iter().map(|branch| branch.exact_height);
+                        value.exact_height = if *strict {
+                            heights
+                                .clone()
+                                .flatten()
+                                .find(|&n| n != 1)
+                                .or_else(|| broadcast_height(heights))
+                        } else {
+                            heights.try_fold(0, |max, height| Some(max.max(height?)))
                         };
-                        // Strict concat requires equal lengths. Extending concat
-                        // instead takes the maximum and can pad a fixed arm.
-                        if (*strict && branches.iter().any(fixed))
-                            || (!branches.is_empty() && branches.iter().all(fixed))
-                        {
-                            value.height_kind = FrameHeightKind::FixedNonOne;
+                        if value.exact_height.is_some() {
                             value.rows.clear_height();
                         }
                         // Sequences created after the concat align with its output
@@ -885,29 +919,35 @@ impl Analyzer<'_> {
                             .rows
                             .branch_order
                             .insert((id, None), Provenance::default());
-                        let padding = (!strict && inputs.len() > 1).then(|| {
-                            Rc::new(
-                                value
-                                    .rows
-                                    .height()
-                                    .indirect(None, "horizontal concat padding"),
-                            )
-                        });
+                        let padding: Vec<_> = branches
+                            .iter()
+                            .map(|branch| {
+                                (!strict
+                                    && inputs.len() > 1
+                                    && !matches!((branch.exact_height, value.exact_height),
+                                        (Some(arm), Some(output)) if arm == output))
+                                .then(|| {
+                                    Rc::new(
+                                        value
+                                            .rows
+                                            .height()
+                                            .indirect(None, "horizontal concat padding"),
+                                    )
+                                })
+                            })
+                            .collect();
+                        let frame = value.rows.frame_scope();
+                        let branch_scope = |mut rows: RowSources, index| {
+                            if !strict || value.exact_height.is_some() {
+                                rows.share_height(&frame);
+                            }
+                            rows.record_branch_order((id, Some(index)));
+                            Rc::new(rows)
+                        };
                         let branch_rows: Vec<_> = branches
                             .iter()
                             .enumerate()
-                            .map(|(index, branch)| {
-                                let mut rows = branch.rows.frame_scope();
-                                if let Some(padding) = &padding {
-                                    rows.add_presence(padding.as_ref().clone());
-                                    rows.include_multiplicity_in_presence();
-                                }
-                                if !strict || value.height_kind == FrameHeightKind::FixedNonOne {
-                                    rows.share_height(&value.rows);
-                                }
-                                rows.record_branch_order((id, Some(index)));
-                                Rc::new(rows)
-                            })
+                            .map(|(index, branch)| branch_scope(branch.rows.frame_scope(), index))
                             .collect();
                         for field in schema {
                             let mut matches =
@@ -926,24 +966,12 @@ impl Analyzer<'_> {
                                 });
                             }
                             let source = source.clone();
-                            let source = match &padding {
-                                Some(control) => source.with_padding(control),
+                            let source = match &padding[index] {
+                                Some(control) => source.with_trailing_padding(control),
                                 None => source,
                             };
                             let rows = match branch.rows.column_rows.get(&field.name) {
-                                Some(rows) => {
-                                    let mut rows = rows.as_ref().clone();
-                                    if let Some(padding) = &padding {
-                                        rows.add_presence(padding.as_ref().clone());
-                                        rows.include_multiplicity_in_presence();
-                                    }
-                                    if !strict || value.height_kind == FrameHeightKind::FixedNonOne
-                                    {
-                                        rows.share_height(&value.rows);
-                                    }
-                                    rows.record_branch_order((id, Some(index)));
-                                    Rc::new(rows)
-                                }
+                                Some(rows) => branch_scope(rows.as_ref().clone(), index),
                                 None => Rc::clone(&branch_rows[index]),
                             };
                             value.rows.column_rows.insert(field.name.clone(), rows);
@@ -974,6 +1002,10 @@ impl Analyzer<'_> {
                     ..NodeLineage::default()
                 };
                 value.inherit(&branches);
+                value.exact_height = sum_heights(&branches);
+                if value.exact_height.is_some() {
+                    value.rows.clear_height();
+                }
                 value.add_dataset_lineage(Provenance::merge(keys), SortEffect, "merge sorted");
                 value
             }
@@ -1021,10 +1053,17 @@ impl Analyzer<'_> {
                             }
                         }
                     }
-                    fixed_height = height.fixed_non_one
-                        || (anchors_frame && upstream.height_kind == FrameHeightKind::FixedNonOne);
+                    value.exact_height = if retains_input {
+                        if exprs.is_empty() {
+                            upstream.exact_height
+                        } else {
+                            broadcast_height([upstream.exact_height, height.exact])
+                        }
+                    } else {
+                        height.exact
+                    };
+                    fixed_height = value.exact_height.is_some();
                     if fixed_height {
-                        value.height_kind = FrameHeightKind::FixedNonOne;
                         // An unscoped column already inherits the frame's row
                         // count. Give it a separate scope when it also carries
                         // source-dependent row selection into the fixed frame.
@@ -1061,6 +1100,11 @@ impl Analyzer<'_> {
                     } else {
                         value.rows.reverse_domain = ReverseDomain::Frame(id);
                     }
+                }
+                if matches!(node, Reduce { .. }) {
+                    value.exact_height = expressions
+                        .projection_height(exprs.iter().map(|expr| expr.expr))?
+                        .exact;
                 }
                 if !matches!(node, Reduce { .. }) {
                     for (expr, (_, column)) in exprs.iter().zip(&mut columns) {
@@ -1140,35 +1184,58 @@ impl Analyzer<'_> {
             PlanNode::Sort { input, by, .. } => {
                 let mut value = self.get(*input).as_ref().clone();
                 let mut expressions = self.expressions(id, &value);
-                let deps = expressions.named(by)?;
-                let key_rows = expressions.referenced_rows(by.iter().map(|key| key.expr))?;
-                let key_scopes = by
-                    .iter()
-                    .map(|key| expressions.alignment_scope(key.expr))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let key_scopes: Vec<_> = key_scopes.into_iter().flatten().collect();
-                let deps =
-                    Provenance::merge(deps.into_iter().map(|(_, dep)| dep.into_list_value()));
-                value.add_dataset_lineage(deps.clone(), SortEffect, "sort");
-                let order = Provenance::merge(
-                    std::iter::once(deps).chain(
-                        key_rows
-                            .into_iter()
-                            .flat_map(|rows| [rows.all(), rows.ordering]),
-                    ),
-                )
-                .indirect(SortEffect, "sort");
-                // The new positions are reached by sorting the prior sequence.
-                let position_order =
-                    Provenance::merge([value.rows.ordering.clone(), order.clone()]);
-                value
-                    .rows
-                    .position_epochs
-                    .insert(OrderEpoch::FramePosition(id), position_order);
-                value.rows.sort_order(&order, &key_scopes);
-                // A frame sort shifts existing operands together. A series
-                // generated later starts from the new positions instead.
-                value.rows.add_epoch(&OrderEpoch::FrameSort(id), &order);
+                let keys = expressions.named(by)?;
+                let varying = expressions
+                    .varying_partition_keys(&by.iter().map(|key| key.expr).collect::<Vec<_>>())?;
+                if !varying.is_empty() {
+                    let mut sort_bindings = Vec::new();
+                    for &key in &varying {
+                        let ExprNode::Column(name) = expressions.unaliased(key)? else {
+                            break;
+                        };
+                        sort_bindings.push(value.sort_domain.binding(name));
+                    }
+                    let key_rows = expressions.referenced_rows(varying.iter().copied())?;
+                    let key_scopes = varying
+                        .iter()
+                        .map(|&key| expressions.alignment_scope(key))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let key_scopes: Vec<_> = key_scopes.into_iter().flatten().collect();
+                    let deps =
+                        Provenance::merge(by.iter().zip(keys).filter_map(|(key, (_, dep))| {
+                            varying.contains(&key.expr).then(|| dep.into_list_value())
+                        }));
+                    value.add_dataset_lineage(deps.clone(), SortEffect, "sort");
+                    let order = Provenance::merge(
+                        std::iter::once(deps).chain(
+                            key_rows
+                                .into_iter()
+                                .flat_map(|rows| [rows.all(), rows.ordering]),
+                        ),
+                    )
+                    .indirect(SortEffect, "sort");
+                    // The new positions are reached by sorting the prior sequence.
+                    let position_order =
+                        Provenance::merge([value.rows.ordering.clone(), order.clone()]);
+                    value
+                        .rows
+                        .position_epochs
+                        .insert(OrderEpoch::FramePosition(id), position_order);
+                    value.rows.sort_order(&order, &key_scopes);
+                    // A frame sort shifts existing operands together. A series
+                    // generated later starts from the new positions instead.
+                    value.rows.add_epoch(&OrderEpoch::FrameSort(id), &order);
+                    for column in value.columns.values_mut() {
+                        if let Some(partitions) = column.window_order_keys.take() {
+                            if sort_bindings.get(..partitions.len()).is_some_and(|prefix| {
+                                partitions.iter().all(|key| prefix.contains(key))
+                            }) {
+                                column.clear_row_order();
+                            }
+                        }
+                        *column = std::mem::take(column).expose_trailing_padding();
+                    }
+                }
                 value
             }
             PlanNode::GroupBy {
@@ -1182,13 +1249,19 @@ impl Analyzer<'_> {
                 let upstream = self.get(*input);
                 let mut expressions = self.expressions(id, &upstream);
                 let key_values = expressions.named(keys)?;
-                let key_rows = expressions.referenced_rows(keys.iter().map(|key| key.expr))?;
+                let key_ids: Vec<_> = keys.iter().map(|key| key.expr).collect();
+                let varying = if *kind == GroupKind::Keys {
+                    expressions.varying_partition_keys(&key_ids)?
+                } else {
+                    key_ids
+                };
+                let key_rows = expressions.referenced_rows(varying.iter().copied())?;
                 let key_alignment = expressions
-                    .paired_control(keys.iter().map(|key| key.expr), false)?
+                    .paired_control(varying.iter().copied(), false)?
                     .indirect(GroupEffect, "group by key alignment");
-                let key_scopes = keys
+                let key_scopes = varying
                     .iter()
-                    .map(|key| expressions.alignment_scope(key.expr))
+                    .map(|&key| expressions.alignment_scope(key))
                     .collect::<Result<Vec<_>, _>>()?;
                 let key_scopes: Vec<_> = key_scopes.into_iter().flatten().collect();
                 let drop_multiplicity = expressions.evaluated_elementwise()?;
@@ -1210,9 +1283,10 @@ impl Analyzer<'_> {
                 );
                 expressions.set_nonempty_group(*kind != GroupKind::Rolling);
                 let key_deps = Provenance::merge(
-                    key_values
-                        .iter()
-                        .map(|(_, value)| value.clone().into_list_value().without_row_order()),
+                    keys.iter()
+                        .zip(&key_values)
+                        .filter(|(key, _)| varying.contains(&key.expr))
+                        .map(|(_, (_, value))| value.clone().into_list_value().without_row_order()),
                 );
                 let mut agg_values = expressions.named(aggs)?;
                 if !key_scopes.is_empty() {
@@ -1266,7 +1340,7 @@ impl Analyzer<'_> {
                 ..
             } => {
                 let mut value = self.get(*input).as_ref().clone();
-                value.height_kind = FrameHeightKind::Unknown;
+                value.exact_height = None;
                 let key_rows = if value.rows.column_rows.is_empty() {
                     None
                 } else {
@@ -1334,7 +1408,7 @@ impl Analyzer<'_> {
                     columns,
                     dataset_lineage: upstream.dataset_lineage.clone(),
                     rows,
-                    height_kind: upstream.height_kind,
+                    exact_height: upstream.exact_height,
                     sort_domain: if matches!(function, MapFunctionKind::Hint) {
                         upstream.sort_domain.clone()
                     } else {
@@ -1345,27 +1419,42 @@ impl Analyzer<'_> {
                 if let MapFunctionKind::Explode {
                     columns,
                     preserves_rows,
+                    options,
                 } = function
                 {
-                    value.height_kind = FrameHeightKind::Unknown;
                     let exploded = columns
                         .iter()
-                        .map(|name| {
-                            column(&upstream.columns, id, name).map(Provenance::list_length)
-                        })
+                        .map(|name| column(&upstream.columns, id, name))
                         .collect::<Result<Vec<_>, _>>()?;
-                    let mut cardinality = Provenance::merge(exploded);
-                    let names = columns.iter().cloned().collect();
-                    if let Some(rows) = upstream.rows.for_columns(&names) {
-                        let membership = rows.all().without_covered_row_counts(&cardinality);
-                        cardinality = cardinality.with_control(&membership);
+                    let width = exploded
+                        .iter()
+                        .find_map(|list| list.explode_width(*preserves_rows, *options));
+                    // A successful multi-column explode has the same output width for each operand.
+                    value.exact_height = upstream.exact_height.and_then(|height| {
+                        if height == 0 {
+                            Some(0)
+                        } else {
+                            height.checked_mul(width?)
+                        }
+                    });
+                    if width.is_none() && value.exact_height.is_none() {
+                        let mut cardinality =
+                            Provenance::merge(exploded.into_iter().map(Provenance::list_length));
+                        let names = columns.iter().cloned().collect();
+                        if let Some(rows) = upstream.rows.for_columns(&names) {
+                            let membership = rows.all().without_covered_row_counts(&cardinality);
+                            cardinality = cardinality.with_control(&membership);
+                        }
+                        let cardinality = cardinality.indirect(None, "explode row cardinality");
+                        value.dataset_lineage.extend(cardinality.dependencies());
+                        if *preserves_rows {
+                            value.rows.add_multiplicity(cardinality);
+                        } else {
+                            value.rows.add_presence(cardinality);
+                        }
                     }
-                    let cardinality = cardinality.indirect(None, "explode row cardinality");
-                    value.dataset_lineage.extend(cardinality.dependencies());
-                    if *preserves_rows {
-                        value.rows.add_multiplicity(cardinality);
-                    } else {
-                        value.rows.add_presence(cardinality);
+                    if value.exact_height.is_some() {
+                        value.rows.clear_height();
                     }
                 } else if let MapFunctionKind::RowIndex { name, .. } = function {
                     let (presence, multiplicity) = value.rows.height_parts();
@@ -1392,9 +1481,23 @@ impl Analyzer<'_> {
                             value.rows.column_rows.insert(new.clone(), Rc::clone(rows));
                         }
                     }
-                } else if matches!(function, MapFunctionKind::Unpivot { .. }) {
-                    value.height_kind = FrameHeightKind::Unknown;
+                } else if let MapFunctionKind::Unpivot { index, on, .. } = function {
+                    let width = if on.is_empty() {
+                        upstream
+                            .columns
+                            .keys()
+                            .filter(|name| !index.contains(name))
+                            .count()
+                    } else {
+                        on.len()
+                    };
+                    value.exact_height = upstream
+                        .exact_height
+                        .and_then(|height| height.checked_mul(width));
                     value.rows.column_rows.clear();
+                    if value.exact_height.is_some() {
+                        value.rows.clear_height();
+                    }
                 }
                 value
             }
@@ -1407,11 +1510,18 @@ impl Analyzer<'_> {
                 self.get(*input).as_ref().clone()
             }
             Cache { input, .. } => self.get(*input).as_ref().clone(),
-            Slice { input, .. } => {
+            Slice {
+                input, offset, len, ..
+            } => {
                 let mut value = self.get(*input).as_ref().clone();
-                value.height_kind = FrameHeightKind::Unknown;
+                value.exact_height = value
+                    .exact_height
+                    .map(|height| slice_height(height, i128::from(*offset), *len));
                 value.rows.include_multiplicity_in_presence();
                 value.rows.include_ordering_in_presence();
+                if value.exact_height.is_some() {
+                    value.rows.clear_height();
+                }
                 value
             }
         };
@@ -1486,6 +1596,14 @@ impl Analyzer<'_> {
             .bindings
             .retain(|name, _| value.columns.contains_key(name));
         normalize(&mut value.dataset_lineage);
+        for field in schema {
+            if let (Some(width), Some(column)) = (
+                array_width(&field.dtype),
+                value.columns.get_mut(&field.name),
+            ) {
+                column.fixed_list_len = Some(width);
+            }
+        }
         value
             .rows
             .column_rows
@@ -1505,6 +1623,7 @@ impl Analyzer<'_> {
             &input.sort_domain,
             &self.sort_interner,
         )
+        .with_input_height(input.exact_height)
     }
 
     fn scan_filter(
@@ -1527,9 +1646,8 @@ impl Analyzer<'_> {
         subtype: TransformationSubtype,
         description: &str,
     ) -> Result<(), LineageError> {
-        value.height_kind = FrameHeightKind::Unknown;
         let mut expressions = self.expressions(id, value);
-        let deps = expressions.value(predicate.expr)?;
+        let deps = expressions.value(predicate.expr)?.observe_row_order();
         let predicate_rows = if value.rows.column_rows.is_empty() {
             expressions.projected_rows(predicate.expr)?
         } else {
@@ -1561,6 +1679,7 @@ impl Analyzer<'_> {
                 || rows.is_opposite_cartesian_side(*join, false))
             .then_some(*join)
         });
+        value.exact_height = None;
         value.rows.activate(predicate_rows, &value.columns);
         if value
             .rows
@@ -1785,7 +1904,14 @@ fn union_columns(schema: &[FieldSchema], branches: &[Rc<NodeLineage>]) -> Column
         .map(|field| {
             let sources: Vec<_> = branches
                 .iter()
-                .map(|branch| branch.columns.get(&field.name).cloned().unwrap_or_default())
+                .map(|branch| {
+                    branch
+                        .columns
+                        .get(&field.name)
+                        .cloned()
+                        .unwrap_or_default()
+                        .expose_trailing_padding()
+                })
                 .collect();
             (field.name.clone(), Provenance::merge_union(sources))
         })
@@ -1798,16 +1924,26 @@ fn opaque_node(
     description: &str,
 ) -> NodeLineage {
     let inferred = format!("inferred: {description}");
-    let values = Provenance::merge(
-        inputs
-            .iter()
-            .flat_map(|branch| branch.columns.values().map(Provenance::output_value)),
-    );
-    let mut rows: Vec<_> = inputs.iter().map(|input| &input.rows).collect();
+    let values = Provenance::merge(inputs.iter().flat_map(|branch| {
+        branch
+            .columns
+            .values()
+            .map(|value| value.clone().expose_trailing_padding().output_value())
+    }));
     let mut controls = Vec::new();
-    while let Some(scope) = rows.pop() {
-        controls.extend([scope.all(), scope.height(), scope.ordering.clone()]);
-        rows.extend(scope.column_rows.values().map(Rc::as_ref));
+    for input in inputs {
+        controls.push(input.rows.height());
+        let frame = input.rows.frame_scope();
+        let mut rows: Vec<_> = input
+            .columns
+            .keys()
+            .map(|name| input.rows.column_scope(name, &frame))
+            .collect();
+        controls.extend(RowSources::paired_order(rows.iter().copied()));
+        while let Some(scope) = rows.pop() {
+            controls.extend([scope.all(), scope.ordering.clone()]);
+            rows.extend(scope.column_rows.values().map(Rc::as_ref));
+        }
     }
     let controls = Provenance::merge(controls);
     let column_controls = controls.clone().without_covered_row_counts(&values);

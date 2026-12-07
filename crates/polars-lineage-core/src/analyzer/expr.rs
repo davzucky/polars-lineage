@@ -11,14 +11,17 @@ use crate::model::TransformationSubtype::{Filter as FilterEffect, *};
 use crate::LineageError;
 
 use super::provenance::{Columns, Provenance};
-use super::{postorder, OrderEpoch, ReverseDomain, RowSources, SortDomain};
+use super::{
+    broadcast_height, postorder, slice_height, OrderEpoch, ReverseDomain, RowSources, SortDomain,
+};
 
 #[derive(Default)]
 pub(super) struct ProjectionHeight {
     pub(super) inherits_input: bool,
-    pub(super) fixed_non_one: bool,
+    pub(super) exact: Option<usize>,
     inherits_presence: bool,
     may_drop_rows: bool,
+    changes_input_height: bool,
     order_sensitive: bool,
     has_series_literal: bool,
     has_struct_height_controls: bool,
@@ -44,6 +47,7 @@ impl ProjectionHeight {
     pub(super) fn preserves_input_height(&self) -> bool {
         self.inherits_input
             && !self.may_drop_rows
+            && !self.changes_input_height
             && !self.has_series_literal
             && !self.has_struct_height_controls
             && self.effects.presence.is_empty()
@@ -96,7 +100,7 @@ impl ProjectionHeight {
         if self.order_sensitive && self.may_drop_rows {
             rows.add_presence(input.ordering.clone());
         }
-        if self.fixed_non_one {
+        if self.exact.is_some() {
             rows.clear_height();
         }
         rows
@@ -179,7 +183,6 @@ impl GroupInputs {
 struct StructRows {
     rows: Rc<RowSources>,
     height_controls: Option<RowSources>,
-    fixed_non_one: bool,
 }
 
 struct SortRows {
@@ -269,6 +272,8 @@ pub(super) struct Expressions<'a> {
     schema: &'a [crate::ir::FieldSchema],
     pub node: NodeId,
     row_sources: Cow<'a, RowSources>,
+    input_height: Option<usize>,
+    exact_heights: BTreeMap<ScopedExpr, Option<usize>>,
     element: Option<ListElement>,
     nonempty_group: bool,
     window_heights: BTreeMap<ScopedExpr, ProjectionHeight>,
@@ -321,6 +326,8 @@ impl<'a> Expressions<'a> {
             schema,
             node,
             row_sources,
+            input_height: None,
+            exact_heights: BTreeMap::new(),
             element: None,
             nonempty_group: false,
             window_heights: BTreeMap::new(),
@@ -336,6 +343,11 @@ impl<'a> Expressions<'a> {
             sort_interner,
             canonical_keys: BTreeMap::new(),
         }
+    }
+
+    pub fn with_input_height(mut self, height: Option<usize>) -> Self {
+        self.input_height = height;
+        self
     }
 
     pub fn set_nonempty_group(&mut self, nonempty: bool) {
@@ -568,7 +580,6 @@ impl<'a> Expressions<'a> {
         Ok(StructRows {
             rows: Rc::new(rows),
             height_controls,
-            fixed_non_one: height.fixed_non_one,
         })
     }
 
@@ -646,6 +657,7 @@ impl<'a> Expressions<'a> {
                     let (value, aggregation) = inner.list_agg_result(function, self.get(input))?;
                     let key = (expr, self.nonempty_group);
                     self.list_aggregations.insert(key, aggregation);
+                    self.record_exact_height(expr)?;
                     self.memo.insert(key, Rc::new(value));
                     self.record_alignment(expr)?;
                 } else {
@@ -671,6 +683,7 @@ impl<'a> Expressions<'a> {
     }
 
     fn record_value(&mut self, expr: ExprId, body: Option<WindowBody>) -> Result<(), LineageError> {
+        self.record_exact_height(expr)?;
         let value = self.evaluate(expr, body)?;
         self.memo.insert((expr, self.nonempty_group), value);
         self.record_alignment(expr)?;
@@ -933,30 +946,136 @@ impl<'a> Expressions<'a> {
         })
     }
 
-    fn generator_fixes_height(
+    fn generator_height(
         &self,
         name: &str,
         args: &[ExprId],
         options: Option<&str>,
-    ) -> Result<bool, LineageError> {
+    ) -> Result<Option<usize>, LineageError> {
         match (name, args) {
             ("RangeFunction.IntRange", [start, end]) => {
+                if self.is_frame_height_range(args, options)? {
+                    return Ok(self.input_height);
+                }
                 let (Some(start), Some(end), Some(step)) = (
                     self.integer_literal(*start)?,
                     self.integer_literal(*end)?,
                     options.and_then(|step| step.parse::<i64>().ok()),
                 ) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
-                let singleton = (start < end && step > 0 || start > end && step < 0)
-                    && start.abs_diff(end) <= u128::from(step.unsigned_abs());
-                Ok(step != 0 && !singleton)
+                match (start.cmp(&end), step.signum()) {
+                    (std::cmp::Ordering::Less, 1) | (std::cmp::Ordering::Greater, -1) => {
+                        Ok(usize::try_from(
+                            start
+                                .abs_diff(end)
+                                .div_ceil(u128::from(step.unsigned_abs())),
+                        )
+                        .ok())
+                    }
+                    (_, 0) => Ok(None),
+                    _ => Ok(Some(0)),
+                }
             }
             ("repeat", [_, count]) | ("RangeFunction.LinearSpace", [_, _, count]) => Ok(self
                 .integer_literal(*count)?
-                .is_some_and(|n| n >= 0 && n != 1)),
-            _ => Ok(false),
+                .and_then(|n| usize::try_from(n).ok())),
+            _ => Ok(None),
         }
+    }
+
+    fn exact_height(&self, id: ExprId) -> Option<usize> {
+        self.exact_heights
+            .get(&(id, self.nonempty_group))
+            .copied()
+            .flatten()
+    }
+
+    fn record_exact_height(&mut self, id: ExprId) -> Result<(), LineageError> {
+        use ExprNode::*;
+
+        let exact = match self.expression(id)? {
+            Column(_) | Element => self.input_height,
+            Literal {
+                is_series: true,
+                known_len,
+                ..
+            } => *known_len,
+            Literal { .. } | Len | Agg { .. } | MinMaxBy { .. } | Gather { scalar: true, .. } => {
+                Some(1)
+            }
+            Alias { expr, .. } | Cast { expr, .. } | Inferred { expr, .. } | Sort { expr } => {
+                self.exact_height(*expr)
+            }
+            SortBy { expr, by, .. } => broadcast_height(
+                std::iter::once(*expr)
+                    .chain(by.iter().copied())
+                    .map(|id| self.exact_height(id)),
+            ),
+            Gather { idx, .. } => self.exact_height(*idx),
+            ListAgg { input, .. }
+                if self.list_aggregations[&(id, self.nonempty_group)]
+                    .broadcast_height
+                    .is_none() =>
+            {
+                self.exact_height(*input)
+            }
+            Window {
+                explode_mapping: false,
+                ..
+            } => self.input_height,
+            Slice {
+                input,
+                offset,
+                length,
+            } => match (
+                self.exact_height(*input),
+                self.integer_literal(*offset)?,
+                self.integer_literal(*length)?
+                    .and_then(|n| usize::try_from(n).ok()),
+            ) {
+                (Some(height), Some(offset), Some(len)) => {
+                    Some(slice_height(height, offset, Some(len)))
+                }
+                _ => None,
+            },
+            Explode {
+                expr,
+                preserves_rows,
+                options,
+            } => self.exact_height(*expr).and_then(|height| {
+                if height == 0 {
+                    Some(0)
+                } else {
+                    height.checked_mul(self.get(*expr).explode_width(*preserves_rows, *options)?)
+                }
+            }),
+            Function {
+                name,
+                args,
+                height: FunctionHeight::Generating,
+                options,
+            } => self.generator_height(name, args, options.as_deref())?,
+            Function {
+                name,
+                args,
+                height: FunctionHeight::Elementwise | FunctionHeight::Preserving,
+                ..
+            } => broadcast_height(height_operands(name, args).map(|id| self.exact_height(id))),
+            BinaryExpr { .. }
+            | Ternary { .. }
+            | Struct { .. }
+            | StructField { .. }
+            | ConcatList { .. }
+            | ConcatArray { .. } => broadcast_height(
+                self.children(id)?
+                    .into_iter()
+                    .map(|id| self.exact_height(id)),
+            ),
+            _ => None,
+        };
+        self.exact_heights.insert((id, self.nonempty_group), exact);
+        Ok(())
     }
 
     fn integer_literal(&self, id: ExprId) -> Result<Option<i128>, LineageError> {
@@ -988,10 +1107,11 @@ impl<'a> Expressions<'a> {
         let mut group_counts = Vec::new();
         let mut value_controls = Vec::new();
         let mut visited = BTreeSet::new();
-        let mut pending: Vec<_> = roots.into_iter().map(|id| (id, true, true)).collect();
+        let mut pending: Vec<_> = roots.into_iter().map(|id| (id, true)).collect();
+        height.exact = broadcast_height(pending.iter().map(|&(id, _)| self.exact_height(id)));
         let mut operands = Vec::new();
-        while let Some((id, track_epochs, binds_height)) = pending.pop() {
-            if !visited.insert((id, track_epochs, binds_height)) {
+        while let Some((id, track_epochs)) = pending.pop() {
+            if !visited.insert((id, track_epochs)) {
                 continue;
             }
             let mut child_epochs = track_epochs;
@@ -1004,20 +1124,9 @@ impl<'a> Expressions<'a> {
                 }
             }
             let expr = self.expression(id)?;
-            // Follow fixed lengths through nodes whose operands broadcast to
-            // their output. A row-changing operation can break that equality.
-            let mut bind_operands = binds_height;
             match expr {
                 // Reductions have a fixed height even when their value depends on input rows.
-                Literal {
-                    is_series,
-                    known_len,
-                    ..
-                } => {
-                    height.has_series_literal |= is_series;
-                    height.fixed_non_one |=
-                        binds_height && *is_series && known_len.is_some_and(|n| n != 1);
-                }
+                Literal { is_series, .. } => height.has_series_literal |= is_series,
                 Len | Agg { .. } | MinMaxBy { .. } => {}
                 Element => {
                     height.inherits_input = true;
@@ -1028,7 +1137,6 @@ impl<'a> Expressions<'a> {
                     if let Some(rows) =
                         &self.list_aggregations[&(id, self.nonempty_group)].broadcast_height
                     {
-                        bind_operands = false;
                         height.may_drop_rows = true;
                         presence.push(rows.clone());
                     }
@@ -1045,8 +1153,6 @@ impl<'a> Expressions<'a> {
                     if let (Some(scope), structure) = self.inherited_scope(id)? {
                         height.inherits_input = true;
                         height.scopes.push(scope);
-                        height.fixed_non_one |= binds_height
-                            && structure.is_some_and(|structure| structure.fixed_non_one);
                         // Sibling height changes also affect the containing projection.
                         if let Some(controls) = structure.and_then(|s| s.height_controls.as_ref()) {
                             height.has_struct_height_controls = true;
@@ -1116,18 +1222,24 @@ impl<'a> Expressions<'a> {
                 Explode {
                     expr,
                     preserves_rows,
+                    options,
                 } => {
-                    bind_operands = false;
                     operands.push(*expr);
                     height.order_sensitive |= !self.permutation_equivariant([*expr])?;
-                    let operand = self
-                        .with_cardinality_rows(self.get(*expr).list_length(), [*expr])?
-                        .indirect(None, "explode row cardinality");
-                    if *preserves_rows {
-                        multiplicity.push(operand);
+                    let list = self.get(*expr);
+                    if let Some(width) = list.explode_width(*preserves_rows, *options) {
+                        height.changes_input_height |= width != 1;
+                        height.may_drop_rows |= width == 0;
                     } else {
-                        height.may_drop_rows = true;
-                        presence.push(operand);
+                        let operand = self
+                            .with_cardinality_rows(list.list_length(), [*expr])?
+                            .indirect(None, "explode row cardinality");
+                        if *preserves_rows {
+                            multiplicity.push(operand);
+                        } else {
+                            height.may_drop_rows = true;
+                            presence.push(operand);
+                        }
                     }
                 }
                 Gather { scalar: true, .. } => {}
@@ -1152,7 +1264,6 @@ impl<'a> Expressions<'a> {
                     }
                 }
                 TopKBy { expr, k, by } => {
-                    bind_operands = false;
                     operands.push(*expr);
                     operands.extend(by);
                     height.may_drop_rows = true;
@@ -1160,7 +1271,6 @@ impl<'a> Expressions<'a> {
                     presence.push(self.get(*k).indirect(FilterEffect, "top k limit"));
                 }
                 Filter { input, by } => {
-                    bind_operands = false;
                     operands.extend([*input, *by]);
                     height.may_drop_rows = true;
                     height.order_sensitive |= !self.permutation_equivariant([*input, *by])?;
@@ -1174,7 +1284,6 @@ impl<'a> Expressions<'a> {
                     offset,
                     length,
                 } => {
-                    bind_operands = false;
                     operands.push(*input);
                     height.may_drop_rows = true;
                     height.order_sensitive |= !self.permutation_equivariant([*offset, *length])?;
@@ -1184,7 +1293,6 @@ impl<'a> Expressions<'a> {
                     );
                 }
                 Function { name, args, .. } if name == "extend_constant" && args.len() == 3 => {
-                    bind_operands = false;
                     operands.push(args[0]);
                     height.order_sensitive |= !self.permutation_equivariant([args[2]])?;
                     presence.push(
@@ -1193,7 +1301,6 @@ impl<'a> Expressions<'a> {
                     );
                 }
                 Function { name, args, .. } if name == "gather_every" && args.len() == 1 => {
-                    bind_operands = false;
                     operands.push(args[0]);
                     height.may_drop_rows = true;
                 }
@@ -1219,16 +1326,8 @@ impl<'a> Expressions<'a> {
                     name,
                     args,
                     height: behavior,
-                    options,
+                    ..
                 } => {
-                    if binds_height && *behavior == FunctionHeight::Generating {
-                        height.fixed_non_one |=
-                            self.generator_fixes_height(name, args, options.as_deref())?;
-                    }
-                    bind_operands &= matches!(
-                        behavior,
-                        FunctionHeight::Elementwise | FunctionHeight::Preserving
-                    );
                     let uses_rows = *behavior != FunctionHeight::Generating
                         || matches!(name.as_str(), "argwhere" | "arg_where");
                     if uses_rows {
@@ -1277,13 +1376,10 @@ impl<'a> Expressions<'a> {
                 | Cast { .. }
                 | Ternary { .. }
                 | Struct { .. }
-                | ConcatList { .. } => operands.extend(self.children(id)?),
+                | ConcatList { .. }
+                | ConcatArray { .. } => operands.extend(self.children(id)?),
             }
-            pending.extend(
-                operands
-                    .drain(..)
-                    .map(|id| (id, child_epochs, bind_operands)),
-            );
+            pending.extend(operands.drain(..).map(|id| (id, child_epochs)));
         }
         height.effects.multiplicity = Provenance::merge(multiplicity);
         if !group_counts.is_empty() {
@@ -1325,7 +1421,8 @@ impl<'a> Expressions<'a> {
             | ExprNode::Ternary { .. }
             | ExprNode::Struct { .. }
             | ExprNode::StructField { .. }
-            | ExprNode::ConcatList { .. } => true,
+            | ExprNode::ConcatList { .. }
+            | ExprNode::ConcatArray { .. } => true,
             ExprNode::Function { height, .. } => *height == FunctionHeight::Elementwise,
             _ => false,
         }
@@ -1388,21 +1485,15 @@ impl<'a> Expressions<'a> {
             let children = self.children(id)?;
             // A pointwise transform can ignore an operand's permutation if
             // every other operand is a scalar literal.
-            let ignore_sequence = ignore_sequence
-                && children
-                    .iter()
-                    .filter(|&&child| {
-                        !matches!(
-                            self.arena.get(&child),
-                            Some(ExprNode::Literal {
-                                is_series: false,
-                                ..
-                            })
-                        )
-                    })
-                    .take(2)
-                    .count()
-                    < 2;
+            let mut varying = 0;
+            if ignore_sequence {
+                for &child in &children {
+                    if !self.is_frame_constant_scalar(child)? {
+                        varying += 1;
+                    }
+                }
+            }
+            let ignore_sequence = ignore_sequence && varying < 2;
             pending.extend(children.into_iter().map(|child| (child, ignore_sequence)));
         }
         Ok(true)
@@ -2046,6 +2137,7 @@ impl<'a> Expressions<'a> {
                 stable: Some(_),
             } => std::iter::once(expr).chain(by).collect(),
             ConcatList { args, length_args } => args.iter_mut().chain(length_args).collect(),
+            ConcatArray { args, array_args } => args.iter_mut().chain(array_args).collect(),
             Struct { fields } => fields.iter_mut().map(|field| &mut field.expr).collect(),
             StructField { expr, .. } => vec![expr],
             _ => return Ok(None),
@@ -2244,7 +2336,10 @@ impl<'a> Expressions<'a> {
         Ok(deps.indirect(Window, "window partition"))
     }
 
-    fn varying_partition_keys(&self, keys: &[ExprId]) -> Result<Vec<ExprId>, LineageError> {
+    pub(super) fn varying_partition_keys(
+        &self,
+        keys: &[ExprId],
+    ) -> Result<Vec<ExprId>, LineageError> {
         let mut varying = Vec::new();
         for &key in keys {
             if !self.is_frame_constant_scalar(key)? {
@@ -2294,11 +2389,15 @@ impl<'a> Expressions<'a> {
         {
             return Ok(rows);
         }
+        let order_by = self.varying_partition_keys(order_by)?;
+        if order_by.is_empty() {
+            return Ok(rows);
+        }
         let alignment = self.paired_control(
-            std::iter::once(function).chain(partition_by.iter().chain(order_by).copied()),
+            std::iter::once(function).chain(partition_by.iter().chain(&order_by).copied()),
             true,
         )?;
-        let ordering = self.window_order(order_by, true)?.with_control(&alignment);
+        let ordering = self.window_order(&order_by, true)?.with_control(&alignment);
         rows.add_ordering(ordering.clone());
         rows.add_epoch(
             &OrderEpoch::ScopedInput(self.node, id, self.nonempty_group),
@@ -2329,13 +2428,33 @@ impl<'a> Expressions<'a> {
         Provenance::merge(ids.iter().map(|&id| self.get(id).into_list_value()))
     }
 
+    fn reduction_operand(&self, id: ExprId, name: &str) -> Provenance {
+        let value = self.get(id);
+        let can_reorder = self
+            .row_sources
+            .epochs
+            .keys()
+            .any(|epoch| matches!(epoch, OrderEpoch::ScopedInput(..)));
+        if matches!(name, "sum" | "count" | "min" | "max" | "mean")
+            || (name == "first" && !can_reorder)
+        {
+            value.without_trailing_padding()
+        } else {
+            value
+        }
+    }
+
     fn unordered_values(&self, args: &[ExprId]) -> Provenance {
+        self.unordered_reduction_values(args, "")
+    }
+
+    fn unordered_reduction_values(&self, args: &[ExprId], name: &str) -> Provenance {
         let Some((&receiver, settings)) = args.split_first() else {
             return Provenance::default();
         };
         Provenance::merge(
             std::iter::once({
-                let mut value = self.get(receiver);
+                let mut value = self.reduction_operand(receiver, name);
                 value.row_order = None;
                 value.into_list_value()
             })
@@ -2435,7 +2554,11 @@ impl<'a> Expressions<'a> {
         description: &str,
         control: Provenance,
     ) -> Provenance {
-        let mut value = self.get(expr);
+        let mut value = if subtype == Aggregation {
+            self.reduction_operand(expr, description)
+        } else {
+            self.get(expr)
+        };
         if subtype == Aggregation || matches!(description, "gather" | "slice" | "gather_every") {
             value.outer_nulls = Some(Rc::new(value.outer_null_sources().direct(
                 subtype.clone(),
@@ -2524,7 +2647,7 @@ impl<'a> Expressions<'a> {
             | Sort { expr }
             | Explode { expr, .. } => vec![*expr],
             Agg { args, .. } | Function { args, .. } => args.clone(),
-            ConcatList { args, length_args } => args.iter().chain(length_args).copied().collect(),
+            ConcatList { args, .. } | ConcatArray { args, .. } => args.clone(),
             MinMaxBy { expr, by, .. } => vec![*expr, *by],
             Struct { fields } => fields.iter().map(|field| field.expr).collect(),
             BinaryExpr { left, right, .. } => vec![*left, *right],
@@ -2578,11 +2701,20 @@ impl<'a> Expressions<'a> {
                 .clone(),
             ExprNode::ListAgg { .. } => unreachable!("evaluated in its element scope"),
             ExprNode::Literal {
-                dtype, non_null, ..
+                dtype,
+                non_null,
+                is_series,
+                known_len,
+                ..
             } => {
                 let mut value = Provenance::default()
                     .with_list_length(is_list_dtype(dtype).then(Provenance::default));
                 value.outer_non_null = *non_null;
+                value.fixed_list_len = array_width(dtype).or_else(|| {
+                    (!is_series && dtype.starts_with("List("))
+                        .then_some(*known_len)
+                        .flatten()
+                });
                 value
             }
             ExprNode::Len | ExprNode::Agg { .. }
@@ -2654,6 +2786,9 @@ impl<'a> Expressions<'a> {
                     cast.outer_non_null = false;
                     cast.outer_nulls = None;
                 }
+                if let Some(width) = array_width(dtype) {
+                    cast.fixed_list_len = Some(width);
+                }
                 cast
             }
             ExprNode::ConcatList { args, length_args } => {
@@ -2661,7 +2796,7 @@ impl<'a> Expressions<'a> {
                     Provenance::merge(length_args.iter().map(|&arg| self.get(arg).list_length()));
                 // Scalar and Array arguments are single elements, even when null.
                 // Only List arguments can nullify the resulting outer list.
-                Provenance::merge(args.iter().map(|arg| {
+                let mut value = Provenance::merge(args.iter().map(|arg| {
                     let value = self.get(*arg).into_list_value_with_deferred_order();
                     if length_args.contains(arg) {
                         value.with_value_nullability()
@@ -2670,7 +2805,31 @@ impl<'a> Expressions<'a> {
                     }
                 }))
                 .direct(Transformation, "ListFunction.Concat", false)
-                .with_list_length(Some(length))
+                .with_list_length(Some(length));
+                if length_args.is_empty() {
+                    value.fixed_list_len = Some(args.len());
+                }
+                value
+            }
+            ExprNode::ConcatArray { args, array_args } => {
+                let mut value = self
+                    .many(args)
+                    .with_value_nullability()
+                    .direct(Transformation, "ArrayFunction.Concat", false)
+                    .with_list_length(
+                        array_args
+                            .iter()
+                            .all(|&arg| self.get(arg).outer_non_null)
+                            .then(Provenance::default),
+                    );
+                value.fixed_list_len = args.iter().try_fold(0usize, |width, arg| {
+                    width.checked_add(if array_args.contains(arg) {
+                        self.get(*arg).fixed_list_len?
+                    } else {
+                        1
+                    })
+                });
+                value
             }
             ExprNode::Function {
                 name,
@@ -2785,7 +2944,10 @@ impl<'a> Expressions<'a> {
                         .with_non_null_outer()
                 }
                 _ => {
-                    let mut first = args.first().map(|&id| self.get(id)).unwrap_or_default();
+                    let mut first = args
+                        .first()
+                        .map(|&id| self.get(id).expose_trailing_padding())
+                        .unwrap_or_default();
                     let operation = list_operation(name);
                     let list_order = if first.list_order.is_empty() {
                         Vec::new()
@@ -2939,20 +3101,25 @@ impl<'a> Expressions<'a> {
                         name == "len",
                     )?
                 } else if name == "implode" {
-                    let height = self.projection_height(args.iter().copied())?;
-                    let size = height
-                        .operand_rows(&self.row_sources)
-                        .height()
-                        .indirect(None, "implode list length");
-                    let mut values = Provenance::merge(
-                        args.iter()
-                            .map(|&arg| self.get(arg).into_list_value_with_deferred_order()),
-                    );
+                    let rows = self
+                        .projection_height(args.iter().copied())?
+                        .operand_rows(&self.row_sources);
+                    let size = rows.height().indirect(None, "implode list length");
+                    let mut values = match args.as_slice() {
+                        [arg] => self.get(*arg),
+                        _ => self.many(args),
+                    };
                     let order = values.row_order.take().unwrap_or_default();
-                    let values = values
+                    let membership = rows
+                        .all()
+                        .without_covered_row_counts(&values)
+                        .indirect(Aggregation, "implode input rows");
+                    let mut list = values
                         .observe_nulls()
-                        .direct(Aggregation, name, is_masking(name));
-                    let mut list = values.with_list_length(Some(size));
+                        .transform_values(Aggregation, name)
+                        .with_control(&membership)
+                        .with_list_length(Some(size));
+                    list.fixed_list_len = args.first().and_then(|&id| self.exact_height(id));
                     list.outer_non_null = true;
                     list.list_order.insert(0, order);
                     list
@@ -2974,9 +3141,11 @@ impl<'a> Expressions<'a> {
                             .direct(Aggregation, name, true),
                         _ => {
                             let values = if discards_order {
-                                self.unordered_values(args)
+                                self.unordered_reduction_values(args, name)
                             } else {
-                                self.many(args)
+                                Provenance::merge(args.iter().map(|&arg| {
+                                    self.reduction_operand(arg, name).into_list_value()
+                                }))
                             };
                             values.direct(
                                 Aggregation,
@@ -3084,6 +3253,8 @@ impl<'a> Expressions<'a> {
                 let one_row_per_group = height.is_fixed() && !height.has_series_literal;
                 let partition_by = self.varying_partition_keys(partition_by)?;
                 let scalar_partition = partition_by.is_empty();
+                let varying_order = self.varying_partition_keys(order_by)?;
+                let order_by = varying_order.as_slice();
                 let scatters_in_input_order =
                     !*rolling && !*explode_mapping && !*join_mapping && row_local;
                 let body_permutation = *explode_mapping
@@ -3286,6 +3457,37 @@ impl<'a> Expressions<'a> {
                 } else {
                     value.with_control(&Provenance::merge([partition, ordering, alignment]))
                 };
+                // Permuting partition keys can move group results to different
+                // positions. Key alignment above already captures changes to
+                // the partitions themselves.
+                let partition_order = Provenance::merge(
+                    partition_by
+                        .iter()
+                        .filter_map(|&key| self.get(key).row_order.as_deref().cloned()),
+                )
+                .indirect(Window, "window partition order");
+                if !partition_order.is_empty() {
+                    if one_row_per_group
+                        && !rolling
+                        && !inferred_mapping
+                        && value
+                            .row_order
+                            .as_ref()
+                            .is_none_or(|order| order.is_empty())
+                    {
+                        let mut bindings = Vec::new();
+                        for &key in &partition_by {
+                            let ExprNode::Column(name) = self.unaliased(key)? else {
+                                break;
+                            };
+                            bindings.push(self.sort_domain.binding(name));
+                        }
+                        if bindings.len() == partition_by.len() {
+                            value.window_order_keys = Some(bindings.into());
+                        }
+                    }
+                    value.defer_row_order(partition_order);
+                }
                 value.inferred |= inferred_mapping;
                 value = value.with_list_length(length.map(|mut length| {
                     length.inferred |= inferred_mapping;
@@ -3414,12 +3616,22 @@ impl<'a> Expressions<'a> {
                 self.get(*by).indirect(Filter, "filter predicate"),
             ),
             ExprNode::Gather { expr, idx, scalar } => {
-                let indices = self.with_cardinality_rows(self.get(*idx), [*idx])?;
-                let mut value = self.select_positions(
-                    *expr,
-                    "gather",
-                    indices.indirect(Filter, "gather indices"),
-                )?;
+                let mut indices = self.with_cardinality_rows(self.get(*idx), [*idx])?;
+                let index_rows = self
+                    .projection_height([*idx])?
+                    .operand_rows(&self.row_sources);
+                let index_order = Provenance::merge(
+                    std::iter::once(index_rows.ordering)
+                        .chain(indices.row_order.take().as_deref().cloned()),
+                );
+                let mut value = self
+                    .select_positions(*expr, "gather", indices.indirect(Filter, "gather indices"))?
+                    .observe_row_order();
+                let receiver_rows = self
+                    .projection_height([*expr])?
+                    .operand_rows(&self.row_sources);
+                value = value.with_control(&receiver_rows.ordering);
+                value.defer_row_order(index_order);
                 if *scalar {
                     let rows = self
                         .projection_height([*expr])?
@@ -3441,11 +3653,7 @@ impl<'a> Expressions<'a> {
                 self.many(&[*offset, *length])
                     .indirect(Filter, "slice bounds"),
             )?,
-            ExprNode::Explode { expr, .. } => {
-                self.get(*expr)
-                    .into_list_value()
-                    .direct(Transformation, "explode", false)
-            }
+            ExprNode::Explode { expr, .. } => self.get(*expr).explode(),
             ExprNode::Opaque {
                 description,
                 referenced_columns,
@@ -3482,7 +3690,9 @@ impl<'a> Expressions<'a> {
             ExprNode::Function { name, .. } => defers_sequence_order(name),
             _ => false,
         };
-        if deferred_order || self.observes_input_order(id)? {
+        if !matches!(expr, ExprNode::Gather { .. })
+            && (deferred_order || self.observes_input_order(id)?)
+        {
             let operands = self.children(id)?;
             let scope = self.referenced_rows(operands.iter().copied())?;
             let height = self.projection_height(operands.iter().copied())?;
@@ -3522,6 +3732,7 @@ impl<'a> Expressions<'a> {
             expr,
             ExprNode::BinaryExpr { .. }
                 | ExprNode::ConcatList { .. }
+                | ExprNode::ConcatArray { .. }
                 | ExprNode::Ternary { .. }
                 | ExprNode::Filter { .. }
                 | ExprNode::TopKBy { .. }
@@ -3541,6 +3752,7 @@ impl<'a> Expressions<'a> {
             }
             let null_operands = match expr {
                 ExprNode::ConcatList { length_args, .. } => Some(length_args.as_slice()),
+                ExprNode::ConcatArray { array_args, .. } => Some(array_args.as_slice()),
                 ExprNode::Function { name, .. } if name == "ListFunction.SetOperation" => {
                     Some(children.as_slice())
                 }
@@ -4095,6 +4307,15 @@ fn has_distinct_height(name: &str) -> bool {
         name,
         "unique" | "unique_stable" | "unique_counts" | "value_counts" | "arg_unique"
     )
+}
+
+pub(super) fn array_width(dtype: &str) -> Option<usize> {
+    let array = dtype.strip_prefix("Array(")?.strip_suffix(')')?;
+    if let Some((_, shape)) = array.rsplit_once(", shape=(") {
+        shape.split(',').next()?.parse().ok()
+    } else {
+        array.rsplit_once(", ")?.1.parse().ok()
+    }
 }
 
 fn is_list_dtype(dtype: &str) -> bool {

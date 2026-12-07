@@ -326,3 +326,312 @@ def test_window_discards_each_constant_partition_key(n: int | None, validate_eve
         required={"A.k", "B.k", "B.n"},
         exact_refs=False,
     )
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_implode_preserves_membership_and_struct_fields(flip: bool, validate_event: Any) -> None:
+    x = pl.col("x")
+    fixed = (
+        source(x=[1, 2, 4], y=[9, 7, 5], keep=[True, not flip, flip])
+        .filter("keep")
+        .select(x, "y", r=pl.int_range(2))
+    )
+    check(
+        fixed.select(out=x.implode()),
+        [[1, 4 if flip else 2]],
+        validate_event,
+        required={"A.x", "A.keep"},
+    )
+    check(
+        fixed.select(s=pl.struct("x", "y").implode()).explode("s").unnest("s").select(out="x"),
+        [1, 4 if flip else 2],
+        validate_event,
+        required={"A.x", "A.keep"},
+    )
+    check(
+        source(x=[1, 2], y=[3, 4], w=[2, 1] if flip else [1, 2])
+        .sort("w")
+        .select(s=pl.struct("x", "y").implode())
+        .explode("s")
+        .unnest("s")
+        .select(out="x"),
+        [2, 1] if flip else [1, 2],
+        validate_event,
+        required={"A.x", "A.w"},
+    )
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+@pytest.mark.parametrize("flip", [False, True])
+def test_window_scatter_observes_partition_key_order(
+    materialize: bool, flip: bool, validate_event: Any
+) -> None:
+    frame = source(x=[0, 0, 1, 1, 1], w=[5, 4, 3, 2, 1] if flip else [1, 2, 3, 4, 5], n=[1] * 5)
+    frame = frame.select("x", "w", g=pl.col("n").max(), r=pl.int_range(5))
+    key = pl.col("x").sort_by("w")
+    if materialize:
+        frame = frame.with_columns(k=key)
+        key = pl.col("k")
+    window = frame.select(v=pl.len().over(["g", key]), r=pl.col("r"))
+    check(
+        window.filter(pl.col("r") == 0).select(out="v"),
+        [3 if flip else 2],
+        validate_event,
+        required={"A.x", "A.w"},
+    )
+    check(
+        window.select(out=pl.col("v").sum()),
+        [13],
+        validate_event,
+        required={"A.*", "A.x"},
+    )
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_fixed_and_variable_explode_and_opaque(flip: bool, validate_event: Any) -> None:
+    x, r, lists = map(pl.col, ("x", "r", "l"))
+    frame = source(x=[1, 2, 4], l=[[1], [2, 3], [4, 5, 6]], keep=[True, not flip, flip])
+    fixed = frame.filter("keep").select(x, lists, r=pl.int_range(2))
+    for expr, size, refs in [
+        (pl.concat_list([x, x]), 4, set()),
+        (pl.concat_arr(x), 2, set()),
+        (pl.concat_list([lists, x]), 6 if flip else 5, {"A.l", "A.keep"}),
+    ]:
+        for query in (
+            fixed.select(out=expr.explode().len()),
+            fixed.select(values=expr).explode("values").select(out=pl.len()),
+        ):
+            check(query, [size], validate_event, required=refs, exact_refs=not refs)
+    check(
+        fixed.select(r).map_batches(lambda df: df, projection_pushdown=False).select(out=pl.len()),
+        [2],
+        validate_event,
+        required=set(),
+        confidence="inferred",
+    )
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_horizontal_padding_reductions(flip: bool, validate_event: Any) -> None:
+    x = pl.col("x")
+    left = source(x=[11, 13]).select(x, r=pl.int_range(2))
+    right = source("B", y=[1, 2, 3], keep=[True, True, flip]).filter("keep")
+    frame = pl.concat([left, right], how="horizontal_extend")
+    for expr, value, refs in [
+        (x.sum(), 24, {"A.x"}),
+        (x.first(), 11, {"A.x"}),
+        (x.count(), 2, {"A.*", "A.x"}),
+        (x.max(), 13, {"A.x"}),
+        (x.min(), 11, {"A.x"}),
+        (x.mean(), 12.0, {"A.x"}),
+    ]:
+        check(frame.select(out=expr), [value], validate_event, required=refs)
+    for expr, value in [
+        (x.len(), 2 + flip),
+        (x.null_count(), int(flip)),
+        (x.last(), None if flip else 13),
+        (x.fill_null(1).sum(), 24 + flip),
+        (x.n_unique(), 2 + flip),
+        (x.is_null().sum(), int(flip)),
+        (x.is_not_null().sum(), 2),
+        (x.reverse().first(), None if flip else 13),
+        (x.implode(), [11, 13, None] if flip else [11, 13]),
+    ]:
+        check(
+            frame.select(out=expr),
+            [value],
+            validate_event,
+            required={"B.*", "B.keep"},
+            exact_refs=False,
+        )
+
+    empty = source(x=pl.Series([], dtype=pl.Int64)).select(x, r=pl.int_range(0))
+    check(
+        pl.concat([empty, right], how="horizontal_extend").select(out=x.first()),
+        [None],
+        validate_event,
+        required={"A.x"},
+    )
+    check(empty.join(right, how="cross").select(out=pl.len()), [0], validate_event, required=set())
+
+
+@pytest.mark.parametrize("n", [7, None])
+def test_broadcast_constant_keys(n: int | None, validate_event: Any) -> None:
+    c, r = pl.col("c"), pl.col("r")
+    frame = source(n=pl.Series([n], dtype=pl.Int64)).select(c=pl.col("n").max(), r=pl.int_range(4))
+    right = source("B", v=[1]).select(idx=pl.int_range(4))
+    equal = pl.concat([frame, right], how="horizontal_extend")
+    check(equal.select(out=pl.len().over([c, r // 2])), [2] * 4, validate_event, required=set())
+    check(
+        frame.select(out=r.first().over(r // 2, order_by=["c", -r])),
+        [1, 1, 3, 3],
+        validate_event,
+        required=set(),
+    )
+    check(frame.group_by(c, r // 2).len().select(out=pl.len()), [2], validate_event, required=set())
+    check(frame.group_by(c, r // 2).len().select(out=c), [n, n], validate_event, required={"A.n"})
+    short = source(n=pl.Series([n], dtype=pl.Int64)).select(c=pl.col("n").max(), r=pl.int_range(2))
+    padded = pl.concat([short, right], how="horizontal_extend")
+    check(
+        padded.select(out=pl.len().over(c)),
+        [4] * 4 if n is None else [2] * 4,
+        validate_event,
+        required={"A.n"},
+    )
+    check(
+        padded.group_by(c).len().select(out=pl.len()),
+        [1 if n is None else 2],
+        validate_event,
+        required={"A.n"},
+    )
+    joined = right.join(short, left_on="idx", right_on="r", how="left")
+    check(
+        joined.group_by(c).len().select(out=pl.len()),
+        [1 if n is None else 2],
+        validate_event,
+        required={"A.n"},
+        exact_refs=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "which", ["union", "merge", "slice", "explode", "unpivot", "extend-one", "binary"]
+)
+@pytest.mark.parametrize("flip", [False, True])
+def test_exact_height_anchors_siblings(which: str, flip: bool, validate_event: Any) -> None:
+    size = 4 if which in {"union", "merge"} else 2
+    n, idx = pl.col("n"), pl.col("idx")
+    frame = source(n=[size if flip else 1]).select(n=n.max(), idx=pl.int_range(2))
+    if which == "union":
+        frame = pl.concat([frame, frame])
+    elif which == "merge":
+        frame = frame.merge_sorted(frame, key="idx")
+    elif which == "slice":
+        frame = frame.slice(-2, 2)
+    elif which == "explode":
+        frame = frame.with_columns(l=pl.concat_list(idx)).explode("l")
+    elif which == "unpivot":
+        frame = frame.unpivot(on=["idx"], index=["n"]).rename({"value": "idx"})
+    elif which == "extend-one":
+        single = source("B", y=[1]).select(j=pl.int_range(1))
+        frame = pl.concat([frame, single], how="horizontal_extend")
+    repeat = pl.repeat(0, n.max())
+    if which == "binary":
+        query = frame.select(v=idx + repeat).select(out=pl.len(), witness=pl.col("v").sum())
+    else:
+        query = frame.with_columns(r=repeat).select(out=idx.len(), witness=pl.col("r").sum())
+    check(query, [size], validate_event, required=set())
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_slice_counts_and_multiset_reductions(flip: bool, validate_event: Any) -> None:
+    x, w, idx, c = map(pl.col, ("x", "w", "idx", "c"))
+    frame = source(k=[2, 0, 1] if flip else [0, 1, 2], x=[11, 13, 17])
+    fixed = frame.select("k", x, r=pl.int_range(3)).sort("k").head(2)
+    check(fixed.select(out=pl.len()), [2], validate_event, required=set())
+    check(
+        fixed.select(out=x.sum()),
+        [30 if flip else 24],
+        validate_event,
+        required={"A.*", "A.k", "A.x"},
+    )
+    frame = source(idx=[0, 1, 1], w=[3, 2, 1] if flip else [1, 2, 3])
+    for series, keep_order in [(pl.Series([10, 20]), False), (pl.Series([10.0, 20.0]), True)]:
+        vals = pl.lit(series).gather(idx.sort_by(w))
+        check(
+            frame.select(out=vals.sum()),
+            [50],
+            validate_event,
+            required={"A.*", "A.idx"} | ({"A.w"} if keep_order else set()),
+        )
+        check(
+            frame.select(out=vals.first()),
+            [20 if flip else 10],
+            validate_event,
+            required={"A.*", "A.idx", "A.w"},
+        )
+    frame = source(x=[10, 20, 30], u=[3, 2, 1] if flip else [1, 2, 3], idx=[0, 1, 1])
+    check(
+        frame.select(out=x.sort_by("u").gather(idx).sum()),
+        [70 if flip else 50],
+        validate_event,
+        required={"A.x", "A.u", "A.idx"},
+        exact_refs=False,
+    )
+    frame = source(x=[1, None, 4], n=[3] * 3, w=[3, 2, 1] if flip else [1, 2, 3]).sort("w")
+    frame = frame.with_columns(c=pl.col("n").max())
+    check(
+        frame.select(out=(x.reverse() + c).drop_nulls().len()),
+        [2],
+        validate_event,
+        required={"A.*", "A.x", "A.n"},
+    )
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_window_multiset_reads_alignment_between_varying_partition_keys(
+    flip: bool, validate_event: Any
+) -> None:
+    x, h = pl.col("x"), pl.col("h")
+    fixed = source(
+        x=[0, 0, 1, 1, 1], h=[0, 0, 0, 1, 1], w=[5, 4, 3, 2, 1] if flip else [1, 2, 3, 4, 5]
+    ).select(x, h, "w", r=pl.int_range(5))
+    query = fixed.select(v=pl.len().over([h, x.sort_by("w")])).select(out=pl.col("v").sum())
+    check(
+        query, [13 if flip else 9], validate_event, required={"A.h", "A.x", "A.w"}, exact_refs=False
+    )
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_explode_distinguishes_empty_values_and_nullable_arrays(
+    flip: bool, validate_event: Any
+) -> None:
+    x = pl.col("x")
+    fixed = source(
+        a=pl.Series([[1, 2], None if flip else [3, 4]], dtype=pl.Array(pl.Int64, 2))
+    ).select("a", r=pl.int_range(2))
+    for keep_nulls in (False, True):
+        array = pl.concat_arr("a")
+        for query in (
+            fixed.select(out=array.explode(keep_nulls=keep_nulls).len()),
+            fixed.select(v=array).explode("v", keep_nulls=keep_nulls).select(out=pl.len()),
+        ):
+            check(
+                query,
+                [2 + keep_nulls if flip else 4],
+                validate_event,
+                required={"A.a"},
+                exact_refs=False,
+            )
+
+    for dtype in (pl.List(pl.Int64), pl.Array(pl.Int64, 0)):
+        fixed = source(x=[1, 2]).select(x, r=pl.int_range(2))
+        fixed = fixed.with_columns(v=pl.lit([], dtype=dtype))
+        for empty_as_null in (False, True):
+            for query in (
+                fixed.select(out=pl.col("v").explode(empty_as_null=empty_as_null).len()),
+                fixed.explode("v", empty_as_null=empty_as_null).select(out=pl.len()),
+            ):
+                check(query, [2 if empty_as_null else 0], validate_event, required=set())
+
+
+def test_slice_offset_before_first_row_clips_both_bounds(validate_event: Any) -> None:
+    frame = source(n=[5]).select(r=pl.int_range(3), n=pl.col("n").max())
+    for query in (
+        frame.slice(-5, 3).select(out=pl.len()),
+        frame.select(out=pl.col("r").slice(-5, 3).len()),
+    ):
+        check(query, [1], validate_event, required=set())
+
+
+@pytest.mark.parametrize("null_value", [False, True])
+def test_fixed_explode_width_does_not_make_its_elements_non_null(
+    null_value: bool, validate_event: Any
+) -> None:
+    fixed = source(x=[1, None if null_value else 2]).select("x", r=pl.int_range(2))
+    values = pl.concat_list([pl.col("x"), pl.col("x")])
+    for query in (
+        fixed.select(out=values.explode().null_count()),
+        fixed.select(v=values).explode("v").select(out=pl.col("v").null_count()),
+    ):
+        check(query, [2 if null_value else 0], validate_event, required={"A.x"}, exact_refs=False)

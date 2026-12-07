@@ -7,7 +7,7 @@ use crate::model::TransformationSubtype::Join;
 use crate::LineageError;
 
 use super::provenance::{Columns, Provenance};
-use super::{Analyzer, FrameHeightKind, NodeLineage, OrderEpoch, RowSources};
+use super::{Analyzer, NodeLineage, OrderEpoch, RowSources};
 
 impl Analyzer<'_> {
     pub(super) fn join(
@@ -214,15 +214,16 @@ impl Analyzer<'_> {
             }
         }
 
+        for column in value.columns.values_mut() {
+            *column = std::mem::take(column).expose_trailing_padding();
+        }
         value.inherit(&[left.clone(), right.clone()]);
         if cartesian {
-            // Multiplying a non-singleton by any fixed count cannot produce one row.
-            if value.rows.height().is_empty()
-                && (left.height_kind == FrameHeightKind::FixedNonOne
-                    || right.height_kind == FrameHeightKind::FixedNonOne)
-            {
-                value.height_kind = FrameHeightKind::FixedNonOne;
-            }
+            value.exact_height = match (left.exact_height, right.exact_height) {
+                (Some(0), _) | (_, Some(0)) => Some(0),
+                (Some(left), Some(right)) => left.checked_mul(right),
+                _ => None,
+            };
         } else {
             // Key matches depend on membership even when each input has a fixed size.
             value.rows.height = None;
@@ -248,10 +249,10 @@ impl Analyzer<'_> {
                     value.rows.activate(rows.clone(), &value.columns);
                 }
             } else {
-                value.height_kind = if preserves_left {
-                    left.height_kind
+                value.exact_height = if preserves_left {
+                    left.exact_height
                 } else {
-                    right.height_kind
+                    right.exact_height
                 };
             }
         }
@@ -511,6 +512,9 @@ impl Analyzer<'_> {
         if let Some(predicate) = predicate.as_ref().filter(|_| cartesian) {
             // Polars can fold a filter into a cross join.
             self.filter_rows(id, &mut value, predicate, Join, "join predicate")?;
+        }
+        if value.exact_height.is_some() {
+            value.rows.clear_height();
         }
         Ok(value)
     }

@@ -45,8 +45,13 @@ pub(super) struct Provenance {
     opaque_members: Option<Rc<Self>>,
     // Some(empty) means the list length is independent of input values.
     pub list_length: Option<Rc<Self>>,
+    // Number of elements in a non-null outer container.
+    pub fixed_list_len: Option<usize>,
     // Permutations change positions without changing the multiset.
     pub row_order: Option<Rc<Self>>,
+    // Sorting a scalar window by its partition keys restores the same sequence
+    // when the only deferred order comes from assigning values to partitions.
+    pub window_order_keys: Option<Rc<[(super::NodeId, String)]>>,
     // One entry per list level, outermost first.
     pub list_order: Vec<Rc<Self>>,
     // Some(empty) means the value itself cannot nullify the outer container.
@@ -54,6 +59,9 @@ pub(super) struct Provenance {
     // Outer joins can replace these values with nulls. Keep match controls
     // available to null-sensitive expressions and keep plain field mappings direct.
     nullability: Option<Rc<Self>>,
+    // Extending a horizontal concat only appends nulls. Reductions that
+    // ignore those nulls can read the original arm without this control.
+    trailing_padding: Option<Rc<Self>>,
     // Keep these controls visible when a source-less value is merged with
     // other values, and when a transformation exposes deferred nullability.
     exposed_nullability: Option<Rc<Self>>,
@@ -188,6 +196,7 @@ impl Provenance {
     }
 
     pub fn observe_row_order(mut self) -> Self {
+        self.window_order_keys = None;
         if let Some(order) = self.row_order.take() {
             self.with_value_control(order.as_ref().clone());
         }
@@ -195,11 +204,13 @@ impl Provenance {
     }
 
     pub fn without_row_order(mut self) -> Self {
+        self.window_order_keys = None;
         self.row_order = None;
         self
     }
 
     pub fn clear_row_order(&mut self) {
+        self.window_order_keys = None;
         self.row_order = None;
         if let Some(mask) = &mut self.outer_nulls {
             Rc::make_mut(mask).row_order = None;
@@ -211,6 +222,14 @@ impl Provenance {
         }
         if let Some(member) = &mut self.opaque_members {
             Rc::make_mut(member).clear_row_order();
+        }
+    }
+
+    pub fn defer_row_order(&mut self, order: Provenance) {
+        let order = Some(Rc::new(order));
+        Self::merge_nullability(&mut self.row_order, order.clone());
+        if let Some(mask) = &mut self.outer_nulls {
+            Self::merge_nullability(&mut Rc::make_mut(mask).row_order, order);
         }
     }
 
@@ -365,6 +384,7 @@ impl Provenance {
                 }
             }
             Self::merge_nullability(&mut result.nullability, part.nullability);
+            Self::merge_nullability(&mut result.trailing_padding, part.trailing_padding);
             Self::merge_nullability(&mut result.exposed_nullability, part.exposed_nullability);
             for (path, steps) in part.paths {
                 result.paths.entry(path).or_default().extend(steps);
@@ -408,6 +428,10 @@ impl Provenance {
             }
         }
         let length = Self::combine_list_length(&parts);
+        let width = parts
+            .first()
+            .and_then(|first| first.fixed_list_len)
+            .filter(|&width| parts.iter().all(|part| part.fixed_list_len == Some(width)));
         let outer_nulls = parts
             .iter()
             .any(|part| part.outer_nulls.is_some())
@@ -425,6 +449,7 @@ impl Provenance {
         let outer_non_null = !parts.is_empty() && parts.iter().all(|part| part.outer_non_null);
         let mut value = Self::merge_values(parts, union).with_list_length(length);
         value.outer_non_null = outer_non_null;
+        value.fixed_list_len = width;
         value.outer_nulls = outer_nulls.map(Rc::new);
         value
     }
@@ -440,6 +465,7 @@ impl Provenance {
         if let Some(length) = &self.list_length {
             let mut length = length.as_ref().clone();
             Self::merge_nullability(&mut length.nullability, self.nullability.clone());
+            Self::merge_nullability(&mut length.trailing_padding, self.trailing_padding.clone());
             Self::merge_nullability(
                 &mut length.exposed_nullability,
                 self.exposed_nullability.clone(),
@@ -547,6 +573,9 @@ impl Provenance {
         if let Some(control) = &self.nullability {
             value = value.with_nullability(control);
         }
+        if let Some(control) = &self.trailing_padding {
+            value = value.with_trailing_padding(control);
+        }
         if self.exposed_nullability.is_some() {
             value.outer_non_null = false;
             Self::merge_nullability(
@@ -587,13 +616,62 @@ impl Provenance {
         self
     }
 
-    pub fn with_padding(mut self, control: &Rc<Self>) -> Self {
-        self.pad_members(control);
-        self.with_nullability(control)
+    pub fn with_trailing_padding(mut self, control: &Rc<Self>) -> Self {
+        self.map_members(|field| field.with_trailing_padding(control));
+        self.is_frame_constant_scalar = false;
+        if self.outer_non_null {
+            self.outer_nulls = Some(Rc::new(Self::default()));
+        }
+        self.outer_non_null = false;
+        Self::merge_nullability(&mut self.trailing_padding, Some(Rc::clone(control)));
+        self
+    }
+
+    pub fn expose_trailing_padding(mut self) -> Self {
+        Self::merge_nullability(&mut self.exposed_nullability, self.trailing_padding.take());
+        self.map_members(Self::expose_trailing_padding);
+        self
+    }
+
+    pub fn without_trailing_padding(mut self) -> Self {
+        self.trailing_padding = None;
+        self.map_members(Self::without_trailing_padding);
+        self
+    }
+
+    pub fn explode_width(
+        &self,
+        preserves_rows: bool,
+        options: Option<(bool, bool)>,
+    ) -> Option<usize> {
+        let width = self.fixed_list_len?;
+        let (empty_as_null, keep_nulls) = options
+            .or(preserves_rows.then_some((true, true)))
+            .or_else(|| (width > 0 && self.outer_non_null).then_some((false, false)))?;
+        let width = if width == 0 {
+            usize::from(empty_as_null)
+        } else {
+            width
+        };
+        (self.outer_non_null || width == usize::from(keep_nulls)).then_some(width)
+    }
+
+    pub fn explode(mut self) -> Self {
+        self.list_length = None;
+        self.fixed_list_len = None;
+        if !self.list_order.is_empty() {
+            let order = self.list_order.remove(0);
+            self = self.with_control(&order);
+        }
+        // The outer container's null mask does not describe its elements.
+        self.outer_non_null = false;
+        self.outer_nulls = None;
+        self.observe_nulls()
+            .transform_values(TransformationSubtype::Transformation, "explode")
     }
 
     pub fn with_empty_reduction(mut self, control: &Rc<Self>) -> Self {
-        self.pad_members(control);
+        self.map_members(|field| field.with_nullability(control));
         self.outer_non_null = false;
         self.list_length = self
             .list_length
@@ -601,14 +679,17 @@ impl Provenance {
         self
     }
 
-    fn pad_members(&mut self, control: &Rc<Self>) {
+    fn map_members(&mut self, transform: impl Fn(Self) -> Self) {
         if let Some(fields) = self.members.take() {
             self.members = Some(Rc::new(
                 fields
                     .iter()
-                    .map(|(name, field)| (name.clone(), field.clone().with_padding(control)))
+                    .map(|(name, field)| (name.clone(), transform(field.clone())))
                     .collect(),
             ));
+        }
+        if let Some(opaque) = self.opaque_members.take() {
+            self.opaque_members = Some(Rc::new(transform(opaque.as_ref().clone())));
         }
     }
 
@@ -634,6 +715,7 @@ impl Provenance {
             });
         value.inferred |= self.inferred;
         value.nullability = self.nullability.clone();
+        value.trailing_padding = self.trailing_padding.clone();
         value.exposed_nullability = self.exposed_nullability.clone();
         value.observe_nulls()
     }
@@ -676,16 +758,21 @@ impl Provenance {
 
     pub fn observe_nulls(mut self) -> Self {
         let controls = Self::merge(
-            [self.nullability.take(), self.exposed_nullability.take()]
-                .into_iter()
-                .flatten()
-                .map(|control| control.as_ref().clone()),
+            [
+                self.nullability.take(),
+                self.exposed_nullability.take(),
+                self.trailing_padding.take(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|control| control.as_ref().clone()),
         );
         self.with_control(&controls)
     }
 
     pub fn with_value_nullability(mut self) -> Self {
         Self::merge_nullability(&mut self.exposed_nullability, self.nullability.take());
+        Self::merge_nullability(&mut self.exposed_nullability, self.trailing_padding.take());
         self
     }
 
@@ -697,6 +784,7 @@ impl Provenance {
         let members = self.members.take();
         let opaque_members = self.opaque_members.take();
         let list_length = self.list_length.take();
+        let width = self.fixed_list_len.take();
         let outer_nulls = self.outer_nulls.take();
         let outer_non_null = self.outer_non_null;
         let mut value = self.direct(subtype.clone(), description, false);
@@ -715,6 +803,7 @@ impl Provenance {
             )
         });
         value.list_length = list_length;
+        value.fixed_list_len = width;
         value.opaque_members = opaque_members.map(|fallback| {
             Rc::new(
                 fallback
@@ -734,6 +823,7 @@ impl Provenance {
         let members = self.members.take();
         let opaque_members = self.opaque_members.take();
         let length = self.list_length.take();
+        let width = self.fixed_list_len.take();
         let outer_nulls = self.outer_nulls.take();
         let outer_non_null = self.outer_non_null;
         let mut value = Self::merge([self, control.clone()]);
@@ -753,6 +843,7 @@ impl Provenance {
         } else {
             outer_nulls.map(|nulls| Rc::new(Self::merge([nulls.as_ref().clone(), control.clone()])))
         };
+        value.fixed_list_len = width;
         value.with_list_length(
             length.map(|length| Self::merge([length.as_ref().clone(), control.clone()])),
         )
@@ -779,6 +870,7 @@ impl Provenance {
         description: &str,
         masking: bool,
     ) -> Self {
+        self.window_order_keys = None;
         self.flatten_members();
         if let FileOrigin::Single(origin) = &mut self.file_origin {
             Rc::make_mut(origin).transforms.push(Transformation {
@@ -789,6 +881,7 @@ impl Provenance {
             });
         }
         self.list_length = None;
+        self.fixed_list_len = None;
         self.outer_nulls = None;
         self.outer_non_null = false;
         for (mut path, mut steps) in std::mem::take(&mut self.paths) {
