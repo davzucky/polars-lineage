@@ -247,6 +247,8 @@ pub enum PlanNode {
     Sort {
         input: NodeId,
         by: Vec<NamedExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nulls_last: Option<bool>,
         schema: Vec<FieldSchema>,
     },
     Slice {
@@ -422,6 +424,10 @@ pub enum ExprNode {
     },
     Sort {
         expr: ExprId,
+        #[serde(default, skip_serializing_if = "is_false")]
+        descending: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nulls_last: Option<bool>,
     },
     SortBy {
         expr: ExprId,
@@ -467,4 +473,8 @@ pub enum ExprNode {
         description: String,
         referenced_columns: Vec<String>,
     },
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }

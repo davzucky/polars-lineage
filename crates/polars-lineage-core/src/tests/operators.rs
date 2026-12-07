@@ -175,6 +175,7 @@ fn filter_sort_distinct_keep_separate_dataset_roles_after_projection() {
                 schema: schema(&["a", "b"]),
             },
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 1,
                 by: vec![named("key", 0)],
                 schema: schema(&["a", "b"]),
@@ -903,6 +904,7 @@ fn control_paths_keep_masking_through_a_later_dataset_effect() {
                 schema: schema(&["filtered"]),
             },
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 1,
                 by: vec![named("filtered", 4)],
                 schema: schema(&["filtered"]),
@@ -1781,6 +1783,7 @@ fn strict_concat_sorts_only_activate_key_rows_for_order_or_height() {
                 schema: schema(&["x", "k", "keep", "keep2", "items"]),
             },
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 3,
                 by: vec![named("k", 2)],
                 schema: schema(&["x", "k", "keep", "keep2", "items"]),
@@ -2038,6 +2041,7 @@ fn strict_concat_uses_branch_order_for_cross_branch_pairing() {
             memory(0, &["x"]),
             memory(1, &["k", "key", "y", "use"]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 1,
                 by: vec![named("k", 0)],
                 schema: right,
@@ -2150,6 +2154,7 @@ fn frame_sort_keys_affect_distinct_and_positional_pairing_but_not_list_length() 
                 schema: both.clone(),
             },
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 3,
                 by: vec![named("k", 1)],
                 schema: both.clone(),
@@ -2327,6 +2332,7 @@ fn branch_alignment_survives_union_horizontal_extend_and_joins() {
                 memory(0, &["x"]),
                 memory(1, &["y", "k"]),
                 PlanNode::Sort {
+                    nulls_last: Some(false),
                     input: 1,
                     by: vec![named("k", 0)],
                     schema: right.clone(),
@@ -2401,6 +2407,7 @@ fn sorted_frame_position_epochs_and_join_window_list_order() {
                 schema: schema_in.clone(),
             },
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 2,
                 by: vec![named("k", 2)],
                 schema: schema_in.clone(),
@@ -2522,6 +2529,7 @@ fn position_epochs_survive_union_and_do_not_change_standalone_counts() {
             memory(0, &["x", "k"]),
             index(0, "i", &["x", "k", "i"]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 1,
                 by: vec![named("k", 1)],
                 schema: schema(&["x", "k", "i"]),
@@ -2626,6 +2634,7 @@ fn joins_and_successive_sorts_preserve_positional_alignment() {
     let weighted = ["x", "y", "k", "w"];
     let indexed = ["x", "y", "k", "i", "w"];
     let sort = |input, name, expr, fields: &[&str]| PlanNode::Sort {
+        nulls_last: Some(false),
         input,
         by: vec![named(name, expr)],
         schema: schema(fields),
@@ -2803,6 +2812,7 @@ fn nested_list_positions_and_window_order_use_their_sort_keys() {
             memory(0, &["x", "g", "k"]),
             memory(1, &["w", "s"]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 1,
                 by: vec![named("s", 4)],
                 schema: schema(&["w", "s"]),
@@ -2851,7 +2861,11 @@ fn nested_list_positions_and_window_order_use_their_sort_keys() {
                 list_func("Get", vec![7]),
                 list_func("Get", vec![8]),
                 list_func("Length", vec![7]),
-                ExprNode::Sort { expr: 0 },
+                ExprNode::Sort {
+                    expr: 0,
+                    descending: false,
+                    nulls_last: Some(false),
+                },
                 window(11, vec![3], false),
                 list_func("Length", vec![8]),
             ]
@@ -2886,6 +2900,7 @@ fn composite_group_counts_track_alignment_between_branches() {
             memory(0, &["g"]),
             memory(1, &["h", "s"]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 1,
                 by: vec![named("s", 2)],
                 schema: schema(&["h", "s"]),

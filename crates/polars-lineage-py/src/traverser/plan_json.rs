@@ -310,6 +310,9 @@ impl<'a> BinaryPlan<'a> {
         for _ in 0..self.container_len(true)? {
             let marker = self.byte()?;
             match self.string(marker)? {
+                // A schema callback can replace its input. Skip its serialized
+                // payload without losing the shape of unrelated branches.
+                b"input" if kind == b"PipeWithSchema" => self.skip_value()?,
                 b"input" | b"input_left" | b"input_right" | b"dsl" => {
                     shape
                         .inputs
@@ -960,6 +963,33 @@ mod tests {
             assert_eq!(shapes[*ordinary].kind, b"DataFrameScan");
             assert_eq!(shapes[*folded].inputs, [*ordinary]);
         }
+    }
+
+    #[test]
+    fn binary_plan_shape_recovers_zero_slice_beside_schema_callback() {
+        let mut writer = PlanWriter::for_plan_shape();
+        let mut binary = b"DSL_VERSION\x18\x00\x00\x00".to_vec();
+        binary.extend_from_slice(&[b'a'; 64]);
+        binary.extend_from_slice(b"\x83\xa4root\x82\xa3idx\x02\xa7version\x01");
+        binary.extend_from_slice(b"\xaadataframes\x90\xa9dsl_plans\x93");
+        binary.extend_from_slice(b"\x82\xa5value\xc0\xa7version\x00");
+        binary.extend_from_slice(b"\x82\xa5value\x81\xadDataFrameScan\x80\xa7version\x01");
+        binary.extend_from_slice(b"\x82\xa5value\x81\xa5Union\x81\xa6inputs\x92");
+        binary.extend_from_slice(
+            b"\x81\xa5Slice\x82\xa5input\x82\xa3idx\x01\xa7version\x01\xa3len\x00",
+        );
+        binary.extend_from_slice(
+            b"\x81\xaePipeWithSchema\x82\xa5input\x91\x82\xa3idx\x01\xa7version\x01",
+        );
+        binary.extend_from_slice(b"\xa8callback\x93\x01\x02\x03\xa7version\x01");
+        writer.write(&binary).unwrap();
+        let (root, shapes) = writer.plan_shape().unwrap();
+        let [folded, callback] = shapes[root].inputs.as_slice() else {
+            panic!("union must have two arms");
+        };
+        assert!(shapes[*folded].zero_slice);
+        assert_eq!(shapes[*callback].kind, b"PipeWithSchema");
+        assert!(shapes[*callback].inputs.is_empty());
     }
 
     #[test]

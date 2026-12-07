@@ -796,9 +796,14 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                 }
             }
         }
-        "Sort" => ExprNode::Sort {
-            expr: attr(expr, "expr")?,
-        },
+        "Sort" => {
+            let (_, nulls_last, descending) = attr::<(bool, bool, bool)>(expr, "options")?;
+            ExprNode::Sort {
+                expr: attr(expr, "expr")?,
+                descending,
+                nulls_last: Some(nulls_last),
+            }
+        }
         "SortBy" => {
             let (maintain_order, mut nulls_last, mut descending) =
                 attr::<(bool, Vec<bool>, Vec<bool>)>(expr, "sort_options")?;
@@ -1078,7 +1083,7 @@ pub(super) fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut Exp
         | Inferred { expr, .. }
         | Cast { expr, .. }
         | StructField { expr, .. }
-        | Sort { expr }
+        | Sort { expr, .. }
         | Explode { expr, .. } => visit(expr),
         Agg { args, .. } | Function { args, .. } => args.iter_mut().for_each(visit),
         ConcatList { args, length_args } => args.iter_mut().chain(length_args).for_each(visit),
@@ -1622,7 +1627,11 @@ fn recover_builtin(
                 },
                 options: None,
             },
-            ("", "sort", "asc" | "desc") => ExprNode::Sort { expr },
+            ("", "sort", direction @ ("asc" | "desc")) => ExprNode::Sort {
+                expr,
+                descending: direction == "desc",
+                nulls_last: None,
+            },
             ("", "filter", predicate) => ExprNode::Filter {
                 input: expr,
                 by: recover_builtin(predicate, scope, nodes, depth + 1, false)?,

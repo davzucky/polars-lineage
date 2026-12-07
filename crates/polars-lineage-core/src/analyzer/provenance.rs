@@ -40,6 +40,17 @@ pub(super) enum NullPadPosition {
     Trailing,
     Leading,
     Arbitrary,
+    Shifted,
+}
+
+impl NullPadPosition {
+    pub fn sorted(nulls_last: bool) -> Self {
+        if nulls_last {
+            Self::Trailing
+        } else {
+            Self::Leading
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -245,6 +256,12 @@ impl Provenance {
         Self::merge_nullability(&mut self.row_order, order.clone());
         if let Some(mask) = &mut self.outer_nulls {
             Self::merge_nullability(&mut Rc::make_mut(mask).row_order, order);
+        }
+    }
+
+    pub fn renew_list_order(&mut self) {
+        for order in &mut self.list_order {
+            *order = Rc::new(order.as_ref().clone());
         }
     }
 
@@ -467,7 +484,22 @@ impl Provenance {
             }
         }
         let outer_non_null = !parts.is_empty() && parts.iter().all(|part| part.outer_non_null);
+        // A branch can contribute a different element sequence even when it
+        // has no order dependencies of its own.
+        let common_order = parts.first().is_none_or(|first| {
+            parts.iter().all(|part| {
+                part.list_order.len() == first.list_order.len()
+                    && part
+                        .list_order
+                        .iter()
+                        .zip(&first.list_order)
+                        .all(|(a, b)| Rc::ptr_eq(a, b))
+            })
+        });
         let mut value = Self::merge_values(parts, union).with_list_length(length);
+        if !common_order {
+            value.renew_list_order();
+        }
         value.outer_non_null = outer_non_null;
         value.fixed_list_len = width;
         value.outer_nulls = outer_nulls.map(Rc::new);
@@ -651,8 +683,11 @@ impl Provenance {
     }
 
     fn add_null_padding(&mut self, control: &Rc<Self>, position: NullPadPosition) {
-        self.padding_position = if self.null_padding.is_some() && self.padding_position != position
+        self.padding_position = if position == NullPadPosition::Shifted
+            || (self.null_padding.is_some() && self.padding_position == NullPadPosition::Shifted)
         {
+            NullPadPosition::Shifted
+        } else if self.null_padding.is_some() && self.padding_position != position {
             NullPadPosition::Arbitrary
         } else {
             position
@@ -681,12 +716,21 @@ impl Provenance {
         // Misaligned padding can change which non-null values participate.
         let controls = self.null_padding();
         self = self.with_control(&controls);
-        self.without_null_padding()
+        self.discard_null_padding()
     }
 
     pub fn without_null_padding(mut self) -> Self {
+        if self.padding_position == NullPadPosition::Shifted {
+            return self.expose_null_padding();
+        }
         self.null_padding = None;
         self.map_members(Self::without_null_padding);
+        self
+    }
+
+    pub fn discard_null_padding(mut self) -> Self {
+        self.null_padding = None;
+        self.map_members(Self::discard_null_padding);
         self
     }
 
@@ -698,9 +742,13 @@ impl Provenance {
         self
     }
 
-    pub fn permute_null_padding(mut self) -> Self {
-        self.padding_position = NullPadPosition::Arbitrary;
-        self.map_members(Self::permute_null_padding);
+    pub fn position_null_padding(mut self, position: NullPadPosition) -> Self {
+        if self.padding_position == NullPadPosition::Shifted {
+            self = self.expose_null_padding();
+        }
+        self.padding_position = position;
+        // Placing the outer struct's nulls does not sort each member's nulls.
+        self.map_members(|field| field.position_null_padding(NullPadPosition::Arbitrary));
         self
     }
 
@@ -708,7 +756,7 @@ impl Provenance {
         self.padding_position = match self.padding_position {
             NullPadPosition::Trailing => NullPadPosition::Leading,
             NullPadPosition::Leading => NullPadPosition::Trailing,
-            NullPadPosition::Arbitrary => NullPadPosition::Arbitrary,
+            other => other,
         };
         self.map_members(Self::reverse_null_padding);
         self
@@ -716,6 +764,13 @@ impl Provenance {
 
     pub fn has_null_padding(&self) -> bool {
         self.null_padding.is_some()
+    }
+
+    pub fn shares_null_padding(&self, other: &Self) -> bool {
+        self.null_padding
+            .as_ref()
+            .zip(other.null_padding.as_ref())
+            .is_some_and(|(a, b)| Rc::ptr_eq(a, b))
     }
 
     pub fn null_padding(&self) -> Self {
@@ -730,8 +785,14 @@ impl Provenance {
         }
     }
 
+    pub fn zero_padding(&self) -> Self {
+        self.zero_padding.as_deref().cloned().unwrap_or_default()
+    }
+
     pub fn with_zero_padding(mut self, operand: &Self) -> Self {
-        Self::merge_nullability(&mut self.zero_padding, operand.null_padding.clone());
+        if operand.padding_position != NullPadPosition::Shifted {
+            Self::merge_nullability(&mut self.zero_padding, operand.null_padding.clone());
+        }
         self
     }
 

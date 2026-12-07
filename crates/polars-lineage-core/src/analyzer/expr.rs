@@ -184,6 +184,13 @@ impl GroupInputs {
     }
 }
 
+pub(super) struct GroupCollection {
+    pub element: Provenance,
+    pub filter: Option<Provenance>,
+    pub multiset: bool,
+    pub element_order: Option<ExprId>,
+}
+
 struct StructRows {
     rows: Rc<RowSources>,
     height_controls: Option<RowSources>,
@@ -226,6 +233,7 @@ type CanonicalOrderKey = (usize, Option<SortScope>);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ExactDtype {
     Integer,
+    Float,
     Summable,
     Ordered,
     ScalarOrder,
@@ -251,7 +259,7 @@ pub(super) struct ExplodedWindowPermutation {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum ScatterOrder {
     Reversed(Rc<SortScope>),
-    Positional,
+    Sorted { descending: bool, nulls_last: bool },
     StableSort(usize),
 }
 
@@ -366,6 +374,15 @@ impl<'a> Expressions<'a> {
             return None;
         };
         self.collected_heights?.get(name)
+    }
+
+    fn exploded_collection(
+        &self,
+        id: ExprId,
+        options: Option<(bool, bool)>,
+    ) -> Option<&CollectedHeight> {
+        self.collected_height(id)
+            .filter(|collected| collected.can_explode(options))
     }
 
     pub fn set_nonempty_group(&mut self, nonempty: bool) {
@@ -920,8 +937,30 @@ impl<'a> Expressions<'a> {
         Ok(rows)
     }
 
-    fn is_canonical_self_sort(&self, expr: &ExprNode) -> bool {
-        matches!(expr, ExprNode::Sort { expr } if self.has_exact_dtype(*expr, 0, ExactDtype::ScalarOrder))
+    pub(super) fn has_scalar_order(&self, id: ExprId) -> bool {
+        self.has_exact_dtype(id, 0, ExactDtype::ScalarOrder)
+    }
+
+    fn canonical_self_sort(&self, id: ExprId, expr: &ExprNode) -> Option<OrderEpoch> {
+        let ExprNode::Sort {
+            expr,
+            descending,
+            nulls_last,
+        } = expr
+        else {
+            return None;
+        };
+        self.has_scalar_order(*expr).then(|| {
+            // Even when a display or older plan omits the null placement,
+            // sorting equal scalar values still erases their previous order.
+            nulls_last.map_or(
+                OrderEpoch::ExprPermutation(self.node, id, self.nonempty_group),
+                |nulls_last| OrderEpoch::IndependentSeries {
+                    descending: *descending,
+                    nulls_last,
+                },
+            )
+        })
     }
 
     fn window_body(
@@ -1024,7 +1063,7 @@ impl<'a> Expressions<'a> {
             Literal { .. } | Len | Agg { .. } | MinMaxBy { .. } | Gather { scalar: true, .. } => {
                 Some(1)
             }
-            Alias { expr, .. } | Cast { expr, .. } | Inferred { expr, .. } | Sort { expr } => {
+            Alias { expr, .. } | Cast { expr, .. } | Inferred { expr, .. } | Sort { expr, .. } => {
                 self.exact_height(*expr)
             }
             SortBy { expr, by, .. } => broadcast_height(
@@ -1062,7 +1101,7 @@ impl<'a> Expressions<'a> {
                 expr,
                 preserves_rows,
                 options,
-            } => match self.collected_height(*expr) {
+            } => match self.exploded_collection(*expr, *options) {
                 Some(collected) => collected.exact,
                 None => multiplied_height(
                     self.exact_height(*expr),
@@ -1151,9 +1190,9 @@ impl<'a> Expressions<'a> {
         height.exact = broadcast_height(pending.iter().map(|&(id, _)| self.exact_height(id)));
         if let [(id, _)] = pending.as_slice() {
             match self.unaliased(*id)? {
-                Explode { expr, .. } => {
+                Explode { expr, options, .. } => {
                     height.derived_height = self
-                        .collected_height(*expr)
+                        .exploded_collection(*expr, *options)
                         .map(|collected| collected.rows.height());
                 }
                 Function { name, args, .. } if name == "drop_nulls" && args.len() == 1 => {
@@ -1284,7 +1323,7 @@ impl<'a> Expressions<'a> {
                     preserves_rows,
                     options,
                 } => {
-                    if let Some(collected) = self.collected_height(*expr) {
+                    if let Some(collected) = self.exploded_collection(*expr, *options) {
                         // A complete collection recovers the original membership.
                         // Group keys only permute that membership on explode.
                         height.inherits_input = true;
@@ -1330,7 +1369,7 @@ impl<'a> Expressions<'a> {
                     // The index expression's shape supplies the entire height.
                     operands.push(*idx);
                 }
-                Sort { expr } | SortBy { expr, .. } => {
+                Sort { expr, .. } | SortBy { expr, .. } => {
                     let sort = &self.sort_rows[&(id, self.nonempty_group)];
                     if track_epochs {
                         if let Some(rows) = &sort.rows {
@@ -1547,7 +1586,7 @@ impl<'a> Expressions<'a> {
             }
             if ignore_sequence {
                 match expr {
-                    ExprNode::Sort { expr } | ExprNode::SortBy { expr, .. } => {
+                    ExprNode::Sort { expr, .. } | ExprNode::SortBy { expr, .. } => {
                         pending.push((*expr, true));
                         continue;
                     }
@@ -1690,12 +1729,15 @@ impl<'a> Expressions<'a> {
                 }
                 Some(Cast { dtype, .. } | Literal { dtype, .. })
                     if dtype_is_exact(dtype, depth, kind) => {}
-                Some(Len) if depth == 0 => {}
-                Some(Function { name, .. }) if depth == 0 && name == "RangeFunction.IntRange" => {}
+                Some(Len) if depth == 0 && kind != ExactDtype::Float => {}
+                Some(Function { name, .. })
+                    if depth == 0
+                        && kind != ExactDtype::Float
+                        && name == "RangeFunction.IntRange" => {}
                 Some(
                     Alias { expr, .. }
                     | Inferred { expr, .. }
-                    | Sort { expr }
+                    | Sort { expr, .. }
                     | SortBy { expr, .. }
                     | Filter { input: expr, .. },
                 ) => pending.push(child(*expr, depth, kind)),
@@ -1746,19 +1788,21 @@ impl<'a> Expressions<'a> {
                         .get(&(id, grouped))
                         .and_then(|exact| exact.get(depth))
                         .is_some_and(|kinds| kinds.contains(&kind)) => {}
-                Some(BinaryExpr { op, .. }) if depth == 0 && is_comparison(op) => {}
+                Some(BinaryExpr { op, .. })
+                    if depth == 0 && kind != ExactDtype::Float && is_comparison(op) => {}
                 Some(BinaryExpr { left, op, right })
-                    if matches!(
-                        op.strip_prefix("Operator.").unwrap_or(op),
-                        "Plus"
-                            | "Minus"
-                            | "Multiply"
-                            | "FloorDivide"
-                            | "Modulus"
-                            | "And"
-                            | "Or"
-                            | "Xor"
-                    ) =>
+                    if kind != ExactDtype::Float
+                        && matches!(
+                            op.strip_prefix("Operator.").unwrap_or(op),
+                            "Plus"
+                                | "Minus"
+                                | "Multiply"
+                                | "FloorDivide"
+                                | "Modulus"
+                                | "And"
+                                | "Or"
+                                | "Xor"
+                        ) =>
                 {
                     pending.extend([
                         child(*left, depth, ExactDtype::Integer),
@@ -1769,7 +1813,9 @@ impl<'a> Expressions<'a> {
                     pending.extend([child(*truthy, depth, kind), child(*falsy, depth, kind)]);
                 }
                 Some(Function { name, options, .. })
-                    if depth == 0 && is_exact_function_output(name, options.as_deref(), kind) => {}
+                    if depth == 0
+                        && kind != ExactDtype::Float
+                        && is_exact_function_output(name, options.as_deref(), kind) => {}
                 Some(Function { name, args, .. }) if !args.is_empty() => {
                     let next = match list_operation(name) {
                         Some("Get" | "First" | "Last") => (args[0], depth + 1, kind),
@@ -1791,7 +1837,7 @@ impl<'a> Expressions<'a> {
                         _ if matches!(
                             name.as_str(),
                             "negate" | "BooleanFunction.Not" | "abs" | "sign"
-                        ) =>
+                        ) && kind != ExactDtype::Float =>
                         {
                             (args[0], depth, ExactDtype::Integer)
                         }
@@ -1805,6 +1851,7 @@ impl<'a> Expressions<'a> {
                         && name == "StringFunction.ConcatVertical" => {}
                 Some(Agg { name, .. })
                     if depth == 0
+                        && kind != ExactDtype::Float
                         && (is_order_invariant_cardinality_or_boolean(name)
                             || matches!(
                                 name.as_str(),
@@ -1812,7 +1859,9 @@ impl<'a> Expressions<'a> {
                             )) => {}
                 Some(Agg { name, args }) if args.len() == 1 => {
                     let next = match name.as_str() {
-                        "sum" if depth == 0 => (0, ExactDtype::Summable),
+                        "sum" if depth == 0 && kind != ExactDtype::Float => {
+                            (0, ExactDtype::Summable)
+                        }
                         "product" if depth == 0 => (0, ExactDtype::Integer),
                         "min" | "max" | "nan_min" | "nan_max" | "first" | "last"
                         | "first_non_null" | "last_non_null" => (depth, kind),
@@ -2015,7 +2064,13 @@ impl<'a> Expressions<'a> {
             .keys()
             .filter(|epoch| !self.row_sources.epochs.contains_key(*epoch));
         let order = match local_epochs.next()? {
-            OrderEpoch::IndependentSeries => ScatterOrder::Positional,
+            OrderEpoch::IndependentSeries {
+                descending,
+                nulls_last,
+            } => ScatterOrder::Sorted {
+                descending: *descending,
+                nulls_last: *nulls_last,
+            },
             OrderEpoch::StableExprSort(sort) => ScatterOrder::StableSort(*sort),
             OrderEpoch::Reversed(domain, scope) if *domain == self.row_sources.reverse_domain => {
                 // A reversal may act on a staged permutation. The base scope
@@ -2087,7 +2142,7 @@ impl<'a> Expressions<'a> {
                         pending.extend(settings.iter().map(|&arg| (arg, in_generator, false)));
                     }
                 }
-                ExprNode::Sort { expr } | ExprNode::SortBy { expr, .. } if ignores_order => {
+                ExprNode::Sort { expr, .. } | ExprNode::SortBy { expr, .. } if ignores_order => {
                     pending.push((*expr, in_generator, true));
                     // The reduction ignores the permutation, but a key can
                     // still affect the number of values being reduced.
@@ -2750,10 +2805,10 @@ impl<'a> Expressions<'a> {
         Ok(id)
     }
 
-    pub(super) fn group_collected_element(
+    pub(super) fn group_collection(
         &self,
         id: ExprId,
-    ) -> Result<Option<Provenance>, LineageError> {
+    ) -> Result<Option<GroupCollection>, LineageError> {
         use ExprNode::*;
         let Agg { name, args } = self.unaliased(id)? else {
             return Ok(None);
@@ -2764,7 +2819,105 @@ impl<'a> Expressions<'a> {
         if name != "implode" {
             return Ok(None);
         }
-        let mut pending = vec![*arg];
+        let element = self.get(*arg);
+        let filter = match self.unaliased(*arg)? {
+            Filter { input, by }
+                if self.group_row_local([*input], true)?
+                    && self.group_row_local([*by], false)? =>
+            {
+                Some(
+                    self.get(*by)
+                        .output_value()
+                        .indirect(FilterEffect, "filter predicate"),
+                )
+            }
+            Function { name, args, .. }
+                if name == "drop_nulls"
+                    && args.len() == 1
+                    && self.group_row_local([args[0]], true)? =>
+            {
+                Some(
+                    self.get(args[0])
+                        .outer_null_sources()
+                        .indirect(FilterEffect, "drop_nulls row cardinality"),
+                )
+            }
+            _ => None,
+        };
+        if filter.is_some() {
+            return Ok(Some(GroupCollection {
+                element,
+                filter,
+                multiset: true,
+                element_order: Some(*arg),
+            }));
+        }
+        if !self.projection_height([*arg])?.preserves_input_height()
+            || !self.group_collection_shape(*arg, false)?
+        {
+            return Ok(None);
+        }
+        let multiset = self.group_collection_shape(*arg, true)?;
+        Ok(Some(GroupCollection {
+            element,
+            filter: None,
+            multiset,
+            element_order: (multiset && !self.group_row_local([*arg], true)?).then_some(*arg),
+        }))
+    }
+
+    // In the multiset case, only peel permutations from the outside. Pairing
+    // independently permuted operands inside an elementwise op can see groups.
+    fn group_collection_shape(&self, mut id: ExprId, multiset: bool) -> Result<bool, LineageError> {
+        use ExprNode::*;
+        loop {
+            id = match self.unaliased(id)? {
+                Sort { expr, .. } => *expr,
+                SortBy { expr, by, .. } if self.group_row_local(by.iter().copied(), false)? => {
+                    *expr
+                }
+                Function {
+                    name,
+                    args,
+                    height: FunctionHeight::Preserving,
+                    ..
+                } if args.len() == 1 && name == "reverse" => args[0],
+                Function {
+                    name,
+                    args,
+                    height: FunctionHeight::Preserving,
+                    ..
+                } if !multiset
+                    && !args.is_empty()
+                    && matches!(
+                        name.as_str(),
+                        "shift"
+                            | "shift_and_fill"
+                            | "rank"
+                            | "diff"
+                            | "cum_sum"
+                            | "cum_prod"
+                            | "cum_min"
+                            | "cum_max"
+                            | "cum_count"
+                            | "fill_null_with_strategy"
+                    )
+                    && self.group_row_local(args[1..].iter().copied(), false)? =>
+                {
+                    args[0]
+                }
+                _ => return self.group_row_local([id], true),
+            };
+        }
+    }
+
+    fn group_row_local(
+        &self,
+        roots: impl IntoIterator<Item = ExprId>,
+        require_column: bool,
+    ) -> Result<bool, LineageError> {
+        use ExprNode::*;
+        let mut pending: Vec<_> = roots.into_iter().collect();
         let mut visited = BTreeSet::new();
         let mut reads_column = false;
         while let Some(id) = pending.pop() {
@@ -2783,7 +2936,9 @@ impl<'a> Expressions<'a> {
                 | Struct { .. }
                 | StructField { .. }
                 | ConcatList { .. }
-                | ConcatArray { .. } => pending.extend(self.children(id)?),
+                | ConcatArray { .. } => {
+                    pending.extend(self.children(id)?);
+                }
                 Function {
                     name,
                     height: FunctionHeight::Elementwise,
@@ -2792,13 +2947,10 @@ impl<'a> Expressions<'a> {
                 } if is_row_local_function(name, options.as_deref()) => {
                     pending.extend(self.children(id)?);
                 }
-                _ => return Ok(None),
+                _ => return Ok(false),
             }
         }
-        Ok(
-            (reads_column && self.projection_height([*arg])?.preserves_input_height())
-                .then(|| self.get(*arg)),
-        )
+        Ok(!require_column || reads_column)
     }
 
     fn collected_list_length(&self, id: ExprId) -> Option<&CollectedHeight> {
@@ -2823,32 +2975,28 @@ impl<'a> Expressions<'a> {
         Ok(None)
     }
 
-    fn trailing_shift_pair(
-        &self,
-        plain: ExprId,
-        shifted: ExprId,
-    ) -> Result<Option<Provenance>, LineageError> {
+    fn padding_masked_shift(&self, plain: ExprId, shifted: ExprId) -> Result<bool, LineageError> {
         let source = self.get(plain);
-        if !source.has_null_padding() || source.padding_position != NullPadPosition::Trailing {
-            return Ok(None);
+        let shifted_value = self.get(shifted);
+        if !matches!(
+            source.padding_position,
+            NullPadPosition::Trailing | NullPadPosition::Leading
+        ) || shifted_value.padding_position != NullPadPosition::Shifted
+            || !source.shares_null_padding(&shifted_value)
+        {
+            return Ok(false);
         }
-        if let ExprNode::Function { name, args, .. } = self.unaliased(shifted)? {
-            if let [receiver, amount] = args.as_slice() {
-                if name == "shift"
-                    && self.integer_literal(*amount)?.is_some_and(|n| n > 0)
-                    && matches!((self.unaliased(plain)?, self.unaliased(*receiver)?),
-                        (ExprNode::Column(a), ExprNode::Column(b)) if a == b)
-                {
-                    // The unshifted operand masks every row added by padding.
-                    return Ok(Some(source.into_list_value().direct(
-                        Transformation,
-                        name,
-                        false,
-                    )));
-                }
-            }
-        }
-        Ok(None)
+        let (Some(plain), Some(shifted)) =
+            (self.alignment_scope(plain)?, self.alignment_scope(shifted)?)
+        else {
+            return Ok(false);
+        };
+        let mut shifted = SortScope::from(&shifted);
+        let before = shifted.epochs.len();
+        shifted
+            .epochs
+            .retain(|epoch| !matches!(epoch, OrderEpoch::PaddedShift(..)));
+        Ok(before == shifted.epochs.len() + 1 && SortScope::from(&plain) == shifted)
     }
 
     fn padded_pair_conflicts(&self, left: ExprId, right: ExprId) -> Result<bool, LineageError> {
@@ -2861,6 +3009,9 @@ impl<'a> Expressions<'a> {
             || matches!((self.unaliased(left)?, self.unaliased(right)?),
                 (ExprNode::Column(a), ExprNode::Column(b)) if a == b)
         {
+            return Ok(false);
+        }
+        if self.padding_masked_shift(left, right)? || self.padding_masked_shift(right, left)? {
             return Ok(false);
         }
         if a.has_null_padding() && b.has_null_padding() && a.padding_position != b.padding_position
@@ -2887,7 +3038,7 @@ impl<'a> Expressions<'a> {
             | Inferred { expr, .. }
             | Cast { expr, .. }
             | StructField { expr, .. }
-            | Sort { expr }
+            | Sort { expr, .. }
             | Explode { expr, .. } => vec![*expr],
             Agg { args, .. } | Function { args, .. } => args.clone(),
             ConcatList { args, .. } | ConcatArray { args, .. } => args.clone(),
@@ -2994,13 +3145,25 @@ impl<'a> Expressions<'a> {
                 value
             }
             ExprNode::BinaryExpr { left, op, right } => {
-                let mut a = self.get(*left).into_list_value().expose_zero_padding();
-                let mut b = self.get(*right).into_list_value().expose_zero_padding();
+                let mut a = self.get(*left).into_list_value();
+                let mut b = self.get(*right).into_list_value();
+                let preserves_zero = op == "Operator.Multiply"
+                    && self.has_exact_dtype(*left, 0, ExactDtype::Integer)
+                    && self.has_exact_dtype(*right, 0, ExactDtype::Integer)
+                    && (self.is_frame_constant_scalar(*left)?
+                        || self.is_frame_constant_scalar(*right)?
+                        || (self.alignment_scope(*left)?.as_ref().map(SortScope::from)
+                            == self.alignment_scope(*right)?.as_ref().map(SortScope::from)
+                            && !self.padded_pair_conflicts(*left, *right)?));
+                if !preserves_zero {
+                    a = a.expose_zero_padding();
+                    b = b.expose_zero_padding();
+                }
                 if null_propagating_binary(op) {
-                    if let Some(aligned) = self.trailing_shift_pair(*left, *right)? {
-                        b = aligned;
-                    } else if let Some(aligned) = self.trailing_shift_pair(*right, *left)? {
-                        a = aligned;
+                    if self.padding_masked_shift(*left, *right)? {
+                        b = b.discard_null_padding();
+                    } else if self.padding_masked_shift(*right, *left)? {
+                        a = a.discard_null_padding();
                     } else if self.padded_pair_conflicts(*left, *right)? {
                         a = a.promote_null_padding();
                         b = b.promote_null_padding();
@@ -3088,6 +3251,7 @@ impl<'a> Expressions<'a> {
                     "ListFunction.Concat"
                 })
                 .with_list_length(Some(length));
+                value.renew_list_order();
                 // A scalar contributes one element even when it is null.
                 value.fixed_list_len = args.iter().try_fold(0usize, |width, arg| {
                     width.checked_add(if length_args.contains(arg) {
@@ -3169,13 +3333,17 @@ impl<'a> Expressions<'a> {
                         .outer_null_sources()
                         .direct(Transformation, name, false)
                         .with_zero_padding(&source)
+                        .with_control(&source.zero_padding())
                         .with_non_null_outer()
                 }
-                ("BooleanFunction.IsNull", [expr]) => self
-                    .get(*expr)
-                    .outer_null_sources()
-                    .direct(Transformation, name, false)
-                    .with_non_null_outer(),
+                ("BooleanFunction.IsNull", [expr]) => {
+                    let source = self.get(*expr);
+                    source
+                        .outer_null_sources()
+                        .direct(Transformation, name, false)
+                        .with_control(&source.zero_padding())
+                        .with_non_null_outer()
+                }
                 (name, _) if has_distinct_height(name) => {
                     // Sort keys can change the input height without changing the values
                     // within the multiset. Only drop the keys from value provenance.
@@ -3238,7 +3406,26 @@ impl<'a> Expressions<'a> {
                     .get(*expr)
                     .without_null_padding()
                     .observe_nulls()
-                    .transform_struct(name),
+                    .transform_struct(name)
+                    .with_non_null_outer(),
+                ("shift", [expr, amount])
+                    if self.integer_literal(*amount)?.is_some()
+                        && self.get(*expr).has_null_padding() =>
+                {
+                    let mut value = self.get(*expr).into_list_value().expose_zero_padding();
+                    let amount = self.integer_literal(*amount)?.unwrap_or_default();
+                    if amount != 0 {
+                        // Moving leading padding further to the right always
+                        // discards the same suffix of the unpadded values.
+                        if !(amount > 0 && value.padding_position == NullPadPosition::Leading) {
+                            value = value.position_null_padding(NullPadPosition::Shifted);
+                        }
+                        value.outer_non_null = false;
+                        value.outer_nulls = None;
+                    }
+                    let value = value.direct(Transformation, name, false);
+                    self.with_operand_height(value, name, [*expr], true)?
+                }
                 _ => {
                     let preserves_padding = (args.len() == 2
                         && matches!(name.as_str(), "log" | "pow"))
@@ -3274,7 +3461,12 @@ impl<'a> Expressions<'a> {
                     let mut first = args
                         .first()
                         .map(|&id| {
-                            let value = self.get(id).expose_zero_padding();
+                            let value = self.get(id);
+                            let value = if matches!(name.as_str(), "negate" | "abs") {
+                                value
+                            } else {
+                                value.expose_zero_padding()
+                            };
                             if preserves_padding {
                                 value
                             } else {
@@ -3349,6 +3541,9 @@ impl<'a> Expressions<'a> {
                     .direct(Transformation, name, is_masking(name))
                     .with_list_length(length);
                     values.list_order = list_order;
+                    if matches!(operation, Some("Reverse" | "DropNulls")) {
+                        values.renew_list_order();
+                    }
                     if let Some((non_null, sources)) = nulls {
                         values.outer_non_null = non_null;
                         values.outer_nulls = Some(Rc::new(sources));
@@ -3822,7 +4017,9 @@ impl<'a> Expressions<'a> {
                         .filter_map(|&key| self.get(key).row_order.as_deref().cloned()),
                 )
                 .indirect(Window, "window partition order");
-                if !partition_order.is_empty() {
+                if !partition_order.is_empty()
+                    || (one_row_per_group && matches!(self.unaliased(*function)?, ExprNode::Len))
+                {
                     if one_row_per_group
                         && !rolling
                         && !inferred_mapping
@@ -3851,7 +4048,9 @@ impl<'a> Expressions<'a> {
                                 && matches!(self.unaliased(*function)?, ExprNode::Len);
                         }
                     }
-                    value.defer_row_order(partition_order);
+                    if !partition_order.is_empty() {
+                        value.defer_row_order(partition_order);
+                    }
                 }
                 value.inferred |= inferred_mapping;
                 value = value.with_list_length(length.map(|mut length| {
@@ -3860,7 +4059,7 @@ impl<'a> Expressions<'a> {
                 }));
                 value
             }
-            ExprNode::Sort { expr } | ExprNode::SortBy { expr, .. } => {
+            ExprNode::Sort { expr, .. } | ExprNode::SortBy { expr, .. } => {
                 let (name, by, stable) = match self.expression(id)? {
                     ExprNode::SortBy { by, stable, .. } => {
                         ("sort by", by.as_slice(), stable.as_ref())
@@ -3878,14 +4077,22 @@ impl<'a> Expressions<'a> {
                 }
                 let operands = std::iter::once(*expr).chain(height_keys.iter().copied());
                 let height = self.projection_height(operands.clone())?;
+                let position = match self.expression(id)? {
+                    ExprNode::Sort {
+                        nulls_last: Some(nulls_last),
+                        ..
+                    } => NullPadPosition::sorted(*nulls_last),
+                    _ => NullPadPosition::Arbitrary,
+                };
                 let values = self
                     .select_values(*expr, Transformation, name, Provenance::default())
-                    .permute_null_padding();
+                    .expose_zero_padding()
+                    .position_null_padding(position);
                 let mut values = self.with_operand_height(values, name, operands, true)?;
                 let mut rows = None;
                 if !height.is_fixed() || height.has_series_literal {
                     let mut scope = height.operand_rows(&self.row_sources);
-                    let canonical = self.is_canonical_self_sort(self.expression(id)?);
+                    let canonical = self.canonical_self_sort(id, self.expression(id)?);
                     if let Some(receiver) = self.alignment_scope(*expr)? {
                         scope.epochs.extend(receiver.epochs);
                         scope.ordering = receiver.ordering;
@@ -3899,8 +4106,8 @@ impl<'a> Expressions<'a> {
                     let order = if by.is_empty() {
                         // Sorting by value can change alignment even without an explicit key.
                         let key = self.get(*expr).into_list_value();
-                        let key = if canonical {
-                            key.without_row_order()
+                        let key = if canonical.is_some() {
+                            key.without_row_order().without_null_padding()
                         } else {
                             key
                         };
@@ -3920,13 +4127,11 @@ impl<'a> Expressions<'a> {
                         }
                         _ => OrderEpoch::ExprPermutation(self.node, id, self.nonempty_group),
                     };
-                    if canonical {
+                    if let Some(canonical) = canonical {
                         // Equal scalar values have the same representation.
                         // The sorted sequence is independent of the receiver's order.
                         scope.epochs.clear();
-                        scope
-                            .epochs
-                            .insert(OrderEpoch::IndependentSeries, order.clone());
+                        scope.epochs.insert(canonical, order.clone());
                         scope.ordering = order.clone();
                         values.clear_row_order();
                     } else {
@@ -4044,13 +4249,13 @@ impl<'a> Expressions<'a> {
                     self.select_positions(*input, "slice", controls)?
                 }
             }
-            ExprNode::Explode { expr, .. } => {
-                let mut value = self.get(*expr).explode();
-                if let Some(collected) = self.collected_height(*expr) {
-                    value = value.with_element_shape(&collected.element);
-                    value.defer_row_order(collected.order.clone());
+            ExprNode::Explode { expr, options, .. } => {
+                let value = self.get(*expr).explode();
+                if let Some(collected) = self.exploded_collection(*expr, *options) {
+                    collected.exploded_value(value)
+                } else {
+                    value
                 }
-                value
             }
             ExprNode::Opaque {
                 description,
@@ -4170,29 +4375,30 @@ impl<'a> Expressions<'a> {
                 _ => None,
             };
             if let Some(operands) = null_operands {
+                let divisor = match expr {
+                    ExprNode::BinaryExpr { op, left, right }
+                        if matches!(
+                            op.as_str(),
+                            "Operator.Divide" | "Operator.FloorDivide" | "Operator.Modulus"
+                        ) && !self.has_exact_dtype(*left, 0, ExactDtype::Float)
+                            && !self.has_exact_dtype(*right, 0, ExactDtype::Float)
+                            && !self.integer_literal(*right)?.is_some_and(|n| n != 0) =>
+                    {
+                        Some(*right)
+                    }
+                    _ => None,
+                };
                 let nullable: Vec<_> = operands
                     .iter()
                     .copied()
                     .filter(|&arg| !self.get(arg).outer_non_null)
                     .collect();
-                // Combining masks can observe alignment only between nullable operands.
-                let alignment = if nullable.len() > 1 {
-                    self.paired_control(nullable.iter().copied(), false)?
+                let masks: BTreeSet<_> = nullable.iter().copied().chain(divisor).collect();
+                let alignment = if masks.len() > 1 {
+                    self.paired_control(masks, false)?
                 } else {
                     Provenance::default()
                 };
-                let divisor = match expr {
-                    ExprNode::BinaryExpr { op, right, .. }
-                        if matches!(
-                            op.as_str(),
-                            "Operator.Divide" | "Operator.FloorDivide" | "Operator.Modulus"
-                        ) && !self.integer_literal(*right)?.is_some_and(|n| n != 0) =>
-                    {
-                        Some(self.get(*right).output_value())
-                    }
-                    _ => None,
-                };
-                let cannot_nullify = divisor.is_none();
                 let padding = match expr {
                     ExprNode::BinaryExpr { left, right, .. }
                         if self.padded_pair_conflicts(*left, *right)? =>
@@ -4216,10 +4422,10 @@ impl<'a> Expressions<'a> {
                             }
                         })
                         .chain([alignment])
-                        .chain(divisor)
+                        .chain(divisor.map(|arg| self.get(arg).output_value()))
                         .chain(padding),
                 );
-                result.outer_non_null = nullable.is_empty() && cannot_nullify;
+                result.outer_non_null = nullable.is_empty() && divisor.is_none();
                 result.outer_nulls = Some(Rc::new(nulls));
             }
         }
@@ -4326,7 +4532,18 @@ impl<'a> Expressions<'a> {
                         scope.add_epoch(&OrderEpoch::Reversed(domain, Rc::new(base)), &input_order);
                     }
                 } else {
+                    let epoch = if matches!(expr, ExprNode::Function { name, .. } if name == "shift")
+                        && value.has_null_padding()
+                        && value.padding_position == NullPadPosition::Shifted
+                    {
+                        OrderEpoch::PaddedShift(self.node, id, self.nonempty_group)
+                    } else {
+                        epoch
+                    };
                     scope.add_epoch(&epoch, &input_order);
+                }
+                if matches!(expr, ExprNode::Explode { .. }) {
+                    scope.restore_member_order(self.node, &[id.to_string()], value);
                 }
                 self.permutation_rows
                     .insert((id, self.nonempty_group), Rc::new(scope));
@@ -4639,6 +4856,9 @@ fn dtype_is_exact(mut dtype: &str, mut depth: usize, kind: ExactDtype) -> bool {
     }
     if depth != 0 {
         return false;
+    }
+    if kind == ExactDtype::Float {
+        return matches!(dtype, "Float32" | "Float64");
     }
     if matches!(
         dtype,

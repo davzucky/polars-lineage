@@ -350,6 +350,7 @@ fn a_materialized_non_singleton_anchors_a_later_projection() {
             memory(0, &["n"]),
             select(0, &[("n", 1), ("i", 2)]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 1,
                 by: vec![named("i", 3)],
                 schema: schema(&["n", "i"]),
@@ -496,6 +497,7 @@ fn exact_slice_height_is_independent_of_sort_order() {
             memory(0, &["x", "k"]),
             select(0, &[("x", 0), ("k", 1), ("r", 2)]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 1,
                 by: vec![named("k", 1)],
                 schema: schema(&["x", "k", "r"]),
@@ -690,6 +692,7 @@ fn opaque_node_reads_only_the_live_fixed_projection() {
     graph.nodes.insert(
         6,
         PlanNode::Sort {
+            nulls_last: Some(false),
             input: 5,
             by: vec![named("n", 0)],
             schema: schema(&["n", "r", "c"]),
@@ -906,6 +909,7 @@ fn broadcast_scalars_do_not_rank_rows_or_pair_reverse_positions() {
             memory(0, &["x", "w", "n"]),
             select(0, &[("x", 0), ("w", 1), ("c", 3), ("r", 4)]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 1,
                 by: vec![named("w", 1)],
                 schema: schema(&["x", "w", "c", "r"]),
@@ -1201,6 +1205,7 @@ fn zero_width_explode_and_zero_length_slice_ignore_unknown_input_height() {
 #[test]
 fn full_slices_and_mask_counts_drop_only_unobserved_permutations() {
     let sort = |input| PlanNode::Sort {
+        nulls_last: Some(false),
         input,
         by: vec![named("k", 1)],
         schema: schema(&["x", "k", "keep", "r"]),
@@ -1253,6 +1258,7 @@ fn full_slices_and_mask_counts_drop_only_unobserved_permutations() {
     graph.nodes.insert(
         2,
         PlanNode::Sort {
+            nulls_last: Some(false),
             input: 0,
             by: vec![named("k", 1)],
             schema: schema(&["x", "k", "keep"]),
@@ -1432,6 +1438,7 @@ fn sorted_partition_counts_ignore_key_order_after_sorting_by_the_same_key() {
                 schema: schema(&["x", "y", "w", "k", "n", "other"]),
             },
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 2,
                 by: vec![named("k", 4), named("y", 1)],
                 schema: schema(&["x", "y", "w", "k", "n", "other"]),
@@ -1517,6 +1524,7 @@ fn merge_sorted_keys_control_first_but_leave_integer_sum_unchanged() {
         graph.nodes.insert(
             node,
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input,
                 by: vec![named("k", 0)],
                 schema: schema(&["k", "x", "r"]),
@@ -1549,6 +1557,7 @@ fn imploded_struct_members_keep_sort_order_for_first_only() {
         [
             memory(0, &["x", "y", "w"]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 0,
                 by: vec![named("w", 2)],
                 schema: schema(&["x", "y", "w"]),
@@ -1651,7 +1660,11 @@ fn padding_pairs_observe_alignment_and_zero_padding_survives_projection() {
             binary("Plus", 0, 8),
             agg("sum", 9),
             agg("sum", 8),
-            ExprNode::Sort { expr: 0 },
+            ExprNode::Sort {
+                expr: 0,
+                descending: false,
+                nulls_last: Some(false),
+            },
             agg("sum", 12),
             agg("arg_min", 0),
             agg("arg_min", 3),
@@ -1918,7 +1931,7 @@ fn folded_empty_union_arms_supply_no_values() {
 
 #[test]
 fn exploding_two_columns_defers_their_independent_element_orders() {
-    let graph = plan(
+    let mut graph = plan(
         [
             memory(0, &["x", "y", "w"]),
             select(0, &[("x", 4), ("y", 5)]),
@@ -1952,4 +1965,433 @@ fn exploding_two_columns_defers_their_independent_element_orders() {
     let result = analyze(&graph).unwrap();
     assert!(!refs(deps(&result, "sum")).contains(&("dataframe_0", "w")));
     assert!(refs(deps(&result, "paired")).contains(&("dataframe_0", "w")));
+
+    graph.nodes.insert(1, select(0, &[("x", 5), ("y", 5)]));
+    let result = analyze(&graph).unwrap();
+    assert_eq!(
+        refs(deps(&result, "paired")),
+        [("dataframe_0", "*"), ("dataframe_0", "y")]
+    );
+}
+
+#[test]
+fn sorted_padding_and_zero_masks_survive_materialization() {
+    let sort = |nulls_last| ExprNode::Sort {
+        expr: 0,
+        descending: false,
+        nulls_last: Some(nulls_last),
+    };
+    let cast = |expr| ExprNode::Cast {
+        expr,
+        dtype: "Int64".into(),
+        options: Some(0),
+    };
+    let int = |value: &str| ExprNode::Literal {
+        value: value.into(),
+        dtype: "Int64".into(),
+        is_series: false,
+        known_len: None,
+        non_null: true,
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x"]),
+            select(0, &[("x", 0), ("r", 1)]),
+            memory(1, &["keep"]),
+            filter(2, 2, &["keep"]),
+            PlanNode::HConcat {
+                inputs: vec![1, 3],
+                strict: false,
+                schema: schema(&["x", "r", "keep"]),
+            },
+            select(4, &[("x", 0), ("a", 3), ("b", 4), ("s", 7), ("z", 22)]),
+            select(
+                5,
+                &[
+                    ("opposed", 13),
+                    ("arg_max", 14),
+                    ("shifted_pair", 16),
+                    ("shifted_alone", 17),
+                    ("leading_shift", 19),
+                    ("leading_wrong_shift", 21),
+                    ("zero_mask", 28),
+                    ("zero_is_null", 30),
+                    ("negated_zero", 32),
+                    ("absolute_zero", 34),
+                    ("multiplied_zero", 36),
+                    ("nonzero", 38),
+                    ("drop_null_count", 40),
+                ],
+            ),
+        ],
+        [
+            col("x"),
+            series(2),
+            col("keep"),
+            sort(true),
+            sort(false),
+            int("1"),
+            int("-1"),
+            function("shift", vec![0, 5], FunctionHeight::Preserving),
+            col("a"),
+            col("b"),
+            col("s"),
+            col("z"),
+            binary("Plus", 8, 9),
+            agg("sum", 12),
+            agg("arg_max", 8),
+            binary("Plus", 0, 10),
+            agg("sum", 15),
+            agg("sum", 10),
+            function("shift", vec![9, 5], FunctionHeight::Preserving),
+            agg("sum", 18),
+            function("shift", vec![9, 6], FunctionHeight::Preserving),
+            agg("sum", 20),
+            function("fill_null", vec![0, 23], FunctionHeight::Elementwise),
+            int("0"),
+            cast(11),
+            function(
+                "BooleanFunction.IsNotNull",
+                vec![24],
+                FunctionHeight::Elementwise,
+            ),
+            cast(25),
+            int("2"),
+            agg("sum", 26),
+            function(
+                "BooleanFunction.IsNull",
+                vec![24],
+                FunctionHeight::Elementwise,
+            ),
+            agg("sum", 29),
+            function("negate", vec![11], FunctionHeight::Elementwise),
+            agg("sum", 31),
+            function("abs", vec![11], FunctionHeight::Elementwise),
+            agg("sum", 33),
+            binary("Multiply", 11, 27),
+            agg("sum", 35),
+            binary("Plus", 11, 5),
+            agg("sum", 37),
+            function("drop_nulls", vec![0], FunctionHeight::Changing),
+            agg("null_count", 39),
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    for field in [
+        "opposed",
+        "shifted_alone",
+        "leading_wrong_shift",
+        "zero_mask",
+        "zero_is_null",
+        "nonzero",
+    ] {
+        assert!(
+            refs(deps(&result, field)).contains(&("dataframe_1", "keep")),
+            "{field}"
+        );
+    }
+    for field in [
+        "arg_max",
+        "shifted_pair",
+        "leading_shift",
+        "negated_zero",
+        "absolute_zero",
+        "multiplied_zero",
+    ] {
+        assert_eq!(
+            refs(deps(&result, field)),
+            [("dataframe_0", "x")],
+            "{field}"
+        );
+    }
+    assert!(deps(&result, "drop_null_count").is_empty());
+
+    // Older IR did not record where the sort put nulls.
+    graph
+        .exprs
+        .insert(3, serde_json::from_str(r#"{"Sort":{"expr":0}}"#).unwrap());
+    let result = analyze(&graph).unwrap();
+    assert!(refs(deps(&result, "arg_max")).contains(&("dataframe_1", "keep")));
+}
+
+#[test]
+fn grouped_permutations_and_filters_keep_their_distinct_dependencies() {
+    let mut graph = plan(
+        [
+            memory(0, &["g", "x", "w"]),
+            select(0, &[("g", 0), ("x", 1), ("w", 2), ("r", 3)]),
+            PlanNode::GroupBy {
+                input: 1,
+                kind: GroupKind::Keys,
+                maintain_order: true,
+                keys: vec![named("g", 0)],
+                aggs: vec![named("v", 11)],
+                schema: vec![
+                    schema(&["g"]).remove(0),
+                    FieldSchema {
+                        name: "v".into(),
+                        dtype: "List(Int64)".into(),
+                        children: vec![],
+                    },
+                ],
+            },
+            explode(2, "v", (false, true), &["g", "v"]),
+            PlanNode::MapFunction {
+                input: 3,
+                function: MapFunctionKind::RowIndex {
+                    name: "i".into(),
+                    offset: 0,
+                },
+                schema: schema(&["g", "v", "i"]),
+            },
+            select(
+                4,
+                &[("len", 17), ("sum", 18), ("count", 19), ("indexed", 21)],
+            ),
+        ],
+        [
+            col("g"),
+            col("x"),
+            col("w"),
+            series(3),
+            literal(),
+            col("v"),
+            ExprNode::SortBy {
+                expr: 1,
+                by: vec![2],
+                stable: None,
+            },
+            function("shift", vec![1, 4], FunctionHeight::Preserving),
+            binary("Gt", 1, 4),
+            ExprNode::Filter { input: 1, by: 8 },
+            ExprNode::Filter { input: 1, by: 23 },
+            agg("implode", 1),
+            agg("implode", 6),
+            agg("implode", 7),
+            agg("implode", 9),
+            agg("implode", 10),
+            col("i"),
+            ExprNode::Len,
+            agg("sum", 5),
+            agg("count", 5),
+            binary("Multiply", 16, 5),
+            agg("sum", 20),
+            agg("mean", 1),
+            binary("Gt", 1, 22),
+        ],
+    );
+    for (agg, options, height_deps, value_observes_group) in [
+        (11, (false, true), vec![], false),
+        (12, (false, true), vec![], false),
+        (13, (false, true), vec![], true),
+        (14, (false, true), vec![("dataframe_0", "x")], false),
+        (
+            14,
+            (true, true),
+            vec![
+                ("dataframe_0", "*"),
+                ("dataframe_0", "g"),
+                ("dataframe_0", "x"),
+            ],
+            true,
+        ),
+        (
+            15,
+            (false, true),
+            vec![
+                ("dataframe_0", "*"),
+                ("dataframe_0", "g"),
+                ("dataframe_0", "x"),
+            ],
+            true,
+        ),
+    ] {
+        let Some(PlanNode::GroupBy { aggs, .. }) = graph.nodes.get_mut(&2) else {
+            unreachable!()
+        };
+        aggs[0].expr = agg;
+        graph.nodes.insert(3, explode(2, "v", options, &["g", "v"]));
+        let result = analyze(&graph).unwrap();
+        assert_eq!(refs(deps(&result, "len")), height_deps, "{agg} {options:?}");
+        for name in ["sum", "count"] {
+            let actual = refs(deps(&result, name));
+            assert!(actual.contains(&("dataframe_0", "x")), "{agg} {name}");
+            assert_eq!(
+                actual.contains(&("dataframe_0", "g")),
+                value_observes_group,
+                "{agg} {name}"
+            );
+            if agg == 11 || agg == 12 {
+                assert_eq!(actual, [("dataframe_0", "x")]);
+            }
+        }
+        assert!(refs(deps(&result, "indexed")).contains(&("dataframe_0", "g")));
+    }
+}
+
+#[test]
+fn integer_zero_masks_are_aligned_with_nullable_numerators() {
+    let exprs = [
+        col("x"),
+        col("y"),
+        col("w"),
+        ExprNode::SortBy {
+            expr: 0,
+            by: vec![2],
+            stable: None,
+        },
+        function(
+            "BooleanFunction.IsNotNull",
+            vec![1],
+            FunctionHeight::Elementwise,
+        ),
+        ExprNode::Cast {
+            expr: 4,
+            dtype: "Int64".into(),
+            options: Some(0),
+        },
+        ExprNode::Cast {
+            expr: 4,
+            dtype: "Float32".into(),
+            options: Some(0),
+        },
+        binary("Divide", 3, 5),
+        binary("FloorDivide", 3, 5),
+        binary("Modulus", 3, 5),
+        binary("FloorDivide", 3, 6),
+        binary("Modulus", 3, 6),
+        agg("null_count", 7),
+        agg("null_count", 8),
+        agg("null_count", 9),
+        agg("null_count", 10),
+        agg("null_count", 11),
+    ];
+    let graph = plan(
+        [
+            memory(0, &["x", "y", "w"]),
+            select(
+                0,
+                &[
+                    ("div", 12),
+                    ("floor", 13),
+                    ("mod", 14),
+                    ("float_floor", 15),
+                    ("float_mod", 16),
+                ],
+            ),
+        ],
+        exprs,
+    );
+    let result = analyze(&graph).unwrap();
+    for field in ["div", "floor", "mod"] {
+        assert_eq!(
+            refs(deps(&result, field)),
+            [
+                ("dataframe_0", "w"),
+                ("dataframe_0", "x"),
+                ("dataframe_0", "y")
+            ]
+        );
+    }
+    for field in ["float_floor", "float_mod"] {
+        assert_eq!(refs(deps(&result, field)), [("dataframe_0", "x")]);
+    }
+}
+
+#[test]
+fn exploded_struct_fields_keep_their_member_permutations() {
+    let field = |name: &str| ExprNode::StructField {
+        expr: 6,
+        name: name.into(),
+    };
+    let structure = FieldSchema {
+        name: "s".into(),
+        dtype: "Struct".into(),
+        children: schema(&["x", "y"]),
+    };
+    let graph = plan(
+        [
+            memory(0, &["x", "y", "w"]),
+            select(0, &[("s", 5)]),
+            PlanNode::MapFunction {
+                input: 1,
+                function: MapFunctionKind::Explode {
+                    columns: vec!["s".into()],
+                    preserves_rows: true,
+                    options: Some((true, true)),
+                },
+                schema: vec![structure],
+            },
+            select(2, &[("sum", 9), ("paired", 11)]),
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("w"),
+            ExprNode::SortBy {
+                expr: 1,
+                by: vec![2],
+                stable: None,
+            },
+            ExprNode::Struct {
+                fields: vec![named("x", 0), named("y", 3)],
+            },
+            ExprNode::ConcatList {
+                args: vec![4, 4],
+                length_args: vec![],
+            },
+            col("s"),
+            field("x"),
+            field("y"),
+            agg("sum", 7),
+            binary("Multiply", 7, 8),
+            agg("sum", 10),
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    assert_eq!(refs(deps(&result, "sum")), [("dataframe_0", "x")]);
+    assert_eq!(
+        refs(deps(&result, "paired")),
+        [
+            ("dataframe_0", "w"),
+            ("dataframe_0", "x"),
+            ("dataframe_0", "y")
+        ]
+    );
+}
+
+#[test]
+fn sorting_on_plain_partition_key_does_not_use_a_tie_breaker_for_count() {
+    let mut graph = plan(
+        [
+            memory(0, &["g", "b"]),
+            select(0, &[("g", 0), ("b", 1), ("n", 3)]),
+            PlanNode::Sort {
+                input: 1,
+                by: vec![named("g", 0), named("b", 1)],
+                nulls_last: Some(false),
+                schema: schema(&["g", "b", "n"]),
+            },
+            select(2, &[("first", 5)]),
+        ],
+        [
+            col("g"),
+            col("b"),
+            ExprNode::Len,
+            window(2, vec![0]),
+            col("n"),
+            agg("first", 4),
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    assert_eq!(
+        refs(deps(&result, "first")),
+        [("dataframe_0", "*"), ("dataframe_0", "g")]
+    );
+    let Some(PlanNode::Sort { by, .. }) = graph.nodes.get_mut(&2) else {
+        unreachable!()
+    };
+    by.reverse();
+    let result = analyze(&graph).unwrap();
+    assert!(refs(deps(&result, "first")).contains(&("dataframe_0", "b")));
 }

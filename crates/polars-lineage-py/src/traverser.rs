@@ -457,6 +457,7 @@ impl<'py> Walker<'_, 'py> {
                         let by = keys.into_iter().map(|key| self.column(key)).collect();
                         PlanNode::Sort {
                             input: merged,
+                            nulls_last: None,
                             by,
                             schema,
                         }
@@ -477,6 +478,8 @@ impl<'py> Walker<'_, 'py> {
                 PlanNode::Sort {
                     input: attr(node, "input")?,
                     by: self.named_exprs(&by, &self.input_schema(&inputs))?,
+                    nulls_last: opt_attr::<(bool, Vec<bool>, Vec<bool>)>(node, "sort_options")?
+                        .and_then(|(_, flags, _)| flags.first().copied()),
                     schema,
                 }
             }

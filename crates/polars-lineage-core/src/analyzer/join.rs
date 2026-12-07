@@ -7,7 +7,7 @@ use crate::model::TransformationSubtype::Join;
 use crate::LineageError;
 
 use super::provenance::{Columns, Provenance};
-use super::{Analyzer, NodeLineage, OrderEpoch, RowSources};
+use super::{is_provably_empty, Analyzer, NodeLineage, OrderEpoch, RowSources};
 
 impl Analyzer<'_> {
     pub(super) fn join(
@@ -512,6 +512,32 @@ impl Analyzer<'_> {
         if let Some(predicate) = predicate.as_ref().filter(|_| cartesian) {
             // Polars can fold a filter into a cross join.
             self.filter_rows(id, &mut value, predicate, Join, "join predicate")?;
+        }
+        let empty_left = is_provably_empty(&left);
+        let empty_right = is_provably_empty(&right);
+        let known_height = match join_type {
+            JoinKind::Inner | JoinKind::Semi | JoinKind::Cross | JoinKind::IeJoin
+                if empty_left || empty_right =>
+            {
+                Some((Some(0), Provenance::default()))
+            }
+            JoinKind::Left | JoinKind::Anti | JoinKind::AsOf if empty_left => {
+                Some((Some(0), Provenance::default()))
+            }
+            JoinKind::Right if empty_right => Some((Some(0), Provenance::default())),
+            JoinKind::Left | JoinKind::Anti | JoinKind::Full
+                if empty_right && predicate.is_none() =>
+            {
+                Some((left.exact_height, left.rows.height()))
+            }
+            JoinKind::Right | JoinKind::Full if empty_left && predicate.is_none() => {
+                Some((right.exact_height, right.rows.height()))
+            }
+            _ => None,
+        };
+        if let Some((exact, height)) = known_height {
+            value.exact_height = exact;
+            value.rows.set_height(height, Provenance::default());
         }
         if value.exact_height.is_some() {
             value.rows.clear_height();

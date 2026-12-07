@@ -98,8 +98,7 @@ pub(super) fn map_columns(
                                     Rc::make_mut(scope).add_epoch(
                                         &OrderEpoch::StructMember(
                                             id,
-                                            unnested_name.clone(),
-                                            child.name.clone(),
+                                            vec![unnested_name.clone(), child.name.clone()],
                                         ),
                                         order,
                                     );

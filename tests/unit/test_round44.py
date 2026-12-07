@@ -101,7 +101,7 @@ def test_group_explode_counts_and_membership(flip: bool, validate_event: Any) ->
     grouped = frame.group_by(g, maintain_order=True).agg(x)
     for flat, values in [(grouped.explode("x"), x), (grouped, x.explode())]:
         check(flat.select(out=values.sum()), [30], {"A.x"}, validate_event)
-        check(flat.select(out=values.count()), [2], {"A.*", "A.x"}, validate_event)
+        check(flat.select(out=values.count()), [2], {"A.x"}, validate_event)
         check(flat.select(out=values.first()), [10], {"A.g", "A.x"}, validate_event, absent=set())
     for groups in [grouped.filter(g == 0), grouped.sort(g).head(1)]:
         for query in [

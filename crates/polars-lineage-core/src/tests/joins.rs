@@ -423,6 +423,7 @@ fn semi_and_anti_join_height_ignores_right_branch_order() {
                 memory(1, &["z"]),
                 memory(2, &["y", "k"]),
                 PlanNode::Sort {
+                    nulls_last: Some(false),
                     input: 2,
                     by: vec![named("k", 0)],
                     schema: schema(&["y", "k"]),
@@ -635,6 +636,7 @@ fn cartesian_join_preserves_alignment_and_filtered_column_rows() {
 #[test]
 fn ordered_join_drives_positions_on_cross_and_validated_joins() {
     let sort = |input, fields: &[&str]| PlanNode::Sort {
+        nulls_last: Some(false),
         input,
         by: vec![named("k", 0)],
         schema: schema(fields),
@@ -867,6 +869,7 @@ fn validated_left_join_order_tracks_the_right_side_only_when_observed() {
                 schema: schema(&["id", "keep", "rk"]),
             },
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 2,
                 by: vec![named("rk", 2)],
                 schema: schema(&["id", "keep", "rk"]),
@@ -955,11 +958,13 @@ fn single_side_cartesian_filter_preserves_each_side_order() {
             memory(0, &["x", "y", "lk"]),
             memory(1, &["z", "rk"]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 0,
                 by: vec![named("lk", 0)],
                 schema: schema(&["x", "y", "lk"]),
             },
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 1,
                 by: vec![named("rk", 1)],
                 schema: schema(&["z", "rk"]),
@@ -1403,6 +1408,7 @@ fn validated_left_join_carries_composite_key_sequence_only_into_observed_order()
             memory(1, &["a", "b", "z", "j"]),
             memory(2, &["p"]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 0,
                 by: vec![named("k", 2)],
                 schema: schema(&["a", "b", "k"]),
@@ -1523,6 +1529,7 @@ fn freshly_sorted_expression_observes_ordered_join_positions() {
             memory(0, &["id", "x", "y"]),
             memory(1, &["id", "w"]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 1,
                 by: vec![named("w", 1)],
                 schema: schema(&["id", "w"]),
@@ -1539,7 +1546,11 @@ fn freshly_sorted_expression_observes_ordered_join_positions() {
             col("w"),
             col("x"),
             col("y"),
-            ExprNode::Sort { expr: 2 },
+            ExprNode::Sort {
+                expr: 2,
+                descending: false,
+                nulls_last: Some(false),
+            },
             ExprNode::BinaryExpr {
                 left: 4,
                 op: "Operator.Multiply".into(),
@@ -1572,5 +1583,62 @@ fn freshly_sorted_expression_observes_ordered_join_positions() {
             observes_right_sort,
             "{order:?}",
         );
+    }
+}
+
+#[test]
+fn proved_empty_join_arms_determine_output_height() {
+    for (kind, when_left_empty, when_right_empty) in [
+        (JoinKind::Inner, None, None),
+        (JoinKind::Semi, None, None),
+        (JoinKind::Anti, None, Some("dataframe_0")),
+        (JoinKind::Left, None, Some("dataframe_0")),
+        (JoinKind::Right, Some("dataframe_1"), None),
+        (JoinKind::Full, Some("dataframe_1"), Some("dataframe_0")),
+        (JoinKind::Cross, None, None),
+        (JoinKind::AsOf, None, Some("dataframe_0")),
+        (JoinKind::IeJoin, None, None),
+    ] {
+        for (empty_side, retained) in [(0, when_left_empty), (1, when_right_empty)] {
+            let fields = match kind {
+                JoinKind::Semi | JoinKind::Anti => vec!["id", "x"],
+                JoinKind::Cross => vec!["id", "x", "id_r", "y"],
+                _ => vec!["id", "x", "y"],
+            };
+            let mut graph = plan(
+                [
+                    memory(0, &["id", "x"]),
+                    memory(1, &["id", "y"]),
+                    join(
+                        kind.clone(),
+                        (kind != JoinKind::Cross).then_some(true),
+                        &fields,
+                    ),
+                    PlanNode::Select {
+                        input: 2,
+                        exprs: vec![named("len", 1)],
+                        schema: schema(&["len"]),
+                    },
+                ],
+                [col("id"), ExprNode::Len],
+            );
+            let original_schema = graph.nodes[&empty_side].schema().to_vec();
+            graph.nodes.insert(
+                empty_side,
+                PlanNode::EmptySliceScan {
+                    scan_id: empty_side,
+                    schema: original_schema,
+                },
+            );
+            let result = analyze(&graph).unwrap();
+            assert_eq!(
+                refs(deps(&result, "len")),
+                retained
+                    .into_iter()
+                    .map(|name| (name, "*"))
+                    .collect::<Vec<_>>(),
+                "{kind:?} {empty_side}"
+            );
+        }
     }
 }

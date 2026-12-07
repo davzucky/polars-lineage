@@ -280,7 +280,15 @@ fn expression_filter_controls_stay_indirect_after_a_cast() {
 #[test]
 fn sort_sortby_gather_slice_and_explode_separate_values_from_controls() {
     for (expr, expected, indirect) in [
-        (ExprNode::Sort { expr: 0 }, "sort", None),
+        (
+            ExprNode::Sort {
+                expr: 0,
+                descending: false,
+                nulls_last: Some(false),
+            },
+            "sort",
+            None,
+        ),
         (
             ExprNode::SortBy {
                 expr: 0,
@@ -571,7 +579,14 @@ fn concat_list_null_checks_ignore_length_and_explode_retains_it() {
 #[test]
 fn ordered_distinct_window_height_depends_on_the_operand_multiset() {
     for (operand, needs_order) in [
-        (ExprNode::Sort { expr: 0 }, false),
+        (
+            ExprNode::Sort {
+                expr: 0,
+                descending: false,
+                nulls_last: Some(false),
+            },
+            false,
+        ),
         (
             ExprNode::SortBy {
                 expr: 0,
@@ -1612,6 +1627,7 @@ fn exploded_window_order_key_carries_horizontal_branch_order() {
             memory(0, &["x", "g"]),
             memory(1, &["w", "s"]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 1,
                 by: vec![named("s", 0)],
                 schema: schema(&["w", "s"]),
@@ -1867,11 +1883,13 @@ fn recovered_list_reverse_keeps_selected_outer_null_dependencies() {
             memory(0, &["xs", "k", "g"]),
             memory(1, &["w", "s"]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 0,
                 by: vec![named("k", 1)],
                 schema: schema(&["xs", "k", "g"]),
             },
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 1,
                 by: vec![named("s", 3)],
                 schema: schema(&["w", "s"]),
@@ -2247,6 +2265,7 @@ fn exploded_windows_with_different_partitions_observe_frame_order_when_paired() 
         [
             memory(0, &["x", "y", "k"]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 0,
                 by: vec![named("k", 2)],
                 schema: schema(&["x", "y", "k"]),
@@ -2423,6 +2442,7 @@ fn ordered_scalar_exploded_windows_observe_group_order() {
         [
             memory(0, &["x", "y", "g", "w", "k", "other_g"]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 0,
                 by: vec![named("k", 4)],
                 schema: schema(&["x", "y", "g", "w", "k", "other_g"]),
@@ -2674,6 +2694,7 @@ fn exploded_windows_compare_key_epochs_and_body_permutations() {
     graph.nodes.insert(
         1,
         PlanNode::Sort {
+            nulls_last: Some(false),
             input: 0,
             by: vec![named("s", 4)],
             schema: schema(&["x", "y", "g", "w", "s", "k"]),
@@ -3076,6 +3097,7 @@ fn float_literal_reductions_do_not_observe_frame_sort() {
         [
             memory(0, &["x", "w"]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 0,
                 by: vec![named("w", 0)],
                 schema: schema(&["x", "w"]),
@@ -3155,6 +3177,7 @@ fn ordered_window_scalar_body_tracks_its_actual_operand_order() {
                 memory(0, &["x", "g"]),
                 memory(1, &["w", "s"]),
                 PlanNode::Sort {
+                    nulls_last: Some(false),
                     input: 1,
                     by: vec![named("s", 3)],
                     schema: schema(&["w", "s"]),
@@ -3175,7 +3198,11 @@ fn ordered_window_scalar_body_tracks_its_actual_operand_order() {
                 col("g"),
                 col("w"),
                 col("s"),
-                ExprNode::Sort { expr: 0 },
+                ExprNode::Sort {
+                    expr: 0,
+                    descending: false,
+                    nulls_last: Some(false),
+                },
                 ExprNode::BinaryExpr {
                     left: 4,
                     op: "Operator.Multiply".into(),
@@ -3344,7 +3371,11 @@ fn joined_window_list_positions_follow_changing_height_and_exact_sorts() {
             col("b"),
             col("c"),
             if body == "sort" {
-                ExprNode::Sort { expr: 0 }
+                ExprNode::Sort {
+                    expr: 0,
+                    descending: false,
+                    nulls_last: Some(false),
+                }
             } else {
                 ExprNode::Function {
                     name: body.into(),
@@ -3403,7 +3434,11 @@ fn joined_window_sort_canonicalizes_distinct_values_only_for_exact_scalars() {
                     height: FunctionHeight::Changing,
                     options: None,
                 },
-                ExprNode::Sort { expr: 4 },
+                ExprNode::Sort {
+                    expr: 4,
+                    descending: false,
+                    nulls_last: Some(false),
+                },
                 ExprNode::Window {
                     function: 5,
                     partition_by: vec![1],
@@ -3834,7 +3869,11 @@ fn positional_window_after_sort_observes_order_for_ties_and_row_mapping() {
                 }),
             }
         } else {
-            ExprNode::Sort { expr: 0 }
+            ExprNode::Sort {
+                expr: 0,
+                descending: false,
+                nulls_last: Some(false),
+            }
         };
         let result = analyze(&plan(
             [
@@ -4118,7 +4157,11 @@ fn exact_sort_preserves_order_dependencies_that_change_values() {
             },
             literal(),
             body,
-            ExprNode::Sort { expr: 5 },
+            ExprNode::Sort {
+                expr: 5,
+                descending: false,
+                nulls_last: Some(false),
+            },
             ExprNode::Window {
                 function: 6,
                 partition_by: vec![1],
@@ -4347,6 +4390,7 @@ fn materialized_reverse_respects_row_and_partition_boundaries() {
         [
             memory(0, &["x", "y", "w", "g", "keep"]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 0,
                 by: vec![named("w", 2)],
                 schema: columns,
@@ -4760,6 +4804,7 @@ fn nonlocal_series_keep_alignment_through_projections() {
         [
             memory(0, &["x", "g", "w"]),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 0,
                 by: vec![named("w", 2)],
                 schema: schema(&["x", "g", "w"]),
@@ -4793,7 +4838,11 @@ fn nonlocal_series_keep_alignment_through_projections() {
                 height: FunctionHeight::Generating,
                 options: Some("1".into()),
             },
-            ExprNode::Sort { expr: 0 },
+            ExprNode::Sort {
+                expr: 0,
+                descending: false,
+                nulls_last: Some(false),
+            },
             function("reverse", vec![0], FunctionHeight::Preserving),
             function("cum_sum", vec![0], FunctionHeight::Preserving),
             sum(0),
@@ -4912,6 +4961,7 @@ fn scattered_windows_and_series_selections_preserve_pairing_dependencies() {
         [
             memory(0, &columns),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 0,
                 by: vec![named("w", 4)],
                 schema: schema(&columns),
@@ -4957,8 +5007,16 @@ fn scattered_windows_and_series_selections_preserve_pairing_dependencies() {
             window(9, 2),
             preserving("reverse", 1),
             window(18, 2),
-            ExprNode::Sort { expr: 0 },
-            ExprNode::Sort { expr: 1 },
+            ExprNode::Sort {
+                expr: 0,
+                descending: false,
+                nulls_last: Some(false),
+            },
+            ExprNode::Sort {
+                expr: 1,
+                descending: false,
+                nulls_last: Some(false),
+            },
             window(20, 2),
             window(21, 2),
             window(21, 3),
@@ -5055,6 +5113,7 @@ fn positional_group_reductions_track_partition_membership() {
         [
             memory(0, &columns),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 0,
                 by: vec![named("w", 1)],
                 schema: schema(&columns),
@@ -5214,6 +5273,7 @@ fn frame_sorts_preserve_existing_pairs_and_create_new_positions() {
         [
             memory(0, &cols),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 0,
                 by: vec![named("k", 2)],
                 schema: schema(&cols),
@@ -5224,6 +5284,7 @@ fn frame_sorts_preserve_existing_pairs_and_create_new_positions() {
                 schema: extended.clone(),
             },
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 2,
                 by: vec![named("w", 3)],
                 schema: extended,
@@ -5239,7 +5300,11 @@ fn frame_sorts_preserve_existing_pairs_and_create_new_positions() {
             col("y"),
             col("k"),
             col("w"),
-            ExprNode::Sort { expr: 0 },
+            ExprNode::Sort {
+                expr: 0,
+                descending: false,
+                nulls_last: Some(false),
+            },
             col("s"),
             ExprNode::Len,
             ExprNode::Function {
@@ -5308,6 +5373,7 @@ fn window_mapping_preserves_or_observes_body_permutations() {
         [
             memory(0, &cols),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 0,
                 by: vec![named("w", 3)],
                 schema: schema(&cols),
@@ -5332,8 +5398,16 @@ fn window_mapping_preserves_or_observes_body_permutations() {
             sort_by(1),
             window(4, 2, false, false, false),
             window(5, 2, false, false, false),
-            ExprNode::Sort { expr: 0 },
-            ExprNode::Sort { expr: 1 },
+            ExprNode::Sort {
+                expr: 0,
+                descending: false,
+                nulls_last: Some(false),
+            },
+            ExprNode::Sort {
+                expr: 1,
+                descending: false,
+                nulls_last: Some(false),
+            },
             literal(),
             ExprNode::BinaryExpr {
                 left: 8,
@@ -5535,6 +5609,7 @@ fn group_reductions_only_observe_order_that_pairs_payloads_with_keys() {
         [
             memory(0, &cols),
             PlanNode::Sort {
+                nulls_last: Some(false),
                 input: 0,
                 by: vec![named("w", 2)],
                 schema: schema(&cols),
@@ -5561,7 +5636,11 @@ fn group_reductions_only_observe_order_that_pairs_payloads_with_keys() {
             col("key"),
             sort_by_w(0),
             sort_by_w(1),
-            ExprNode::Sort { expr: 0 },
+            ExprNode::Sort {
+                expr: 0,
+                descending: false,
+                nulls_last: Some(false),
+            },
             agg("sum", 3),
             literal(),
             ExprNode::Len,
