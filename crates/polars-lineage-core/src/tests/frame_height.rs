@@ -3097,13 +3097,13 @@ fn filters_and_window_partitions_select_shift_null_positions() {
     use FunctionHeight::{Elementwise, Preserving};
     let graph = plan(
         [
-            memory(0, &["x", "keep", "g"]),
+            memory(0, &["x", "keep", "g", "y"]),
             PlanNode::HStack {
                 input: 0,
-                exprs: vec![named("v", 4)],
-                schema: schema(&["x", "keep", "g", "v"]),
+                exprs: vec![named("v", 17)],
+                schema: schema(&["x", "keep", "g", "y", "v"]),
             },
-            filter(1, 5, &["x", "keep", "g", "v"]),
+            filter(1, 5, &["x", "keep", "g", "y", "v"]),
             select(2, &[("count", 7), ("null_count", 8)]),
             select(
                 0,
@@ -3125,12 +3125,22 @@ fn filters_and_window_partitions_select_shift_null_positions() {
             agg("count", 6),
             agg("null_count", 6),
             col("g"),
-            window(4, vec![9]),
+            ExprNode::Window {
+                function: 4,
+                partition_by: vec![9],
+                order_by: vec![16],
+                order_options: None,
+                explode_mapping: false,
+                join_mapping: false,
+                rolling: false,
+            },
             window(4, vec![1]),
             literal(),
             agg("count", 10),
             agg("count", 11),
             agg("null_count", 10),
+            col("y"),
+            function("reverse", vec![4], Preserving),
         ],
     );
     let window = analyze(&graph).unwrap();
@@ -3155,15 +3165,26 @@ fn union_counts_separate_null_and_non_null_membership() {
     let output = analyze(&plan(
         [
             memory(0, &["x"]),
-            select(0, &[("j", 1)]),
+            select(0, &[("j", 1), ("keep", 7)]),
             memory(2, &["x", "keep"]),
             filter(2, 3, &["x", "keep"]),
-            select(3, &[("j", 2)]),
+            select(3, &[("j", 2), ("keep", 3)]),
             PlanNode::Union {
                 inputs: vec![1, 4],
-                schema: schema(&["j"]),
+                schema: schema(&["j", "keep"]),
             },
-            select(5, &[("nulls", 5), ("non_nulls", 6)]),
+            select(
+                5,
+                &[
+                    ("nulls", 9),
+                    ("non_nulls", 10),
+                    ("plain_nulls", 5),
+                    ("plain_count", 6),
+                    ("shift", 13),
+                    ("plain_sort", 15),
+                    ("filtered_sort", 17),
+                ],
+            ),
         ],
         [
             col("x"),
@@ -3181,14 +3202,45 @@ fn union_counts_separate_null_and_non_null_membership() {
             col("j"),
             agg("null_count", 4),
             agg("count", 4),
+            literal(),
+            ExprNode::Cast {
+                expr: 4,
+                dtype: "Int128".into(),
+                options: Some(0),
+            },
+            agg("null_count", 8),
+            agg("count", 8),
+            ExprNode::Filter { input: 3, by: 3 },
+            function("shift", vec![4, 7], FunctionHeight::Preserving),
+            agg("count", 12),
+            ExprNode::SortBy {
+                expr: 4,
+                by: vec![3],
+                stable: None,
+            },
+            agg("count", 14),
+            ExprNode::SortBy {
+                expr: 4,
+                by: vec![11],
+                stable: None,
+            },
+            agg("count", 16),
         ],
     ))
     .unwrap();
-    assert_eq!(refs(deps(&output, "nulls")), [("dataframe_0", "*")]);
-    assert_eq!(
-        refs(deps(&output, "non_nulls")),
-        [("dataframe_2", "*"), ("dataframe_2", "keep")]
-    );
+    for field in ["nulls", "plain_nulls"] {
+        assert_eq!(refs(deps(&output, field)), [("dataframe_0", "*")]);
+    }
+    for field in ["non_nulls", "plain_count", "shift", "plain_sort"] {
+        assert_eq!(
+            refs(deps(&output, field)),
+            [("dataframe_2", "*"), ("dataframe_2", "keep")],
+            "{field}"
+        );
+    }
+    let filtered = refs(deps(&output, "filtered_sort"));
+    assert!(filtered.contains(&("dataframe_2", "keep")));
+    assert!(filtered.contains(&("dataframe_0", "*")));
 }
 
 #[test]
@@ -3226,6 +3278,8 @@ fn preserving_trailing_padding_requires_the_original_null_mask() {
                     ("coalesce", 15),
                     ("fill", 16),
                     ("same", 18),
+                    ("coalesce_prefix", 20),
+                    ("chained", 23),
                 ],
             ),
         ],
@@ -3274,10 +3328,23 @@ fn preserving_trailing_padding_requires_the_original_null_mask() {
                 falsy: 3,
             },
             agg("count", 17),
+            function("coalesce", vec![10, 3, 10], Elementwise),
+            agg("count", 19),
+            binary("Plus", 3, 1),
+            binary("Multiply", 21, 1),
+            agg("arg_max", 22),
         ],
     ))
     .unwrap();
-    for field in ["min", "back", "coalesce", "fill", "same"] {
+    for field in [
+        "min",
+        "back",
+        "coalesce",
+        "fill",
+        "same",
+        "coalesce_prefix",
+        "chained",
+    ] {
         assert!(deps(&result, field).is_empty(), "{field}");
     }
     assert_eq!(
@@ -3356,7 +3423,18 @@ fn distinct_flag_reductions_ignore_order_only_for_the_complete_multiset_or_match
             },
             filter(2, 2, &["x", "y", "keep", "v"]),
             select(3, &[("subset", 6)]),
-            select(2, &[("sum", 6), ("first", 7), ("last", 8)]),
+            select(
+                2,
+                &[
+                    ("sum", 6),
+                    ("first", 7),
+                    ("last", 8),
+                    ("projected_first", 9),
+                    ("mean", 10),
+                    ("min", 11),
+                    ("max", 12),
+                ],
+            ),
         ],
         [
             col("x"),
@@ -3376,6 +3454,10 @@ fn distinct_flag_reductions_ignore_order_only_for_the_complete_multiset_or_match
             agg("sum", 5),
             agg("first", 3),
             agg("last", 3),
+            agg("first", 5),
+            agg("mean", 5),
+            agg("min", 5),
+            agg("max", 5),
         ],
     );
     let output = analyze(&graph).unwrap();
@@ -3385,6 +3467,23 @@ fn distinct_flag_reductions_ignore_order_only_for_the_complete_multiset_or_match
         refs(deps(&output, "last")),
         [("dataframe_0", "x"), ("dataframe_0", "y")]
     );
+    assert_eq!(
+        refs(deps(&output, "projected_first")),
+        [("dataframe_0", "*")]
+    );
+    for field in ["mean", "min", "max"] {
+        assert_eq!(refs(deps(&output, field)), [("dataframe_0", "x")]);
+    }
+    let history = &deps(&output, "sum")[0].transformations;
+    for step in [
+        "BooleanFunction.IsFirstDistinct",
+        "cast to Int64",
+        "sum of distinct flags",
+    ] {
+        assert!(history
+            .iter()
+            .any(|transformation| transformation.description == step));
+    }
     let subset = analyze(&PlanGraph { root: 4, ..graph }).unwrap();
     let subset = refs(deps(&subset, "subset"));
     assert!(subset.contains(&("dataframe_0", "y")));
@@ -3398,7 +3497,13 @@ fn non_null_float_arithmetic_can_make_nan_without_making_nulls() {
             memory(0, &["x"]),
             select(
                 0,
-                &[("float_mod", 7), ("float_floor", 8), ("integer_mod", 10)],
+                &[
+                    ("float_mod", 7),
+                    ("float_floor", 8),
+                    ("integer_mod", 10),
+                    ("ratio_mod", 15),
+                    ("integer_floor", 17),
+                ],
             ),
         ],
         [
@@ -3427,10 +3532,202 @@ fn non_null_float_arithmetic_can_make_nan_without_making_nulls() {
             agg("null_count", 6),
             binary("Modulus", 1, 1),
             agg("null_count", 9),
+            ExprNode::Cast {
+                expr: 1,
+                dtype: "Int64".into(),
+                options: Some(0),
+            },
+            binary("TrueDivide", 11, 11),
+            binary("Modulus", 12, 12),
+            binary("Modulus", 11, 11),
+            agg("null_count", 13),
+            binary("FloorDivide", 11, 11),
+            agg("null_count", 16),
         ],
     ))
     .unwrap();
     assert!(deps(&result, "float_mod").is_empty());
     assert!(deps(&result, "float_floor").is_empty());
+    assert!(deps(&result, "ratio_mod").is_empty());
     assert!(refs(deps(&result, "integer_mod")).contains(&("dataframe_0", "x")));
+    assert!(refs(deps(&result, "integer_floor")).contains(&("dataframe_0", "x")));
+}
+
+#[test]
+fn null_rejecting_filters_drop_padding_but_null_accepting_filters_keep_it() {
+    use FunctionHeight::{Elementwise, Generating};
+    let null = ExprNode::Literal {
+        value: "None".into(),
+        dtype: "Boolean".into(),
+        is_series: false,
+        known_len: None,
+        non_null: false,
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x"]),
+            select(0, &[("r", 2)]),
+            memory(2, &["keep"]),
+            filter(2, 3, &["keep"]),
+            PlanNode::HConcat {
+                inputs: vec![1, 3],
+                strict: false,
+                schema: schema(&["r", "keep"]),
+            },
+            filter(4, 5, &["r", "keep"]),
+            select(5, &[("len", 6), ("count", 7), ("nulls", 8)]),
+        ],
+        [
+            ExprNode::Literal {
+                value: "0".into(),
+                dtype: "Int64".into(),
+                is_series: false,
+                known_len: None,
+                non_null: true,
+            },
+            literal(),
+            ExprNode::Function {
+                name: "RangeFunction.IntRange".into(),
+                args: vec![0, 1],
+                height: Generating,
+                options: Some("1".into()),
+            },
+            col("keep"),
+            col("r"),
+            binary("Lt", 4, 1),
+            ExprNode::Len,
+            agg("count", 4),
+            agg("null_count", 4),
+            function("BooleanFunction.IsNull", vec![4], Elementwise),
+            function("fill_null", vec![4, 0], Elementwise),
+            binary("Lt", 10, 1),
+            ExprNode::Literal {
+                value: "None".into(),
+                dtype: "Null".into(),
+                is_series: false,
+                known_len: None,
+                non_null: false,
+            },
+            binary("EqValidity", 4, 12),
+            null,
+        ],
+    );
+    for predicate in [5, 14] {
+        graph.nodes.insert(5, filter(4, predicate, &["r", "keep"]));
+        let result = analyze(&graph).unwrap();
+        for field in ["len", "count", "nulls"] {
+            assert!(
+                deps(&result, field).is_empty(),
+                "{field}: {:?}",
+                refs(deps(&result, field))
+            );
+        }
+    }
+    for predicate in [9, 11, 13] {
+        graph.nodes.insert(5, filter(4, predicate, &["r", "keep"]));
+        let result = analyze(&graph).unwrap();
+        assert_eq!(
+            refs(deps(&result, "len")),
+            [("dataframe_2", "*"), ("dataframe_2", "keep")]
+        );
+    }
+}
+
+#[test]
+fn unresolved_empty_scan_marks_retained_sources_inferred() {
+    let result = analyze(&plan(
+        [
+            PlanNode::UnresolvedEmptyScan {
+                scan_id: 0,
+                schema: schema(&["x"]),
+            },
+            memory(1, &["x"]),
+            PlanNode::Union {
+                inputs: vec![0, 1],
+                schema: schema(&["x"]),
+            },
+            select(2, &[("sum", 1), ("len", 2)]),
+        ],
+        [col("x"), agg("sum", 0), ExprNode::Len],
+    ))
+    .unwrap();
+    for field in ["sum", "len"] {
+        assert_eq!(result.fields[field].confidence, Confidence::Inferred);
+    }
+    assert_eq!(
+        refs(deps(&result, "sum")),
+        [("dataframe_0", "x"), ("dataframe_1", "x")]
+    );
+}
+
+#[test]
+fn grouped_filters_pair_when_binary_comparison_reversals_cancel() {
+    let mut graph = plan(
+        [
+            memory(0, &["g", "x", "y"]),
+            PlanNode::GroupBy {
+                input: 0,
+                kind: GroupKind::Keys,
+                maintain_order: true,
+                keys: vec![named("g", 0)],
+                aggs: vec![named("a", 11), named("b", 12)],
+                schema: schema(&["g", "a", "b"]),
+            },
+            PlanNode::MapFunction {
+                input: 1,
+                function: MapFunctionKind::Explode {
+                    columns: vec!["a".into(), "b".into()],
+                    preserves_rows: false,
+                    options: Some((false, true)),
+                },
+                schema: schema(&["g", "a", "b"]),
+            },
+            select(2, &[("sum", 16)]),
+        ],
+        [
+            col("g"),
+            col("x"),
+            col("y"),
+            literal(),
+            binary("Lt", 1, 3),
+            function("reverse", vec![1], FunctionHeight::Preserving),
+            binary("Lt", 5, 3),
+            function("reverse", vec![6], FunctionHeight::Preserving),
+            ExprNode::Filter { input: 1, by: 4 },
+            ExprNode::Filter { input: 2, by: 7 },
+            binary("Lt", 5, 2),
+            agg("implode", 8),
+            agg("implode", 9),
+            col("a"),
+            col("b"),
+            binary("Multiply", 13, 14),
+            agg("sum", 15),
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    assert_eq!(
+        refs(deps(&result, "sum")),
+        [("dataframe_0", "x"), ("dataframe_0", "y")]
+    );
+    graph
+        .exprs
+        .insert(7, function("reverse", vec![10], FunctionHeight::Preserving));
+    let control = analyze(&graph).unwrap();
+    assert!(refs(deps(&control, "sum")).contains(&("dataframe_0", "g")));
+}
+
+#[test]
+fn filter_cast_cycles_report_an_expression_error() {
+    let graph = plan(
+        [memory(0, &["x"]), filter(0, 0, &["x"])],
+        [ExprNode::Cast {
+            expr: 0,
+            dtype: "Boolean".into(),
+            options: Some(0),
+        }],
+    );
+    assert!(matches!(
+        analyze(&graph),
+        Err(crate::LineageError::ExpressionCycle(0))
+    ));
 }

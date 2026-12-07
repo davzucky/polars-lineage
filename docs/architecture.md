@@ -21,7 +21,7 @@ flowchart LR
     end
 
     subgraph PyO3["crates/polars-lineage-py (PyO3 + Maturin)"]
-        TRAV["Polars v2 NodeTraverser Bridge<br/>lf._ldf.with_optimizations(QueryOptFlags.none()._pyoptflags).visit()"]
+        TRAV["Polars v2 NodeTraverser Bridge<br/>Resolved, unoptimized IR"]
         WALK["IR & Expr Walker<br/>19 _ir_nodes + _expr_nodes + Opaque UDF fallback"]
         TRAV --> WALK
     end
@@ -52,14 +52,14 @@ The repository is structured as a Cargo workspace paired with a Maturin-built Py
 | Component | Path | Language / Toolchain | Responsibilities |
 | :--- | :--- | :--- | :--- |
 | **Core Lineage Engine** | `crates/polars-lineage-core` | Pure Rust (no Python/PyO3 dependency) | Canonical typed IR (`PlanGraph`, `PlanNode`, `ExprNode`), OpenLineage dataset URI naming (`parse_dataset_uri`), iterative postorder DAG column lineage solver (`analyze`), OpenLineage `2-0-2` + facet `1-2-0` serializers (`to_run_event`, `to_column_lineage_facet`), deterministic JSON / Markdown (Mermaid) / DOT exporters (`export`). |
-| **PyO3 Bridge** | `crates/polars-lineage-py` | Rust (`pyo3` `abi3-py311`, `maturin`) | Consumes Polars v2's `NodeTraverser` from `lf._ldf.with_optimizations(QueryOptFlags.none()._pyoptflags).visit()`, extracts all 19 IR node variants, resolved output schemas, and expression trees into `polars-lineage-core`'s `PlanGraph`, merges `Cache(id_)` source metadata, runs `analyze` with the GIL detached, and exposes `polars_lineage._native`. |
+| **PyO3 Bridge** | `crates/polars-lineage-py` | Rust (`pyo3` `abi3-py311`, `maturin`) | Consumes Polars v2's `NodeTraverser` for the resolved, unoptimized IR, extracts all 19 IR node variants, resolved output schemas, and expression trees into `polars-lineage-core`'s `PlanGraph`, merges `Cache(id_)` source metadata, runs `analyze` with the GIL detached, and exposes `polars_lineage._native`. |
 | **Python Package** | `python/polars_lineage` | Python (`>=3.11`, `polars>=2.1.0,<3.0`) | Registers `LazyFrameLineageNamespace` as `LazyFrame.lineage` (`add_source`, `set_destination`, `set_job`, `extract`, `to_openlineage`, `to_openlineage_json`, `column_lineage_facet`, `to_json`, `to_markdown`, `to_dot`), exposes matching top-level functions (`polars_lineage.extract`, etc.), manages the thread-safe `Cache(id_)` source registry (`_sources` + `namespace.clear_registry()`), and stores per-frame destination/job metadata in `WeakKeyDictionary[LazyFrameLineageNamespace, ...]`. |
 
 ### Design Boundaries
 
 - **`crates/polars-lineage-core` has zero Python dependencies.** Every lineage rule—multi-joins, self-joins, unions, aggregations, windows, pivots, unpivots, masking classification, and OpenLineage formatting—is unit-tested directly with `cargo test` without spinning up a Python interpreter.
 - **Deterministic output everywhere.** Arenas and maps use `BTreeMap` / `BTreeSet` and deduplicated, canonically ordered vectors (sorted by `(dataset, field)` and transformation tuple) while preserving dataset schema field order (`ordinal_position`), so identical plans emit byte-identical JSON, Markdown, and DOT outputs.
-- **Query execution.** Lineage extraction inspects Polars' logical IR graph and resolved schemas without calling `.collect()`. Polars may sample input for schema inference or invoke expression UDFs with dummy data when `return_dtype` is omitted. Supply scan schemas and declare UDF output types to avoid those inference calls.
+- **Query execution.** Lineage extraction inspects Polars' logical IR graph and resolved schemas without executing the query. Polars may sample input for schema inference or invoke expression UDFs with dummy data when `return_dtype` is omitted. Supply scan schemas and declare UDF output types to avoid those inference calls.
 
 ---
 
@@ -70,10 +70,10 @@ The repository is structured as a Cargo workspace paired with a Maturin-built Py
 Polars v1 relied on stringified `explain()` plans, which drop expression structure, break on multi-joins, and vary across Polars versions. Polars v2 exposes a structured IR inspection interface via `NodeTraverser`:
 
 ```python
-traverser = lf._ldf.with_optimizations(pl.QueryOptFlags.none()._pyoptflags).visit()
+traverser, resolved, _ = _visit_resolved(lf)
 ```
 
-Disabling optimizer passes with `QueryOptFlags.none()` before calling `.visit()` is essential for accurate lineage:
+The bridge disables optimizer passes with `QueryOptFlags.none()`. It captures the schema-cached IR through Polars' native post-optimization hook and stops before physical planning.
 
 1. **Preserves `Cache(id_)` source tags.** Polars' CSE/cache-elimination pass strips single-use `Cache` nodes during optimization. Visiting the unoptimized IR guarantees every `Cache(id_)` marker injected by `add_source(...)` is still present at the exact source boundary.
 2. **Preserves logical provenance before pushdowns.** Predicate pushdown, projection pushdown, and slice pushdown rewrite filters/projections into scan nodes or reorder operators. Traversing the unoptimized IR retains explicit `Filter`, `Select`, `HStack`, `Join`, and `Sink` boundaries while still benefiting from Polars' full **schema resolution** (wildcards, selectors, `pl.all()`, `pl.exclude()`, struct/dtype resolution, and join suffixes are already resolved in the IR).
@@ -229,12 +229,14 @@ Every Polars IR operator and expression form maps to canonical OpenLineage `Colu
 | Grouping keys (`group_by(keys)`, `group_by_dynamic(...)`, `rolling(...)`) | `dataset` (+ `fields` for key cols) | `INDIRECT` (grouping impact) / `DIRECT` (projected key) | `GROUP_BY` / `IDENTITY` | `false` | Grouping columns determine aggregation buckets across the dataset (`dataset`: `INDIRECT` / `GROUP_BY`) while passing through as `DIRECT` / `IDENTITY` when projected as output columns. |
 | Sorting & ordered merges (`.sort(by)`, `.top_k(by)`, `.bottom_k(by)`, `MergeSorted(key)`) | `dataset` | `INDIRECT` | `SORT` | `false` | Sort/merge key columns determine row order (and `top_k`/`bottom_k` row selection). |
 
-Polars 2.1 and 2.2 lower literal zero-length frame slices into empty
-DataFrame scans before exposing their IR. On import, the Python bridge wraps
-Polars' slice and tail constructors to add a false predicate with a private alias
-after the native zero slice. The visitor recognizes that predicate in one pass,
-even below a cache or schema callback. Empty scans without this marker retain
-their source lineage, including scans in plans constructed before import.
+Polars 2.1 and 2.2 lower zero-length frame slices into empty DataFrame scans.
+The bridge resolves schema callbacks once in a private plan and reads the same
+cached IR for traversal and opaque expression display. When it finds an empty
+scan, it checks the resolved arena, including inputs left behind by folded
+slices, before streaming the original DSL. The writer discards DataFrame
+payloads and bounds retained plan metadata. Serialization stops at Python
+callbacks without pickling them. The bridge removes empty-slice sources where
+the DSL and IR agree and reports unmatched empty scans with inferred confidence.
 
 ### 5.5 Transitive Composition Rules
 

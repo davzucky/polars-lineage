@@ -1,74 +1,91 @@
 //! Match explicit empty slices in the DSL to empty scans in the visitor IR.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use pyo3::prelude::*;
 use serde_json::Value;
 
-use super::{attr, item, kind, plan_json::PlanWriter, NodeId, Walker};
+use super::{
+    attr, item, join_validation::charge_literal, kind, plan_json::PlanWriter, ExprId, NodeId,
+    Walker,
+};
 
 const DSL_BYTE_BUDGET: usize = 2 * 1024 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScanOrigin {
+    Slice,
+    DataFrame,
+}
+
 impl Walker<'_, '_> {
-    pub(super) fn zero_slice_scans(&self) -> PyResult<BTreeSet<NodeId>> {
-        // The visitor exposes the same DataFrameScan for an ordinary empty
-        // input as for a folded Slice. Only the original DSL can prove which
-        // it was. Serialization never drives an extra plan conversion.
-        if !self.frame.hasattr("_ldf")?
-            || !self.plan_serialization_preflight(false, None, DSL_BYTE_BUDGET, |_, _| Ok(()))?
-        {
-            return Ok(BTreeSet::new());
+    pub(super) fn zero_slice_scans(&self) -> PyResult<BTreeMap<NodeId, ScanOrigin>> {
+        if !self.frame.hasattr("_ldf")? || !self.zero_slice_preflight()? {
+            return Ok(BTreeMap::new());
         }
         let py = self.nt.py();
-        let ldf = self.frame.getattr("_ldf")?;
         let writer = Py::new(py, PlanWriter::for_plan_shape(DSL_BYTE_BUDGET))?;
-        if ldf
-            .call_method1("serialize_json", (writer.bind(py),))
-            .is_err()
-        {
-            return Ok(BTreeSet::new());
-        }
-        let Some(dsl) = writer.borrow(py).buffered_json() else {
-            return Ok(BTreeSet::new());
+        let partial = match self.serialize_plan("serialize_json", writer.bind(py)) {
+            Ok(()) => false,
+            Err(error)
+                if error
+                    .to_string()
+                    .contains("plan metadata recovery skips Python pickling") =>
+            {
+                true
+            }
+            Err(_) => return Ok(BTreeMap::new()),
+        };
+        let writer = writer.borrow(py);
+        let Some(dsl) = (if partial {
+            writer.shape_prefix()
+        } else {
+            writer.buffered_json()
+        }) else {
+            return Ok(BTreeMap::new());
         };
         let mut scans = BTreeMap::new();
-        let mut stack = vec![(self.root, &dsl)];
+        let mut stack = vec![(self.root, Some(&dsl))];
         while let Some((id, dsl)) = stack.pop() {
-            let Some((name, body)) = dsl
-                .as_object()
-                .and_then(|fields| (fields.len() == 1).then(|| fields.iter().next()).flatten())
-            else {
-                return Ok(BTreeSet::new());
-            };
-            if name == "IR" {
-                // Polars caches the IR after schema inference and serializes
-                // the original DSL beneath this wrapper.
-                stack.push((id, &body["dsl"]));
+            let shape = dsl.and_then(plan_shape);
+            if let Some(("IR", body)) = shape {
+                stack.push((id, body.get("dsl")));
                 continue;
             }
             self.nt.call_method1("set_node", (id,))?;
-            let Ok(node) = self.nt.call_method0("view_current_node") else {
-                return Ok(BTreeSet::new());
+            let node = self.nt.call_method0("view_current_node");
+            let ir_inputs = self.occurrence_inputs(&node)?;
+            let Ok(node) = node else {
+                stack.extend(ir_inputs.into_iter().map(|id| (id, None)));
+                continue;
             };
             let ir = kind(&node)?;
-            let zero = (name == "Slice" && zero_slice(body))
-                || (name == "SQL" && body["query"].as_str().is_some_and(sql_limit_zero));
-            if ir == "DataFrameScan" && (zero || name == "DataFrameScan") {
-                let empty = zero
-                    && node
-                        .getattr("df")?
-                        .call_method0("height")?
-                        .extract::<usize>()?
-                        == 0;
+            let zero = shape.is_some_and(|(name, body)| {
+                (name == "Slice" && zero_slice(body))
+                    || (name == "SQL" && body["query"].as_str().is_some_and(sql_limit_zero))
+            });
+            if ir == "DataFrameScan" {
+                let origin = if zero {
+                    Some(ScanOrigin::Slice)
+                } else if matches!(shape, Some(("DataFrameScan", _))) {
+                    Some(ScanOrigin::DataFrame)
+                } else {
+                    None
+                };
                 scans
                     .entry(id)
-                    .and_modify(|prior| *prior &= empty)
-                    .or_insert(empty);
-                if zero && !empty {
-                    return Ok(BTreeSet::new());
-                }
+                    .and_modify(|prior| {
+                        if *prior != origin {
+                            *prior = None;
+                        }
+                    })
+                    .or_insert(origin);
                 continue;
             }
+            let Some((name, body)) = shape else {
+                stack.extend(ir_inputs.into_iter().map(|id| (id, None)));
+                continue;
+            };
             if name == "Join" && ir == "Filter" && !body["condition"]["NonEqui"].is_null() {
                 let input: NodeId = attr(&node, "input")?;
                 self.nt.call_method1("set_node", (input,))?;
@@ -80,39 +97,114 @@ impl Walker<'_, '_> {
                     continue;
                 }
             }
-            let consistent = ir == *name
+            let consistent = ir == name
                 || matches!(
-                    (name.as_str(), ir.as_str()),
+                    (name, ir.as_str()),
                     ("Select", "SimpleProjection")
                         | ("Select", "Reduce")
                         | ("MapFunction", "Select")
                         | ("MapFunction", "SimpleProjection")
                 );
-            if !consistent || zero {
-                return Ok(BTreeSet::new());
-            }
-            let dsl_inputs = match (name.as_str(), body) {
-                ("Join" | "MergeSorted", _) => vec![&body["input_left"], &body["input_right"]],
-                ("Union" | "HConcat" | "ExtContext", _) => {
-                    let Some(inputs) = body["inputs"].as_array() else {
-                        return Ok(BTreeSet::new());
-                    };
-                    inputs.iter().collect()
+            let dsl_inputs = if consistent && !zero {
+                match name {
+                    "Join" | "MergeSorted" => vec![&body["input_left"], &body["input_right"]],
+                    "Union" | "HConcat" | "ExtContext" => {
+                        body["inputs"].as_array().into_iter().flatten().collect()
+                    }
+                    _ => body.get("input").into_iter().collect(),
                 }
-                (_, Value::Object(body)) => body.get("input").into_iter().collect(),
-                _ => return Ok(BTreeSet::new()),
+            } else {
+                Vec::new()
             };
-            let ir_inputs = self.occurrence_inputs(&Ok(node))?;
-            if dsl_inputs.len() != ir_inputs.len() {
-                return Ok(BTreeSet::new());
+            if dsl_inputs.len() == ir_inputs.len()
+                || (partial
+                    && matches!(name, "Union" | "HConcat")
+                    && dsl_inputs.len() < ir_inputs.len())
+            {
+                let shapes = dsl_inputs
+                    .into_iter()
+                    .map(Some)
+                    .chain(std::iter::repeat(None));
+                stack.extend(ir_inputs.into_iter().zip(shapes));
+            } else {
+                // An unresolved branch must not invalidate positionally matched siblings.
+                stack.extend(ir_inputs.into_iter().map(|id| (id, None)));
             }
-            stack.extend(ir_inputs.into_iter().zip(dsl_inputs));
         }
         Ok(scans
             .into_iter()
-            .filter_map(|(id, zero)| zero.then_some(id))
+            .filter_map(|(id, zero)| zero.map(|zero| (id, zero)))
             .collect())
     }
+
+    fn zero_slice_preflight(&self) -> PyResult<bool> {
+        // Conversion allocates the input before replacing a zero slice with
+        // an empty scan. Include disconnected arena entries in the budget.
+        const MAX_NODES: usize = 100_000;
+        let mut last = self.root;
+        if !self.visit_plan_occurrences(self.root, |id, _, _| {
+            last = last.max(id);
+            Ok(last < MAX_NODES)
+        })? {
+            return Ok(false);
+        }
+        let mut frame_bytes = 0usize;
+        let mut last_expr: Option<ExprId> = None;
+        for id in 0..=last {
+            self.nt.call_method1("set_node", (id,))?;
+            for expr in self.nt.call_method0("get_exprs")?.try_iter()? {
+                let id = attr(&expr?, "node")?;
+                last_expr = last_expr.max(Some(id));
+            }
+            if let Ok(node) = self.nt.call_method0("view_current_node") {
+                match kind(&node)?.as_str() {
+                    "DataFrameScan" => {
+                        let frame = node.getattr("df")?;
+                        let size: usize = frame.call_method0("estimated_size")?.extract()?;
+                        let width: usize = frame.call_method0("width")?.extract()?;
+                        frame_bytes = frame_bytes
+                            .saturating_add(size)
+                            .saturating_add(width.saturating_add(1).saturating_mul(4096));
+                        if frame_bytes > DSL_BYTE_BUDGET {
+                            return Ok(false);
+                        }
+                    }
+                    "Join" => {
+                        let predicate = node.getattr("predicate")?;
+                        if !predicate.is_none() {
+                            last_expr = last_expr.max(Some(attr(&predicate, "node")?));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Literals under an opaque expression are still allocated before
+        // its root. Charge their payloads before the serializer makes a copy.
+        if let Some(last_expr) = last_expr {
+            if last_expr >= MAX_NODES {
+                return Ok(false);
+            }
+            let mut literal_bytes = 0usize;
+            for id in 0..=last_expr {
+                if let Ok(expr) = self.nt.call_method1("view_expression", (id,)) {
+                    if kind(&expr)? == "Literal"
+                        && (!charge_literal(expr.getattr("value")?, &mut literal_bytes)?
+                            || frame_bytes.saturating_add(literal_bytes) > DSL_BYTE_BUDGET)
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn plan_shape(value: &Value) -> Option<(&str, &Value)> {
+    let fields = value.as_object()?;
+    let (name, body) = fields.iter().next()?;
+    (fields.len() == 1).then_some((name.as_str(), body))
 }
 
 fn zero_slice(body: &Value) -> bool {
@@ -124,21 +216,49 @@ fn zero_slice(body: &Value) -> bool {
             .any(|kind| body["slice"][kind]["len"].as_u64() == Some(0))
 }
 
-// Polars stores SQL text, not the resolved SQL plan. Recognize simple LIMIT 0
-// statements only, excluding quoted identifiers, literals, comments and nesting.
+// Inspect only a top-level LIMIT clause on a simple SELECT. Quote contents
+// cannot supply keywords, and nested queries or comments remain ambiguous.
 fn sql_limit_zero(query: &str) -> bool {
-    let query = query.trim().trim_end_matches(';').trim_end();
-    if !query
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || c.is_ascii_whitespace() || b"_.*,".contains(&c))
+    let mut quote = None;
+    let mut unquoted = String::with_capacity(query.len());
+    for ch in query.trim().trim_end_matches(';').chars() {
+        match quote {
+            Some(end) if ch == end => quote = None,
+            Some(_) => {}
+            None if matches!(ch, '"' | '\'' | '`') => {
+                quote = Some(ch);
+                unquoted.push('_');
+            }
+            None if ch.is_ascii_alphanumeric()
+                || ch.is_ascii_whitespace()
+                || "_.*,".contains(ch) =>
+            {
+                unquoted.push(ch);
+            }
+            None => return false,
+        }
+    }
+    if quote.is_some() {
+        return false;
+    }
+    let mut words = unquoted.split_ascii_whitespace();
+    if !words
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("select"))
     {
         return false;
     }
-    let mut words = query.split_ascii_whitespace();
-    words
-        .next()
-        .is_some_and(|word| word.eq_ignore_ascii_case("select"))
-        && words.next_back() == Some("0")
+    let mut last = words.next_back();
+    if last.is_some_and(|word| word.bytes().all(|byte| byte.is_ascii_digit())) {
+        let clause = words.next_back();
+        if clause.is_some_and(|word| word.eq_ignore_ascii_case("offset")) {
+            last = words.next_back();
+        } else {
+            return last == Some("0")
+                && clause.is_some_and(|word| word.eq_ignore_ascii_case("limit"));
+        }
+    }
+    last == Some("0")
         && words
             .next_back()
             .is_some_and(|word| word.eq_ignore_ascii_case("limit"))
@@ -169,6 +289,10 @@ mod tests {
     #[test]
     fn sql_limit_zero_must_be_a_clause() {
         assert!(sql_limit_zero("SELECT x FROM self LIMIT 0;"));
+        assert!(sql_limit_zero(
+            r#"SELECT "limit 2" FROM self LIMIT 0 OFFSET 1"#
+        ));
+        assert!(!sql_limit_zero(r#"SELECT "x LIMIT 0" FROM self"#));
         assert!(!sql_limit_zero("SELECT x FROM self -- LIMIT 0"));
         assert!(!sql_limit_zero("SELECT ' LIMIT 0' FROM self"));
         assert!(!sql_limit_zero(

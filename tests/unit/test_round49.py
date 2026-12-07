@@ -233,7 +233,7 @@ def test_schema_pipe_can_replace_a_zero_slice_with_an_ordinary_scan(validate_eve
                 f"{dep['dataset']['name']}.{dep['field']}" in dataframes
                 for dep in field["input_fields"]
             )
-        check(query, [3], {"Live.x"}, validate_event, absent={"A.x"})
+        check(query, [3], {"Live.x"}, validate_event, confidence="inferred", absent={"A.x"})
 
 
 def test_folded_slice_works_before_import_and_keeps_native_methods() -> None:

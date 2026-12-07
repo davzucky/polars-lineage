@@ -3,7 +3,7 @@
 Rust-powered column-level lineage for **any Polars v2 `LazyFrame`**, emitting spec-compliant **[OpenLineage 2-0-2](https://openlineage.io/)** events (`RunEvent`, `ColumnLineageDatasetFacet` `1-2-0`, `SchemaDatasetFacet` `1-2-0`) alongside deterministic JSON, Markdown/Mermaid, and Graphviz DOT exports.
 
 - **Works on any `LazyFrame` out of the box** — inspects Polars v2's structured logical IR (`NodeTraverser`) directly, with zero manual registration for file scans, lazy sinks, or in-memory frames.
-- **No query execution & no monkey-patching** — extracts lineage without calling `.collect()`, and tags custom sources with native Polars `Cache` nodes that Polars optimizes away at execution time.
+- **No query execution & no monkey-patching** — extracts lineage without running the query, and tags custom sources with native Polars `Cache` nodes that Polars optimizes away at execution time.
 - **Full `DIRECT` and `INDIRECT` column provenance** — tracks identity, transformations, aggregations, masking (`hash`, `count`, `n_unique`, `null_count`, `approx_n_unique`, `len`), conditionals, windows, and dataset-level filter/join/group-by/sort dependencies.
 - **Pure Rust core** — deterministic, sorted outputs built in [`crates/polars-lineage-core`](crates/polars-lineage-core) and exposed to Python via PyO3 `abi3` wheels.
 

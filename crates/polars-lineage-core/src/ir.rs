@@ -161,6 +161,11 @@ pub enum PlanNode {
         scan_id: usize,
         schema: Vec<FieldSchema>,
     },
+    /// An empty scan whose origin could not be matched against the DSL.
+    UnresolvedEmptyScan {
+        scan_id: usize,
+        schema: Vec<FieldSchema>,
+    },
     DataFrameScan {
         scan_id: usize,
         schema: Vec<FieldSchema>,
@@ -292,6 +297,7 @@ impl PlanNode {
             Self::Scan { schema, .. }
             | Self::DataFrameScan { schema, .. }
             | Self::EmptySliceScan { schema, .. }
+            | Self::UnresolvedEmptyScan { schema, .. }
             | Self::PythonScan { schema, .. }
             | Self::Select { schema, .. }
             | Self::HStack { schema, .. }

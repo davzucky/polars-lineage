@@ -53,6 +53,26 @@ impl NullPadPosition {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct DistinctFlags {
+    pub multiset: Rc<Provenance>,
+    pub end: Option<DistinctEnd>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DistinctEnd {
+    First,
+    Last,
+}
+
+#[derive(Clone)]
+pub(super) struct UnionNullCounts {
+    pub nulls: Provenance,
+    pub non_nulls: Provenance,
+    // Position of all-null arms when adjacent to all-non-null arms.
+    pub null_end: Option<NullPadPosition>,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Provenance {
     paths: BTreeMap<Path, BTreeSet<Transformation>>,
@@ -94,9 +114,9 @@ pub(super) struct Provenance {
     pub zero_or_one: Option<bool>,
     pub unique_values: bool,
     pub integer_bounds: Option<(i128, i128)>,
-    pub distinct_sum: Option<Rc<Self>>,
-    // Complete counts for the union, in null then non-null order.
-    pub union_null_counts: Option<Rc<[Self; 2]>>,
+    pub distinct_flags: Option<DistinctFlags>,
+    pub union_null_counts: Option<Rc<UnionNullCounts>>,
+    pub shifted_union_count: Option<Rc<Self>>,
     pub has_positional_null_mask: bool,
     pub positional_shift_nulls: bool,
     pub outer_non_null: bool,
@@ -926,14 +946,24 @@ impl Provenance {
         }
     }
 
+    pub fn forget_multiset_order(&mut self) {
+        if let Some(flags) = &mut self.distinct_flags {
+            flags.end = None;
+        }
+        if let Some(counts) = &mut self.union_null_counts {
+            Rc::make_mut(counts).null_end = None;
+        }
+    }
+
     pub fn clear_multiset_facts(&mut self) {
-        self.distinct_sum = None;
+        self.distinct_flags = None;
         self.union_null_counts = None;
+        self.shifted_union_count = None;
     }
 
     pub fn known_null_counts(&self, height: Self) -> Option<[Self; 2]> {
         if let Some(counts) = &self.union_null_counts {
-            Some(counts.as_ref().clone())
+            Some([counts.nulls.clone(), counts.non_nulls.clone()])
         } else if self.outer_all_null {
             Some([height, Self::default()])
         } else if self.outer_non_null {
@@ -1089,8 +1119,9 @@ impl Provenance {
         let constant = self.zero_or_one;
         let unique = self.unique_values;
         let integer_bounds = self.integer_bounds;
-        let distinct_sum = self.distinct_sum.take();
+        let distinct_flags = self.distinct_flags.take();
         let union_null_counts = self.union_null_counts.take();
+        let shifted_union_count = self.shifted_union_count.take();
         let padding_base_non_null = self.padding_base_non_null;
         let shift_nulls = self.positional_shift_nulls;
         let positional_mask = self.has_positional_null_mask;
@@ -1098,8 +1129,9 @@ impl Provenance {
         value.zero_or_one = constant;
         value.unique_values = unique;
         value.integer_bounds = integer_bounds;
-        value.distinct_sum = distinct_sum;
+        value.distinct_flags = distinct_flags;
         value.union_null_counts = union_null_counts;
+        value.shifted_union_count = shifted_union_count;
         value.padding_base_non_null = padding_base_non_null;
         value.positional_shift_nulls = shift_nulls;
         value.has_positional_null_mask = positional_mask;

@@ -860,7 +860,11 @@ impl Analyzer<'_> {
             .get(&id)
             .ok_or(LineageError::MissingNode(id))?;
         Ok(match node {
-            Scan { .. } | DataFrameScan { .. } | PythonScan { .. } | EmptySliceScan { .. } => {
+            Scan { .. }
+            | DataFrameScan { .. }
+            | PythonScan { .. }
+            | EmptySliceScan { .. }
+            | UnresolvedEmptyScan { .. } => {
                 vec![]
             }
             Cache { cache_id, .. } if self.plan.source_tags.contains_key(cache_id) => vec![],
@@ -940,6 +944,15 @@ impl Analyzer<'_> {
                 exact_height: Some(0),
                 ..NodeLineage::default()
             },
+            UnresolvedEmptyScan { scan_id, schema } => {
+                let dataset = parse_dataset_uri(None, &format!("dataframe_{scan_id}"), None);
+                let mut value = self.source(vec![dataset], schema, &[]);
+                for column in value.columns.values_mut() {
+                    column.inferred = true;
+                }
+                value.rows.presence.inferred = true;
+                value
+            }
             DataFrameScan {
                 scan_id,
                 schema,
@@ -1037,7 +1050,7 @@ impl Analyzer<'_> {
                     Union { .. } => {
                         value.exact_height = sum_heights(&branches);
                         value.nonempty = branches.iter().any(|branch| branch.has_rows());
-                        value.columns = union_columns(schema, &branches);
+                        value.columns = union_columns(schema, &branches, true);
                         value.rows.epochs =
                             RowSources::union_epochs(id, branches.iter().map(|b| &b.rows.epochs));
                         value.rows.position_epochs = RowSources::union_epochs(
@@ -1182,7 +1195,7 @@ impl Analyzer<'_> {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut value = NodeLineage {
-                    columns: union_columns(schema, &branches),
+                    columns: union_columns(schema, &branches, false),
                     ..NodeLineage::default()
                 };
                 value.inherit(&branches);
@@ -2066,6 +2079,11 @@ impl Analyzer<'_> {
                 *column = Provenance::default();
             }
         }
+        if matches!(node, Sort { .. }) {
+            for column in value.columns.values_mut() {
+                column.forget_multiset_order();
+            }
+        }
         // Row selection can change how many shift-created nulls survive.
         // Row multiplication can also repeat previously unique values.
         let preserves_positions = matches!(
@@ -2155,7 +2173,8 @@ impl Analyzer<'_> {
             return Ok(());
         }
         let mut expressions = self.expressions(id, value);
-        if expressions.is_literal_false(predicate.expr)? {
+        let predicate_value = expressions.value(predicate.expr)?;
+        if expressions.is_rejected_literal(predicate.expr)? {
             value.exact_height = Some(0);
             value.nonempty = false;
             value.rows = RowSources::default();
@@ -2165,12 +2184,18 @@ impl Analyzer<'_> {
             }
             return Ok(());
         }
-        let non_null = expressions
-            .non_null_column(predicate.expr)?
-            .map(str::to_owned);
-        let predicate_value = expressions.value(predicate.expr)?;
+        let rejected_null = expressions
+            .null_rejecting_column(predicate.expr)?
+            .filter(|(name, pure_null_check)| {
+                *pure_null_check
+                    || value.columns.get(*name).is_some_and(|column| {
+                        column.has_null_padding() || column.union_null_counts.is_some()
+                    })
+            })
+            .map(|(name, pure_null_check)| (name.to_owned(), pure_null_check));
         let deps = predicate_value.clone().observe_row_order();
         let count_deps = predicate_value
+            .clone()
             .without_row_order()
             .indirect(subtype.clone(), description);
         let predicate_rows = if value.rows.column_rows.is_empty() {
@@ -2205,22 +2230,40 @@ impl Analyzer<'_> {
             .then_some(*join)
         });
         let (presence, multiplicity) = value.rows.height_parts();
-        let (height, multiplicity) = match non_null.as_deref() {
-            Some(name) if value.columns[name].has_null_padding() => {
-                // Every padding row fails this predicate. Only the checked
-                // operand's real rows and their null mask can affect the count.
+        let (height, multiplicity) = match rejected_null
+            .as_ref()
+            .map(|(name, pure)| (name.as_str(), *pure))
+        {
+            Some((name, pure_null_check)) if value.columns[name].has_null_padding() => {
+                // Only real rows of this operand can satisfy the predicate.
                 let frame = value.rows.frame_scope();
                 let scope = value.rows.column_scope(name, &frame);
-                let nulls = value.columns[name]
-                    .clone()
-                    .without_null_padding()
-                    .outer_null_sources()
-                    .without_row_order()
-                    .indirect(subtype.clone(), description);
+                let predicate = if pure_null_check {
+                    value.columns[name]
+                        .clone()
+                        .without_null_padding()
+                        .outer_null_sources()
+                        .without_row_order()
+                        .indirect(subtype.clone(), description)
+                } else {
+                    predicate_value
+                        .without_row_order()
+                        .without_null_padding()
+                        .indirect(subtype.clone(), description)
+                };
                 (
-                    Provenance::merge([scope.all(), nulls]),
+                    Provenance::merge([scope.all(), predicate]),
                     Provenance::default(),
                 )
+            }
+            Some((name, pure_null_check)) if value.columns[name].union_null_counts.is_some() => {
+                let counts = value.columns[name].union_null_counts.as_ref().unwrap();
+                let height = if pure_null_check {
+                    counts.non_nulls.clone()
+                } else {
+                    Provenance::merge([counts.non_nulls.clone(), count_deps])
+                };
+                (height, Provenance::default())
             }
             _ => (
                 Provenance::merge([
@@ -2263,11 +2306,11 @@ impl Analyzer<'_> {
         }
         value.add_row_dependencies(deps, subtype, description);
         value.rows.set_height(height, multiplicity);
-        if let Some(name) = non_null.as_deref() {
+        if let Some((name, _)) = rejected_null {
             let column = value
                 .columns
-                .get_mut(name)
-                .ok_or_else(|| missing(id, name))?;
+                .get_mut(&name)
+                .ok_or_else(|| missing(id, &name))?;
             *column = std::mem::take(column)
                 .without_null_padding()
                 .with_non_null_outer();
@@ -2476,15 +2519,31 @@ fn project<'a>(
     Ok(result)
 }
 
-fn union_columns(schema: &[FieldSchema], branches: &[Rc<NodeLineage>]) -> Columns {
+fn union_columns(schema: &[FieldSchema], branches: &[Rc<NodeLineage>], ordered: bool) -> Columns {
+    use provenance::UnionNullCounts;
+
     schema
         .iter()
         .map(|field| {
             let mut counts = Some([Provenance::default(), Provenance::default()]);
+            let mut nulls_first = ordered;
+            let mut nulls_last = ordered;
+            let mut seen_null = false;
+            let mut seen_non_null = false;
             let sources = branches
                 .iter()
                 .map(|branch| {
                     let mut column = branch.columns.get(&field.name).cloned().unwrap_or_default();
+                    if column.outer_all_null {
+                        seen_null = true;
+                        nulls_first &= !seen_non_null;
+                    } else if column.outer_non_null {
+                        seen_non_null = true;
+                        nulls_last &= !seen_null;
+                    } else {
+                        nulls_first = false;
+                        nulls_last = false;
+                    }
                     if let Some(total) = &mut counts {
                         let frame = branch.rows.frame_scope();
                         let rows = branch.rows.column_scope(&field.name, &frame);
@@ -2501,7 +2560,20 @@ fn union_columns(schema: &[FieldSchema], branches: &[Rc<NodeLineage>]) -> Column
                 })
                 .collect();
             let mut column = Provenance::merge_union(sources);
-            column.union_null_counts = counts.map(Rc::new);
+            column.union_null_counts = counts.map(|[nulls, non_nulls]| {
+                let null_end = if nulls_first {
+                    Some(NullPadPosition::Leading)
+                } else if nulls_last {
+                    Some(NullPadPosition::Trailing)
+                } else {
+                    None
+                };
+                Rc::new(UnionNullCounts {
+                    nulls,
+                    non_nulls,
+                    null_end,
+                })
+            });
             (field.name.clone(), column)
         })
         .collect()

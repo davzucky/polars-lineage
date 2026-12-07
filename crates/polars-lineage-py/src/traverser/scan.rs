@@ -243,9 +243,7 @@ impl<'py> Walker<'_, 'py> {
     fn serialized_ipc_scans(&self) -> PyResult<Option<Vec<IpcScan>>> {
         let py = self.nt.py();
         let writer = Py::new(py, PlanWriter::for_ipc())?;
-        self.frame
-            .getattr("_ldf")?
-            .call_method1("serialize_json", (writer.bind(py),))?;
+        self.serialize_plan("serialize_json", writer.bind(py))?;
         let scans = writer.borrow_mut(py).take_ipc_scans();
         Ok(scans)
     }

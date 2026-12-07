@@ -214,7 +214,9 @@ def test_zero_slice_union_beside_identity_schema_pipe_keeps_ambiguous_scan(
     b = source("B", x=[11], blob=["q" * 300_000]).select(X)
     piped = b.pipe_with_schema(lambda lf, schema: lf)
     arms = [piped, a] if pipe_first else [a, piped]
-    # The callback prevents serialization of the DSL. Its sibling scan is
-    # retained because the IR alone cannot prove that it came from a slice.
-    folded = "dataframe_5.x" if pipe_first else "dataframe_2.x"
-    check(pl.concat(arms).select(out=X.sum()), [11], {"B.x", folded}, validate_event)
+    query = pl.concat(arms).select(out=X.sum())
+    if pipe_first:
+        # Serialization stops at the callback before reaching the empty sibling.
+        check(query, [11], {"B.x", "dataframe_5.x"}, validate_event, confidence="inferred")
+    else:
+        check(query, [11], {"B.x"}, validate_event)

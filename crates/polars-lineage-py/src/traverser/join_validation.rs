@@ -56,9 +56,7 @@ impl Walker<'_, '_> {
 
         let py = self.nt.py();
         let writer = Py::new(py, PlanWriter::default())?;
-        self.frame
-            .getattr("_ldf")?
-            .call_method1("serialize_json", (writer.bind(py),))?;
+        self.serialize_plan("serialize_json", writer.bind(py))?;
         let Some(joins) = writer.borrow_mut(py).take_joins() else {
             return Ok(BTreeMap::new());
         };
@@ -222,10 +220,7 @@ impl Walker<'_, '_> {
         // bytes to the serialized plan. Serializing the DSL runs no callbacks.
         let py = self.nt.py();
         let writer = Py::new(py, PlanWriter::buffered(ipc_recovery))?;
-        let result = self
-            .frame
-            .getattr("_ldf")?
-            .call_method1("serialize_binary", (writer.bind(py),));
+        let result = self.serialize_plan("serialize_binary", writer.bind(py));
         Ok(result.is_ok() && writer.borrow(py).binary_fits_budget())
     }
 
@@ -348,7 +343,7 @@ fn charge_enum_dictionaries<'py>(
     Ok(true)
 }
 
-fn charge_literal(value: Object<'_>, bytes: &mut usize) -> PyResult<bool> {
+pub(super) fn charge_literal(value: Object<'_>, bytes: &mut usize) -> PyResult<bool> {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
         let size = if let Ok(value) = value.cast::<PyString>() {

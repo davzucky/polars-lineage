@@ -20,7 +20,13 @@ def test_callback_created_csv_is_a_source(
     path.write_text("x\n9\n" if populated else "x\n")
     empty = pl.LazyFrame(schema={"x": pl.Int64})
     query = empty.pipe_with_schema(lambda *_: pl.read_csv(path, schema={"x": pl.Int64}).lazy())
-    check(query.select(out=X.sum()), [9 if populated else 0], {"dataframe_1.x"}, validate_event)
+    check(
+        query.select(out=X.sum()),
+        [9 if populated else 0],
+        {"dataframe_1.x"},
+        validate_event,
+        confidence="exact" if populated else "inferred",
+    )
 
 
 def test_cached_zero_slice_and_ordinary_empty_scan(validate_event: Any) -> None:

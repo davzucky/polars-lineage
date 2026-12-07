@@ -6,7 +6,7 @@ mod plan_json;
 mod scan;
 mod zero_slice;
 
-use self::scan::IpcScan;
+use self::{plan_json::PlanWriter, scan::IpcScan, zero_slice::ScanOrigin};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -61,12 +61,23 @@ pub(crate) fn graph<'py>(
     destination: Option<DatasetSpec>,
     explain_plan: Option<String>,
 ) -> PyResult<PlanGraph> {
-    let nt = traverser(frame)?;
+    let (nt, resolved, scan_id_offset) = if frame.hasattr("get_node")? {
+        (frame.clone(), None, 0)
+    } else {
+        let pair = frame
+            .py()
+            .import("polars_lineage._plan_shape")?
+            .call_method1("_visit_resolved", (frame,))?;
+        let (nt, resolved, scan_id_offset) = pair.extract()?;
+        (nt, Some(resolved), scan_id_offset)
+    };
     let root = nt.call_method0("get_node")?.extract()?;
     let mut walker = Walker {
         nt,
         root,
         frame,
+        scan_id_offset,
+        resolved,
         explain_plan,
         nodes: BTreeMap::new(),
         exprs: BTreeMap::new(),
@@ -95,6 +106,8 @@ struct Walker<'a, 'py> {
     nt: Object<'py>,
     root: NodeId,
     frame: &'a Object<'py>,
+    resolved: Option<Object<'py>>,
+    scan_id_offset: usize,
     explain_plan: Option<String>,
     nodes: BTreeMap<NodeId, PlanNode>,
     exprs: BTreeMap<ExprId, ExprNode>,
@@ -120,6 +133,17 @@ struct PendingNode<'py> {
 }
 
 impl<'py> Walker<'_, 'py> {
+    fn serialize_plan(&self, method: &str, writer: &Bound<'_, PlanWriter>) -> PyResult<()> {
+        self.nt
+            .py()
+            .import("polars_lineage._plan_shape")?
+            .call_method1(
+                "_serialize_plan",
+                (self.frame.getattr("_ldf")?, method, writer),
+            )?;
+        Ok(())
+    }
+
     fn occurrence_inputs(&self, node: &PyResult<Object<'py>>) -> PyResult<Vec<NodeId>> {
         match node {
             Ok(node) if matches!(kind(node)?.as_str(), "Join" | "MergeSorted") => {
@@ -256,11 +280,15 @@ impl<'py> Walker<'_, 'py> {
                         .extract::<usize>()?
                         == 0
                 {
-                    empty_scans = self.zero_slice_scans().unwrap_or_default();
-                    break;
+                    empty_scans.insert(pending.id);
                 }
             }
         }
+        let scan_origins = if empty_scans.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.zero_slice_scans().unwrap_or_default()
+        };
         for PendingNode {
             id,
             schema,
@@ -272,10 +300,21 @@ impl<'py> Walker<'_, 'py> {
             self.explain_scope = explain_scope;
             self.nt.call_method1("set_node", (id,))?;
             let plan = match node {
-                Ok(_) if empty_scans.contains(&id) => PlanNode::EmptySliceScan {
-                    scan_id: id,
-                    schema,
-                },
+                Ok(_)
+                    if empty_scans.contains(&id)
+                        && scan_origins.get(&id) == Some(&ScanOrigin::Slice) =>
+                {
+                    PlanNode::EmptySliceScan {
+                        scan_id: id - self.scan_id_offset,
+                        schema,
+                    }
+                }
+                Ok(_) if empty_scans.contains(&id) && !scan_origins.contains_key(&id) => {
+                    PlanNode::UnresolvedEmptyScan {
+                        scan_id: id - self.scan_id_offset,
+                        schema,
+                    }
+                }
                 Ok(node) => self.plan_node(id, &node, schema, inputs)?,
                 Err(error) => self.opaque_node(id, &error, inputs, schema)?,
             };
@@ -348,7 +387,7 @@ impl<'py> Walker<'_, 'py> {
                         .collect::<PyResult<_>>()?;
                 }
                 PlanNode::DataFrameScan {
-                    scan_id: id,
+                    scan_id: id - self.scan_id_offset,
                     projection,
                     selection: self.optional_expr(node, "selection", &schema)?,
                     schema,

@@ -178,6 +178,8 @@ def test_export_keeps_pickling_intact_during_plan_inspection(validate_event: Any
     def profile(_frame: Any, event: str, arg: Any) -> None:
         if event == "c_call" and getattr(arg, "__name__", None) in {
             "serialize_binary",
+            "serialize_json",
+            "collect",
             "describe_plan",
             "to_dot",
             "visit",

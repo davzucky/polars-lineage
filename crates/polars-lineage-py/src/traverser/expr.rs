@@ -374,22 +374,15 @@ impl<'py> Walker<'_, 'py> {
         next: &mut ExprId,
     ) -> PyResult<()> {
         if self.explain_plan.is_none() {
-            let current: usize = self.nt.call_method0("get_node")?.extract()?;
-            let can_describe = self.visit_plan_occurrences(self.root, |_id, node, _inputs| {
-                // The visitor already resolved a Python scan's schema. A
-                // second plan conversion would call its schema callback again.
-                Ok(!matches!(node, Ok(node) if super::kind(node)? == "PythonScan"))
-            });
-            self.nt.call_method1("set_node", (current,))?;
-            self.explain_plan = Some(if can_describe? {
-                self.frame
-                    .getattr("_ldf")
-                    .and_then(|ldf| ldf.call_method0("describe_plan"))
-                    .and_then(|plan| plan.extract())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            });
+            // The private schema-cached frame owns the same resolved plan
+            // supplied to the visitor. Displaying it cannot resolve callbacks again.
+            self.explain_plan = Some(
+                self.resolved
+                    .as_ref()
+                    .and_then(|ldf| ldf.call_method0("describe_plan").ok())
+                    .and_then(|plan| plan.extract().ok())
+                    .unwrap_or_default(),
+            );
         }
         let markers: &[&str] = match error {
             "anonymousfunction" => &[".python_udf("],
@@ -552,15 +545,14 @@ impl<'py> Walker<'_, 'py> {
             return None;
         }
         let py = self.frame.py();
-        let ldf = self.frame.getattr("_ldf").ok()?;
         let binary = Py::new(py, PlanWriter::buffered(false)).ok()?;
-        ldf.call_method1("serialize_binary", (binary.bind(py),))
+        self.serialize_plan("serialize_binary", binary.bind(py))
             .ok()?;
         if !binary.borrow(py).binary_fits_budget() {
             return None;
         }
         let writer = Py::new(py, PlanWriter::buffered(false)).ok()?;
-        ldf.call_method1("serialize_json", (writer.bind(py),))
+        self.serialize_plan("serialize_json", writer.bind(py))
             .ok()?;
         let plan = writer.borrow(py).buffered_json()?;
         let mut orders = BTreeMap::new();
