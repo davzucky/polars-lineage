@@ -1128,3 +1128,62 @@ fn nonnull_ranked_window_lists_keep_nonnull_lengths() {
         );
     }
 }
+
+#[test]
+fn invariant_reductions_strip_only_permutations_of_their_receiver() {
+    for (name, operand) in [
+        ("product", 4),
+        ("quantile", 4),
+        ("sum", 5),
+        ("sum", 6),
+        ("sum", 7),
+    ] {
+        for key in [1, 3] {
+            let out = expressions([
+                col("a"),
+                col("b"),
+                col("c"),
+                ExprNode::Filter { input: 1, by: 2 },
+                ExprNode::SortBy {
+                    expr: 0,
+                    by: vec![key],
+                },
+                ExprNode::Cast {
+                    expr: 4,
+                    dtype: "Float64".into(),
+                },
+                ExprNode::BinaryExpr {
+                    left: 4,
+                    op: "Operator.Multiply".into(),
+                    right: 8,
+                },
+                ExprNode::BinaryExpr {
+                    left: 4,
+                    op: "Operator.Multiply".into(),
+                    right: 2,
+                },
+                literal(),
+                ExprNode::Agg {
+                    name: name.into(),
+                    args: if name == "quantile" {
+                        vec![operand, 8]
+                    } else {
+                        vec![operand]
+                    },
+                },
+            ]);
+            let fields = refs(deps(&out, "out"));
+            assert!(fields.contains(&("dataframe_0", "a")), "{fields:?}");
+            assert_eq!(
+                fields.contains(&("dataframe_0", "b")),
+                operand == 7,
+                "{fields:?}"
+            );
+            assert_eq!(
+                fields.contains(&("dataframe_0", "c")),
+                key == 3 || operand == 7,
+                "{fields:?}"
+            );
+        }
+    }
+}

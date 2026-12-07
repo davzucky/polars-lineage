@@ -1919,6 +1919,13 @@ fn strict_concat_struct_extraction_keeps_height_from_filtered_sibling() {
                 schema: schema(&["x", "y"]),
             },
             count(5, 7),
+            PlanNode::Select {
+                input: 2,
+                exprs: vec![named("x", 5)],
+                schema: schema(&["x"]),
+            },
+            count(7, 11),
+            count(5, 11),
         ],
         [
             col("x"),
@@ -1926,7 +1933,7 @@ fn strict_concat_struct_extraction_keeps_height_from_filtered_sibling() {
             col("keep"),
             ExprNode::Filter { input: 1, by: 2 },
             ExprNode::Struct {
-                fields: vec![named("x", 0), named("y", 3)],
+                fields: vec![named("x", 0), named("y", 10)],
             },
             ExprNode::StructField {
                 expr: 4,
@@ -1940,9 +1947,21 @@ fn strict_concat_struct_extraction_keeps_height_from_filtered_sibling() {
                 name: "null_count".into(),
                 args: vec![0],
             },
+            ExprNode::Struct {
+                fields: vec![named("k", 3)],
+            },
+            ExprNode::StructField {
+                expr: 8,
+                name: "k".into(),
+            },
+            ExprNode::Cast {
+                expr: 9,
+                dtype: "Int64".into(),
+            },
+            ExprNode::Len,
         ],
     );
-    for root in [3, 6] {
+    for root in [3, 6, 8, 9] {
         graph.root = root;
         let out = analyze(&graph).unwrap();
         let fields = refs(deps(&out, "count"));
@@ -2202,5 +2221,206 @@ fn strict_concat_group_and_join_keys_report_invalid_expressions() {
     for root in [3, 4] {
         graph.root = root;
         assert_eq!(analyze(&graph), Err(LineageError::ExpressionCycle(1)));
+    }
+}
+
+#[test]
+fn branch_alignment_survives_union_horizontal_extend_and_joins() {
+    let right = schema(&["y", "k"]);
+    let both = schema(&["x", "y", "k"]);
+    let join = |join_type| PlanNode::Join {
+        input_left: 3,
+        input_right: 4,
+        left_on: vec![named("y", 2)],
+        right_on: vec![named("y", 2)],
+        join_type,
+        validation: JoinValidation::default(),
+        suffix: "_right".into(),
+        predicate: None,
+        coalesce: None,
+        schema: both.clone(),
+    };
+    for downstream in [
+        PlanNode::Union {
+            inputs: vec![3, 3],
+            schema: both.clone(),
+        },
+        PlanNode::HConcat {
+            inputs: vec![3, 5],
+            strict: false,
+            schema: schema(&["x", "y", "k", "z"]),
+        },
+        join(JoinKind::Semi),
+        join(JoinKind::Anti),
+        join(JoinKind::Inner),
+    ] {
+        let joined = matches!(&downstream, PlanNode::Join { .. });
+        let out = analyze(&plan(
+            [
+                memory(0, &["x"]),
+                memory(1, &["y", "k"]),
+                PlanNode::Sort {
+                    input: 1,
+                    by: vec![named("k", 0)],
+                    schema: right.clone(),
+                },
+                PlanNode::HConcat {
+                    inputs: vec![0, 2],
+                    strict: true,
+                    schema: both.clone(),
+                },
+                memory(4, &["y"]),
+                memory(5, &["z"]),
+                downstream,
+                PlanNode::Select {
+                    input: 6,
+                    exprs: vec![named("out", if joined { 4 } else { 5 }), named("local", 4)],
+                    schema: schema(&["out", "local"]),
+                },
+            ],
+            [
+                col("k"),
+                col("x"),
+                col("y"),
+                ExprNode::BinaryExpr {
+                    left: 1,
+                    op: "Operator.Multiply".into(),
+                    right: 2,
+                },
+                ExprNode::Agg {
+                    name: "sum".into(),
+                    args: vec![1],
+                },
+                ExprNode::Agg {
+                    name: "sum".into(),
+                    args: vec![3],
+                },
+            ],
+        ))
+        .unwrap();
+        assert!(refs(deps(&out, "out")).contains(&("dataframe_1", "k")));
+        assert_eq!(
+            refs(deps(&out, "local")).contains(&("dataframe_1", "k")),
+            joined
+        );
+    }
+}
+
+#[test]
+fn sorted_frame_position_anchors_and_join_window_list_order() {
+    let schema_in = schema(&["x", "g", "k"]);
+    let agg = |expr| ExprNode::Agg {
+        name: "sum".into(),
+        args: vec![expr],
+    };
+    let multiply = |right| ExprNode::BinaryExpr {
+        left: 0,
+        op: "Operator.Multiply".into(),
+        right,
+    };
+    let list = |name: &str| ExprNode::Function {
+        name: format!("ListFunction.{name}"),
+        args: vec![10],
+        height: FunctionHeight::Elementwise,
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "g"]),
+            memory(1, &["k"]),
+            PlanNode::HConcat {
+                inputs: vec![0, 1],
+                strict: true,
+                schema: schema_in.clone(),
+            },
+            PlanNode::Sort {
+                input: 2,
+                by: vec![named("k", 2)],
+                schema: schema_in.clone(),
+            },
+            PlanNode::HStack {
+                input: 3,
+                exprs: vec![named("w", 3)],
+                schema: schema(&["x", "g", "k", "w"]),
+            },
+            PlanNode::MapFunction {
+                input: 4,
+                function: MapFunctionKind::RowIndex {
+                    name: "index".into(),
+                    offset: 0,
+                },
+                schema: schema(&["x", "g", "k", "w", "index"]),
+            },
+            PlanNode::Filter {
+                input: 3,
+                predicate: named("mask", 3),
+                schema: schema_in.clone(),
+            },
+            PlanNode::Distinct {
+                input: 3,
+                keep: Some("first".into()),
+                subset: Some(vec!["g".into()]),
+                schema: schema_in,
+            },
+            PlanNode::Select {
+                input: 3,
+                exprs: vec![],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("g"),
+            col("k"),
+            ExprNode::Literal {
+                value: "[true, false]".into(),
+                dtype: "Boolean".into(),
+                is_series: true,
+                non_null: true,
+            },
+            col("w"),
+            col("index"),
+            multiply(4),
+            multiply(5),
+            agg(6),
+            agg(7),
+            ExprNode::Window {
+                function: 0,
+                partition_by: vec![1],
+                order_by: vec![],
+                explode_mapping: false,
+                join_mapping: true,
+                rolling: false,
+            },
+            list("Get"),
+            list("Length"),
+            agg(0),
+            ExprNode::Len,
+        ],
+    );
+    for (input, expr, depends_on_k) in [
+        (5, 4, false),
+        (5, 5, false),
+        (5, 8, true),
+        (5, 9, true),
+        (3, 11, true),
+        (3, 12, false),
+        (6, 13, true),
+        (7, 14, false),
+    ] {
+        graph.nodes.insert(
+            8,
+            PlanNode::Select {
+                input,
+                exprs: vec![named("out", expr)],
+                schema: schema(&["out"]),
+            },
+        );
+        let out = analyze(&graph).unwrap();
+        assert_eq!(
+            refs(deps(&out, "out")).contains(&("dataframe_1", "k")),
+            depends_on_k,
+            "input {input}, expr {expr}: {:?}",
+            refs(deps(&out, "out"))
+        );
     }
 }

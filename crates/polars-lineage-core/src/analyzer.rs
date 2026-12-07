@@ -39,6 +39,8 @@ struct RowSources {
     // These sources can duplicate an input row, but cannot remove it.
     multiplicity: Provenance,
     ordering: Provenance,
+    // The order at which a generated sequence was paired with frame rows.
+    position_anchor: Option<Provenance>,
     // Orders established before a horizontal concat determine which rows meet.
     branch_order: BTreeMap<(NodeId, usize), Provenance>,
     // Each column can keep its operand's rows and the scopes of its struct members.
@@ -111,8 +113,16 @@ impl RowSources {
 
     fn activate_rows(&mut self, rows: &Self, presence: &Provenance) {
         let order = Self::paired_order([&*self, rows]).unwrap_or_default();
-        self.presence =
-            Provenance::merge([std::mem::take(&mut self.presence), presence.clone(), order]);
+        let anchor = if self.position_anchor.is_none() {
+            rows.position_anchor.clone()
+        } else {
+            None
+        };
+        self.presence = Provenance::merge(
+            [std::mem::take(&mut self.presence), presence.clone(), order]
+                .into_iter()
+                .chain(anchor),
+        );
         for scope in self.column_rows.values_mut() {
             Rc::make_mut(scope).activate_rows(rows, presence);
         }
@@ -168,9 +178,41 @@ impl RowSources {
             presence: Provenance::merge(rows.iter().map(|rows| rows.presence.clone())),
             multiplicity: Provenance::merge(rows.iter().map(|rows| rows.multiplicity.clone())),
             ordering: Provenance::merge(rows.iter().map(|rows| rows.ordering.clone())),
+            position_anchor: rows
+                .iter()
+                .map(|rows| rows.position_anchor.clone())
+                .collect::<Option<Vec<_>>>()
+                .map(Provenance::merge),
             branch_order,
             ..Self::default()
         })
+    }
+
+    fn union_scopes(scopes: &[(&Self, bool)]) -> Option<Self> {
+        if !scopes.iter().any(|&(_, scoped)| scoped) {
+            return None;
+        }
+        let mut rows = Self::combine_scopes(scopes.iter().map(|&(rows, _)| rows))?;
+        let members: BTreeSet<_> = scopes
+            .iter()
+            .filter(|(_, scoped)| *scoped)
+            .flat_map(|(rows, _)| rows.column_rows.keys())
+            .collect();
+        for name in members {
+            let scopes: Vec<_> = scopes
+                .iter()
+                .map(|&(rows, scoped)| {
+                    rows.column_rows
+                        .get(name)
+                        .filter(|_| scoped)
+                        .map_or((rows, false), |member| (member.as_ref(), true))
+                })
+                .collect();
+            if let Some(scope) = Self::union_scopes(&scopes) {
+                rows.column_rows.insert(name.clone(), Rc::new(scope));
+            }
+        }
+        Some(rows)
     }
 }
 
@@ -471,7 +513,28 @@ impl Analyzer<'_> {
                     value.rows.include_multiplicity_in_presence();
                 }
                 match node {
-                    Union { .. } => value.columns = union_columns(schema, &branches),
+                    Union { .. } => {
+                        value.columns = union_columns(schema, &branches);
+                        for field in schema {
+                            // An unscoped arm supplies frame rows without unrelated columns.
+                            let rows: Vec<_> = branches
+                                .iter()
+                                .map(|branch| {
+                                    branch
+                                        .rows
+                                        .column_rows
+                                        .get(&field.name)
+                                        .map_or((&branch.rows, false), |rows| (rows.as_ref(), true))
+                                })
+                                .collect();
+                            if let Some(rows) = RowSources::union_scopes(&rows) {
+                                value
+                                    .rows
+                                    .column_rows
+                                    .insert(field.name.clone(), Rc::new(rows));
+                            }
+                        }
+                    }
                     HConcat { strict, .. } => {
                         let padding = (!strict && inputs.len() > 1).then(|| {
                             Rc::new(value.rows.all().indirect(None, "horizontal concat padding"))
@@ -512,14 +575,13 @@ impl Analyzer<'_> {
                                 Some(control) => source.with_padding(control),
                                 None => source,
                             };
-                            let rows = match branch
-                                .rows
-                                .column_rows
-                                .get(&field.name)
-                                .filter(|_| *strict)
-                            {
+                            let rows = match branch.rows.column_rows.get(&field.name) {
                                 Some(rows) => {
                                     let mut rows = rows.as_ref().clone();
+                                    if !strict {
+                                        rows.add_presence(value.rows.presence.clone());
+                                        rows.include_multiplicity_in_presence();
+                                    }
                                     rows.record_branch_order((id, index));
                                     Rc::new(rows)
                                 }
@@ -581,7 +643,7 @@ impl Analyzer<'_> {
                         .extend(height.effects.all().dependencies());
                     value.rows = height.rows(&upstream.rows);
                 }
-                if !upstream.rows.column_rows.is_empty() && !matches!(node, Reduce { .. }) {
+                if !matches!(node, Reduce { .. }) {
                     for expr in exprs {
                         if let Some(rows) = expressions.projected_rows(expr.expr)? {
                             value
@@ -699,7 +761,14 @@ impl Analyzer<'_> {
                 match keep.as_deref() {
                     None | Some("any" | "first" | "last") => {
                         value.rows.clear_multiplicity();
-                        value.rows.include_ordering_in_presence();
+                        if let Some(subset) = subset {
+                            for (name, column) in &mut value.columns {
+                                if !subset.contains(name) {
+                                    *column =
+                                        std::mem::take(column).with_control(&value.rows.ordering);
+                                }
+                            }
+                        }
                     }
                     Some(_) => value.rows.include_multiplicity_in_presence(),
                 }
@@ -754,10 +823,15 @@ impl Analyzer<'_> {
                     } else {
                         value.rows.add_presence(cardinality);
                     }
-                } else if matches!(
-                    function,
-                    MapFunctionKind::RowIndex { .. } | MapFunctionKind::Other { .. }
-                ) {
+                } else if let MapFunctionKind::RowIndex { name, .. } = function {
+                    let rows = RowSources {
+                        presence: value.rows.presence.clone(),
+                        multiplicity: value.rows.multiplicity.clone(),
+                        position_anchor: Some(value.rows.ordering.clone()),
+                        ..RowSources::default()
+                    };
+                    value.rows.column_rows.insert(name.clone(), Rc::new(rows));
+                } else if matches!(function, MapFunctionKind::Other { .. }) {
                     value.rows.column_rows.clear();
                     value.rows.include_multiplicity_in_presence();
                 } else if let MapFunctionKind::Rename {
@@ -831,6 +905,11 @@ impl Analyzer<'_> {
             let mut expressions = self.expressions(id, value);
             let deps = expressions.value(predicate.expr)?;
             let predicate_rows = expressions.referenced_rows([predicate.expr])?;
+            let deps = if expressions.has_positional_operand(predicate.expr)? {
+                deps.with_control(&value.rows.ordering)
+            } else {
+                deps
+            };
             if !expressions.evaluated_elementwise()? {
                 value.rows.include_multiplicity_in_presence();
             }

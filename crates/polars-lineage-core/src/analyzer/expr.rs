@@ -15,6 +15,7 @@ pub(super) struct ProjectionHeight {
     may_drop_rows: bool,
     order_sensitive: bool,
     has_series_literal: bool,
+    has_struct_height_controls: bool,
     scopes: Vec<Rc<RowSources>>,
     uses_frame_rows: bool,
     pub effects: RowSources,
@@ -35,6 +36,7 @@ impl ProjectionHeight {
         self.inherits_input
             && !self.may_drop_rows
             && !self.has_series_literal
+            && !self.has_struct_height_controls
             && self.effects.presence.is_empty()
             && self.effects.multiplicity.is_empty()
             && self.value_controls.is_empty()
@@ -50,6 +52,7 @@ impl ProjectionHeight {
                 presence: input.presence.clone(),
                 multiplicity: input.multiplicity.clone(),
                 ordering: input.ordering.clone(),
+                position_anchor: input.position_anchor.clone(),
                 branch_order: input.branch_order.clone(),
                 ..RowSources::default()
             }
@@ -89,6 +92,11 @@ impl ProjectionHeight {
 // A shared expression can also occur both inside and outside a nonempty group.
 type ScopedExpr = (ExprId, bool);
 
+struct StructRows {
+    rows: Rc<RowSources>,
+    height_controls: Option<RowSources>,
+}
+
 /// Expressions are scoped to a node's inputs. A shared expression ID can
 /// resolve to different columns when evaluated against another input.
 pub(super) struct Expressions<'a> {
@@ -98,10 +106,11 @@ pub(super) struct Expressions<'a> {
     row_sources: &'a RowSources,
     nonempty_group: bool,
     window_heights: BTreeMap<ScopedExpr, ProjectionHeight>,
-    struct_rows: BTreeMap<ScopedExpr, Rc<RowSources>>,
+    struct_rows: BTreeMap<ScopedExpr, StructRows>,
     sort_height_keys: BTreeMap<ScopedExpr, Vec<ExprId>>,
     distinct_rows: BTreeMap<ScopedExpr, (Provenance, bool)>,
     memo: BTreeMap<ScopedExpr, Rc<Provenance>>,
+    unordered: BTreeMap<ScopedExpr, Rc<Provenance>>,
 }
 
 impl<'a> Expressions<'a> {
@@ -122,6 +131,7 @@ impl<'a> Expressions<'a> {
             sort_height_keys: BTreeMap::new(),
             distinct_rows: BTreeMap::new(),
             memo: BTreeMap::new(),
+            unordered: BTreeMap::new(),
         }
     }
 
@@ -153,7 +163,7 @@ impl<'a> Expressions<'a> {
             if !visited.insert(id) {
                 continue;
             }
-            if let Some(scope) = self.inherited_scope(id)? {
+            if let (Some(scope), _) = self.inherited_scope(id)? {
                 scopes.push(scope);
                 continue;
             }
@@ -173,40 +183,61 @@ impl<'a> Expressions<'a> {
         Ok(RowSources::combine_scopes(scopes.iter().map(Rc::as_ref)))
     }
 
-    fn inherited_scope(&self, mut id: ExprId) -> Result<Option<Rc<RowSources>>, LineageError> {
+    fn inherited_scope(
+        &self,
+        mut id: ExprId,
+    ) -> Result<(Option<Rc<RowSources>>, Option<&RowSources>), LineageError> {
         let mut visited = BTreeSet::new();
         let mut members = Vec::new();
-        let mut scope = loop {
+        let (mut scope, height_controls) = loop {
             if !visited.insert(id) {
                 return Err(LineageError::ExpressionCycle(id));
             }
             match self.expression(id)? {
-                ExprNode::Alias { expr, .. } | ExprNode::Inferred { expr } => id = *expr,
-                ExprNode::Column(name) => break self.row_sources.column_rows.get(name).cloned(),
+                ExprNode::Alias { expr, .. }
+                | ExprNode::Inferred { expr }
+                | ExprNode::Cast { expr, .. } => id = *expr,
+                ExprNode::Column(name) => {
+                    break (self.row_sources.column_rows.get(name).cloned(), None)
+                }
                 ExprNode::StructField { expr, name } => {
                     members.push(name);
                     id = *expr;
                 }
                 ExprNode::Struct { .. } => {
-                    break self.struct_rows.get(&(id, self.nonempty_group)).cloned()
+                    break self.struct_rows.get(&(id, self.nonempty_group)).map_or(
+                        (None, None),
+                        |structure| {
+                            (
+                                Some(Rc::clone(&structure.rows)),
+                                structure.height_controls.as_ref(),
+                            )
+                        },
+                    )
                 }
-                _ => break None,
+                _ => break (None, None),
             }
         };
         for name in members.into_iter().rev() {
             scope = scope.and_then(|rows| rows.member_scope(name));
         }
-        Ok(scope)
+        Ok((scope, height_controls))
     }
 
     pub fn projected_rows(&self, id: ExprId) -> Result<Option<RowSources>, LineageError> {
-        if let Some(scope) = self.inherited_scope(id)? {
+        if let (Some(scope), _) = self.inherited_scope(id)? {
             return Ok(Some(scope.as_ref().clone()));
         }
-        Ok(self.projection_height([id])?.scoped_rows())
+        let height = self.projection_height([id])?;
+        if !height.inherits_input && self.has_positional_operand(id)? {
+            let mut rows = height.rows(self.row_sources);
+            rows.position_anchor = Some(self.row_sources.ordering.clone());
+            return Ok(Some(rows));
+        }
+        Ok(height.scoped_rows())
     }
 
-    fn struct_rows(&self, id: ExprId, fields: &[NamedExpr]) -> Result<RowSources, LineageError> {
+    fn struct_rows(&self, id: ExprId, fields: &[NamedExpr]) -> Result<StructRows, LineageError> {
         let height = self.projection_height([id])?;
         let mut rows = height.operand_rows(self.row_sources);
         let mut members = Vec::new();
@@ -232,7 +263,16 @@ impl<'a> Expressions<'a> {
                 rows.column_rows.insert(name, Rc::new(scope));
             }
         }
-        Ok(rows)
+        let height_controls =
+            (!height.preserves_input_height() && !height.is_fixed()).then_some(RowSources {
+                presence: height_controls,
+                multiplicity,
+                ..RowSources::default()
+            });
+        Ok(StructRows {
+            rows: Rc::new(rows),
+            height_controls,
+        })
     }
 
     pub fn value(&mut self, id: ExprId) -> Result<Provenance, LineageError> {
@@ -264,6 +304,9 @@ impl<'a> Expressions<'a> {
                     let height = self.projection_height([function])?;
                     self.nonempty_group = grouped;
                     self.window_heights.insert((expr, grouped), height);
+                }
+                if let Some(value) = self.evaluate_unordered(expr)? {
+                    self.unordered.insert((expr, grouped), value);
                 }
                 let value = self.evaluate(expr)?;
                 self.memo.insert((expr, grouped), value);
@@ -304,9 +347,15 @@ impl<'a> Expressions<'a> {
                     }
                 }
                 StructField { expr, .. } => {
-                    if let Some(scope) = self.inherited_scope(id)? {
+                    if let (Some(scope), height_controls) = self.inherited_scope(id)? {
                         height.inherits_input = true;
                         height.scopes.push(scope);
+                        // Sibling height changes also affect the containing projection.
+                        if let Some(controls) = height_controls {
+                            height.has_struct_height_controls = true;
+                            presence.push(controls.presence.clone());
+                            multiplicity.push(controls.multiplicity.clone());
+                        }
                     } else {
                         pending.push(*expr);
                     }
@@ -415,9 +464,9 @@ impl<'a> Expressions<'a> {
                     args,
                     height: behavior,
                 } => {
-                    if *behavior != FunctionHeight::Generating
-                        || matches!(name.as_str(), "argwhere" | "arg_where")
-                    {
+                    let uses_rows = *behavior != FunctionHeight::Generating
+                        || matches!(name.as_str(), "argwhere" | "arg_where");
+                    if uses_rows {
                         pending.extend(height_operands(name, args));
                     }
                     if !matches!(
@@ -425,9 +474,9 @@ impl<'a> Expressions<'a> {
                         FunctionHeight::Elementwise | FunctionHeight::Preserving
                     ) {
                         height.may_drop_rows = true;
-                        height.order_sensitive |=
-                            !matches!(name.as_str(), "drop_nulls" | "drop_nans" | "mode")
-                                || !self.permutation_equivariant(args.iter().copied())?;
+                        height.order_sensitive |= uses_rows
+                            && (!matches!(name.as_str(), "drop_nulls" | "drop_nans" | "mode")
+                                || !self.permutation_equivariant(args.iter().copied())?);
                         let controls = match (name.as_str(), args.as_slice()) {
                             ("repeat" | "RangeFunction.LinearSpace", [.., count]) => {
                                 self.get(*count)
@@ -502,13 +551,29 @@ impl<'a> Expressions<'a> {
         &self,
         roots: impl IntoIterator<Item = ExprId>,
     ) -> Result<bool, LineageError> {
-        let mut pending: Vec<_> = roots.into_iter().collect();
+        self.permutation_equivariant_with_sorts(roots, false)
+    }
+
+    fn permutation_equivariant_with_sorts(
+        &self,
+        roots: impl IntoIterator<Item = ExprId>,
+        strip_sorts: bool,
+    ) -> Result<bool, LineageError> {
+        let mut pending: Vec<_> = roots.into_iter().map(|id| (id, strip_sorts)).collect();
         let mut visited = BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
+        while let Some((id, strip_sorts)) = pending.pop() {
+            if !visited.insert((id, strip_sorts)) {
                 continue;
             }
             let expr = self.expression(id)?;
+            let strip_sorts =
+                strip_sorts && self.unordered.contains_key(&(id, self.nonempty_group));
+            if strip_sorts {
+                if let ExprNode::Sort { expr } | ExprNode::SortBy { expr, .. } = expr {
+                    pending.push((*expr, true));
+                    continue;
+                }
+            }
             if !Self::is_elementwise(expr)
                 || matches!(
                     expr,
@@ -520,7 +585,11 @@ impl<'a> Expressions<'a> {
             {
                 return Ok(false);
             }
-            pending.extend(self.children(id)?);
+            pending.extend(
+                self.children(id)?
+                    .into_iter()
+                    .map(|child| (child, strip_sorts)),
+            );
         }
         Ok(true)
     }
@@ -529,27 +598,45 @@ impl<'a> Expressions<'a> {
         &self,
         args: &[ExprId],
     ) -> Result<bool, LineageError> {
-        self.permutation_equivariant(self.unsorted_operands(args)?)
+        self.permutation_equivariant_with_sorts(args.iter().copied(), true)
     }
 
-    fn unsorted_operands(&self, args: &[ExprId]) -> Result<Vec<ExprId>, LineageError> {
-        // Only a sort wrapping the entire operand can be ignored. A sort inside
-        // a pointwise expression can change which values that expression pairs.
-        let [mut id] = *args else {
-            return Ok(args.to_vec());
+    fn evaluate_unordered(&mut self, id: ExprId) -> Result<Option<Rc<Provenance>>, LineageError> {
+        let expr = self.expression(id)?;
+        if let ExprNode::Sort { expr } | ExprNode::SortBy { expr, .. } = expr {
+            return Ok(Some(Rc::clone(self.unordered_value(*expr))));
+        }
+        if self.unordered.is_empty() || !Self::is_elementwise(expr) {
+            return Ok(None);
+        }
+        let children = self.children(id)?;
+        let Some((child, value)) = children.iter().find_map(|&child| {
+            let key = (child, self.nonempty_group);
+            self.unordered
+                .get(&key)
+                .map(|value| (key, Rc::clone(value)))
+        }) else {
+            return Ok(None);
         };
-        let mut visited = BTreeSet::new();
-        loop {
-            if !visited.insert(id) {
-                return Err(LineageError::ExpressionCycle(id));
-            }
-            match self.expression(id)? {
-                ExprNode::Alias { expr, .. }
-                | ExprNode::Sort { expr }
-                | ExprNode::SortBy { expr, .. } => id = *expr,
-                _ => return Ok(vec![id]),
+        for other in children.into_iter().filter(|&other| other != child.0) {
+            // A second row-varying operand shares row positions with the
+            // sorted operand. The sort may change the pairs that meet.
+            let height = self.projection_height([other])?;
+            if !height.is_fixed() || height.has_series_literal {
+                return Ok(None);
             }
         }
+        // Reuse the elementwise evaluation so casts, nulls and masking retain
+        // their usual provenance. The real operands still determine height.
+        let sorted = self.memo.insert(child, value).expect("evaluated child");
+        let value = self.evaluate(id);
+        self.memo.insert(child, sorted);
+        value.map(Some)
+    }
+
+    fn unordered_value(&self, id: ExprId) -> &Rc<Provenance> {
+        let key = (id, self.nonempty_group);
+        self.unordered.get(&key).unwrap_or_else(|| &self.memo[&key])
     }
 
     fn uses_row_order(&self, id: ExprId) -> Result<bool, LineageError> {
@@ -567,7 +654,7 @@ impl<'a> Expressions<'a> {
         Ok(false)
     }
 
-    fn has_positional_operand(&self, id: ExprId) -> Result<bool, LineageError> {
+    pub fn has_positional_operand(&self, id: ExprId) -> Result<bool, LineageError> {
         let mut pending = vec![id];
         let mut visited = BTreeSet::new();
         while let Some(id) = pending.pop() {
@@ -625,16 +712,24 @@ impl<'a> Expressions<'a> {
                     .chain(scopes.iter().map(|rows| rows.all().without_row_counts())),
             )
         });
-        let positional_order =
-            (positional && (uses_frame_order || !scopes.is_empty())).then(|| {
-                if uses_frame_order {
-                    self.row_sources.ordering.clone()
-                } else {
-                    Provenance::merge(scopes.iter().map(|rows| rows.ordering.clone()))
-                }
-            });
+        let positions_meet_data =
+            uses_frame_order || scopes.iter().any(|rows| rows.position_anchor.is_none());
+        let literal_order = positional.then(|| {
+            if uses_frame_order {
+                self.row_sources.ordering.clone()
+            } else {
+                Provenance::merge(scopes.iter().map(|rows| rows.ordering.clone()))
+            }
+        });
+        let anchor_order = scopes
+            .iter()
+            .filter_map(|rows| rows.position_anchor.clone())
+            .filter(|_| positions_meet_data);
         Ok(Provenance::merge(
-            alignment.into_iter().chain(positional_order),
+            alignment
+                .into_iter()
+                .chain(literal_order)
+                .chain(anchor_order),
         ))
     }
 
@@ -693,8 +788,19 @@ impl<'a> Expressions<'a> {
         Provenance::merge(ids.iter().map(|&id| self.get(id).into_list_value()))
     }
 
-    fn distinct_values(&self, args: &[ExprId]) -> Result<Provenance, LineageError> {
-        Ok(self.many(&self.unsorted_operands(args)?).observe_nulls())
+    fn unordered_values(&self, args: &[ExprId]) -> Provenance {
+        let Some((&receiver, settings)) = args.split_first() else {
+            return Provenance::default();
+        };
+        Provenance::merge(
+            std::iter::once(
+                self.unordered_value(receiver)
+                    .as_ref()
+                    .clone()
+                    .into_list_value(),
+            )
+            .chain(settings.iter().map(|&id| self.get(id).into_list_value())),
+        )
     }
 
     fn with_operand_height(
@@ -977,7 +1083,8 @@ impl<'a> Expressions<'a> {
                     self.distinct_rows.insert(
                         (id, self.nonempty_group),
                         (
-                            self.distinct_values(args)?
+                            self.unordered_values(args)
+                                .observe_nulls()
                                 .with_control(
                                     &rows
                                         .presence
@@ -1053,10 +1160,9 @@ impl<'a> Expressions<'a> {
                 }
             },
             ExprNode::Struct { fields } => {
-                if !self.row_sources.column_rows.is_empty() {
+                if !self.row_sources.column_rows.is_empty() || self.has_positional_operand(id)? {
                     let rows = self.struct_rows(id, fields)?;
-                    self.struct_rows
-                        .insert((id, self.nonempty_group), Rc::new(rows));
+                    self.struct_rows.insert((id, self.nonempty_group), rows);
                 }
                 let fields: Columns = fields
                     .iter()
@@ -1076,7 +1182,7 @@ impl<'a> Expressions<'a> {
                 if matches!(name.as_str(), "null_count" | "BooleanFunction.HasNulls")
                     && args.len() == 1 =>
             {
-                let operand = self.get(self.unsorted_operands(args)?[0]);
+                let operand = self.unordered_value(args[0]);
                 if operand.outer_non_null {
                     Provenance::default().with_non_null_outer()
                 } else {
@@ -1136,18 +1242,17 @@ impl<'a> Expressions<'a> {
                             "first" | "last" | "first_non_null" | "last_non_null" | "item",
                             [expr],
                         ) => self.select_values(*expr, Aggregation, name, Provenance::default()),
-                        ("n_unique" | "approx_n_unique", _) => {
-                            self.distinct_values(args)?.direct(Aggregation, name, true)
-                        }
+                        ("n_unique" | "approx_n_unique", _) => self
+                            .unordered_values(args)
+                            .observe_nulls()
+                            .direct(Aggregation, name, true),
                         _ => {
-                            let unsorted;
-                            let args = if is_order_invariant_reduction(name) {
-                                unsorted = self.unsorted_operands(args)?;
-                                &unsorted
+                            let values = if is_order_invariant_reduction(name) {
+                                self.unordered_values(args)
                             } else {
-                                args
+                                self.many(args)
                             };
-                            self.many(args).direct(
+                            values.direct(
                                 Aggregation,
                                 name.strip_suffix("(ignore_nulls=false)").unwrap_or(name),
                                 is_masking(name),
@@ -1224,8 +1329,12 @@ impl<'a> Expressions<'a> {
                 }
                 let partition = self.window_keys(partition_by, "window partition", true)?;
                 let height = &self.window_heights[&(id, self.nonempty_group)];
+                let produces_list =
+                    *join_mapping && (!height.is_fixed() || height.has_series_literal);
                 let ordered_values = !order_by.is_empty()
-                    && (height.order_sensitive || self.uses_row_order(*function)?);
+                    && (produces_list
+                        || height.order_sensitive
+                        || self.uses_row_order(*function)?);
                 let ordering = self.window_keys(order_by, "window ordering", ordered_values)?;
                 let alignment = self.paired_control(
                     std::iter::once(*function)
@@ -1241,13 +1350,21 @@ impl<'a> Expressions<'a> {
                 {
                     return Ok(Rc::new(value));
                 }
-                let length = if *join_mapping && (!height.is_fixed() || height.has_series_literal) {
+                let length = if produces_list {
                     let length = height
                         .rows(self.row_sources)
                         .all()
                         .indirect(None, "window list length");
+                    let length_alignment = if ordered_values && !height.order_sensitive {
+                        self.paired_control(
+                            std::iter::once(*function).chain(partition_by.iter().copied()),
+                            true,
+                        )?
+                    } else {
+                        alignment.clone()
+                    };
                     let mut length =
-                        Provenance::merge([length, partition.clone(), alignment.clone()]);
+                        Provenance::merge([length, partition.clone(), length_alignment]);
                     if height.order_sensitive {
                         length = length.with_control(&ordering);
                     }
@@ -1266,9 +1383,15 @@ impl<'a> Expressions<'a> {
                 if value.has_identity() {
                     value = value.transform_values(Transformation, "window function");
                 }
-                value
+                let mut value = value
                     .with_control(&Provenance::merge([partition, ordering, alignment]))
-                    .with_list_length(length)
+                    .with_list_length(length);
+                if produces_list {
+                    let rows = height.operand_rows(self.row_sources);
+                    value = value.with_non_null_outer();
+                    value.with_value_control(rows.ordering);
+                }
+                value
             }
             ExprNode::Sort { expr } => {
                 let values =
@@ -1436,12 +1559,17 @@ fn is_order_invariant_reduction(name: &str) -> bool {
         name.strip_suffix("(ignore_nulls=false)").unwrap_or(name),
         "count"
             | "sum"
+            | "product"
             | "min"
             | "max"
             | "nan_min"
             | "nan_max"
             | "mean"
             | "median"
+            | "quantile"
+            | "skew"
+            | "kurtosis"
+            | "entropy"
             | "std"
             | "var"
             | "BooleanFunction.Any"

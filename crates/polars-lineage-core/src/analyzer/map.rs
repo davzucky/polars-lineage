@@ -145,7 +145,7 @@ pub(super) fn map_columns(
             }
         }
         MapFunctionKind::RowIndex { name, .. } => {
-            output.insert(name.clone(), input.rows.ordering.clone());
+            output.insert(name.clone(), Provenance::default().with_non_null_outer());
         }
         MapFunctionKind::Rechunk | MapFunctionKind::Hint => {}
         MapFunctionKind::Other { name } => {

@@ -46,6 +46,30 @@ impl Analyzer<'_> {
             left_exprs.referenced_rows(left_on.iter().map(|key| key.expr))?,
             right_exprs.referenced_rows(right_on.iter().map(|key| key.expr))?,
         ];
+        let key_input_rows = Provenance::merge(
+            [left.as_ref(), right.as_ref()]
+                .into_iter()
+                .zip(key_rows.iter())
+                .enumerate()
+                .filter_map(|(index, (input, rows))| {
+                    let rows = rows.as_ref()?;
+                    let height =
+                        if index == 1 && matches!(join_type, JoinKind::Semi | JoinKind::Anti) {
+                            rows.presence.clone()
+                        } else {
+                            rows.all()
+                        };
+                    let order =
+                        rows.branch_order
+                            .values()
+                            .cloned()
+                            .chain(rows.position_anchor.clone())
+                            .chain(input.rows.column_rows.values().filter_map(|other| {
+                                RowSources::paired_order([rows, other.as_ref()])
+                            }));
+                    Some(Provenance::merge(std::iter::once(height).chain(order)))
+                }),
+        );
 
         let keys: Vec<_> = left_on
             .iter()
@@ -168,6 +192,7 @@ impl Analyzer<'_> {
         }
         if preserved_rows.is_none() || predicate.is_some() {
             value.add_row_dependencies(key_deps.clone(), Join, "join key");
+            value.add_row_dependencies(key_input_rows.clone(), Join, "join key input rows");
         } else {
             value.add_dataset_lineage(key_deps.clone(), Join, "join key");
         }
@@ -176,13 +201,10 @@ impl Analyzer<'_> {
         {
             value.rows.presence.inferred = true;
         }
-        let mut match_controls = vec![key_deps.indirect(Join, "join key")];
-        match_controls.extend(
-            key_rows
-                .into_iter()
-                .flatten()
-                .map(|rows| rows.all().indirect(Join, "join key input rows")),
-        );
+        let mut match_controls = vec![
+            key_deps.indirect(Join, "join key"),
+            key_input_rows.indirect(Join, "join key input rows"),
+        ];
         if let Some(predicate) = predicate {
             // Predicates refer to names in the joined scope, including right-side suffixes.
             // Pre-coalescing keys and keys from a semi/anti join can also be referenced.
