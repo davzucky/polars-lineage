@@ -29,8 +29,7 @@ impl IpcScan {
         self.paths.iter().any(|path| match path.split_once("://") {
             None => Path::new(path).is_dir(),
             Some((scheme, _)) if scheme.eq_ignore_ascii_case("file") => {
-                let dataset = parse_dataset_uri(Some(path), "", None);
-                dataset.namespace == "file" && Path::new(&dataset.name).is_dir()
+                local_file_uri_path(path).is_some_and(|path| Path::new(&path).is_dir())
             }
             Some(_) => false,
         })
@@ -48,12 +47,18 @@ fn decoded_ipc_path(path: &str) -> String {
         .split_once("://")
         .is_some_and(|(scheme, rest)| scheme.eq_ignore_ascii_case("file") && rest.contains('%'))
     {
-        let dataset = parse_dataset_uri(Some(path), path, None);
-        if dataset.namespace == "file" {
-            return dataset.name;
+        if let Some(local) = local_file_uri_path(path) {
+            return local;
         }
     }
     path.to_owned()
+}
+
+fn local_file_uri_path(uri: &str) -> Option<String> {
+    // Polars decodes percent escapes in scan URIs and allows literal path delimiters.
+    let uri = uri.replace('#', "%23").replace('?', "%3F");
+    let dataset = parse_dataset_uri(Some(&uri), "", None);
+    (dataset.namespace == "file").then_some(dataset.name)
 }
 
 fn expand_local_paths(py: Python<'_>, scan: &IpcScan) -> PyResult<Vec<String>> {
@@ -379,6 +384,15 @@ fn align_ipc_scans(
 mod tests {
     use super::*;
     use url::Url;
+
+    #[test]
+    #[cfg(not(windows))]
+    fn ipc_file_uri_decoding_preserves_literal_delimiters() {
+        assert_eq!(
+            decoded_ipc_path("file:///data/a%20b#c?.ipc"),
+            "/data/a b#c?.ipc"
+        );
+    }
 
     #[test]
     fn file_uri_directories_are_local_and_object_store_globs_are_cloud() {

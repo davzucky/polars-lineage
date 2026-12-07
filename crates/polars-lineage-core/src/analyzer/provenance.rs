@@ -154,6 +154,7 @@ impl Provenance {
         Self {
             paths: self.paths.clone(),
             inferred: self.inferred,
+            file_origin: self.file_origin.clone(),
             ..Self::default()
         }
     }
@@ -239,7 +240,31 @@ impl Provenance {
 
     pub fn merge(parts: impl IntoIterator<Item = Self>) -> Self {
         let mut result = Self::default();
-        for part in parts {
+        let mut mixed_origins = false;
+        for mut part in parts {
+            if let Some(origin) = &part.file_origin {
+                match &mut result.file_origin {
+                    _ if mixed_origins => part = part.materialize_file_origin(),
+                    None => result.file_origin = Some(Rc::clone(origin)),
+                    Some(previous)
+                        if previous.raw == origin.raw && previous.dataset == origin.dataset =>
+                    {
+                        if previous.transforms != origin.transforms {
+                            let previous = Rc::make_mut(previous);
+                            for step in &origin.transforms {
+                                if !previous.transforms.contains(step) {
+                                    previous.transforms.push(step.clone());
+                                }
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        result = result.materialize_file_origin();
+                        part = part.materialize_file_origin();
+                        mixed_origins = true;
+                    }
+                }
+            }
             result.members = result.merge_members(&part);
             if result.members.is_some() {
                 Self::merge_nullability(&mut result.opaque_members, part.opaque_members);
@@ -527,7 +552,7 @@ impl Provenance {
     }
 
     pub fn with_control(mut self, control: &Self) -> Self {
-        if control.is_empty() {
+        if control.is_empty() && control.file_origin.is_none() {
             return self;
         }
         let members = self.members.take();
@@ -535,10 +560,8 @@ impl Provenance {
         let length = self.list_length.take();
         let outer_nulls = self.outer_nulls.take();
         let outer_non_null = self.outer_non_null;
-        let file_origin = self.file_origin.take();
         let mut value = Self::merge([self, control.clone()]);
         value.outer_non_null = outer_non_null;
-        value.file_origin = file_origin;
         value.members = members.map(|fields| {
             Rc::new(
                 fields
@@ -566,16 +589,12 @@ impl Provenance {
         self.members = None;
         self.opaque_members = None;
         if let Some(origin) = &mut self.file_origin {
-            if kind == Direct {
-                Rc::make_mut(origin).transforms.push(Transformation {
-                    r#type: kind,
-                    subtype: subtype.clone(),
-                    description: description.into(),
-                    masking,
-                });
-            } else {
-                self.file_origin = None;
-            }
+            Rc::make_mut(origin).transforms.push(Transformation {
+                r#type: kind,
+                subtype: subtype.clone(),
+                description: description.into(),
+                masking,
+            });
         }
         self.list_length = None;
         self.outer_nulls = None;

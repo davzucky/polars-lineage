@@ -1313,45 +1313,161 @@ fn strict_concat_reduces_each_column_over_its_own_rows() {
 
 #[test]
 fn union_of_transformed_origins_compares_raw_paths() {
-    for (right, expected) in [
-        ("/a/b.ipc", vec![("/a/a.ipc", "*"), ("/a/b.ipc", "*")]),
-        ("file:///a/a.ipc", vec![("/a/a.ipc", "*")]),
-        ("/a/a.ipc", vec![]),
+    for transform in [
+        ExprNode::Function {
+            name: "StringFunction.Uppercase".into(),
+            args: vec![0],
+            height: FunctionHeight::Elementwise,
+        },
+        ExprNode::Function {
+            name: "StringFunction.Slice".into(),
+            args: vec![0, 2, 2],
+            height: FunctionHeight::Elementwise,
+        },
+        ExprNode::BinaryExpr {
+            left: 0,
+            op: "Operator.Plus".into(),
+            right: 2,
+        },
+        ExprNode::Ternary {
+            predicate: 2,
+            truthy: 0,
+            falsy: 2,
+        },
     ] {
-        let scan = |path: &str| PlanNode::Scan {
-            paths: vec![path.into()],
-            scan_type: "ipc".into(),
-            schema: schema(&["value", "origin"]),
-            predicate: None,
-            row_index: None,
-            include_file_paths: Some("origin".into()),
-        };
-        let select = |input| PlanNode::Select {
-            input,
-            exprs: vec![named("origin", 1)],
-            schema: schema(&["origin"]),
-        };
+        for (right, expected) in [
+            ("/a/b.ipc", vec![("/a/a.ipc", "*"), ("/a/b.ipc", "*")]),
+            ("file:///a/a.ipc", vec![("/a/a.ipc", "*")]),
+            ("/a/a.ipc", vec![]),
+        ] {
+            let scan = |path: &str| PlanNode::Scan {
+                paths: vec![path.into()],
+                scan_type: "ipc".into(),
+                schema: schema(&["value", "origin"]),
+                predicate: None,
+                row_index: None,
+                include_file_paths: Some("origin".into()),
+            };
+            let select = |input| PlanNode::Select {
+                input,
+                exprs: vec![named("origin", 1)],
+                schema: schema(&["origin"]),
+            };
+            let out = analyze(&plan(
+                [
+                    scan("/a/a.ipc"),
+                    scan(right),
+                    select(0),
+                    select(1),
+                    PlanNode::Union {
+                        inputs: vec![2, 3],
+                        schema: schema(&["origin"]),
+                    },
+                ],
+                [col("origin"), transform.clone(), literal()],
+            ))
+            .unwrap();
+            assert_eq!(refs(deps(&out, "origin")), expected);
+        }
+    }
+}
+
+#[test]
+fn sink_target_keeps_literal_file_path_delimiters() {
+    let out = analyze(&plan(
+        [
+            PlanNode::Scan {
+                paths: vec!["/data/a b#c.ipc".into()],
+                scan_type: "ipc".into(),
+                schema: schema(&["x"]),
+                predicate: None,
+                row_index: None,
+                include_file_paths: None,
+            },
+            PlanNode::Sink {
+                input: 0,
+                target_uri: Some("file:///data/report%20final#v1?part".into()),
+                format: Some("parquet".into()),
+                schema: schema(&["x"]),
+            },
+        ],
+        [],
+    ))
+    .unwrap();
+    assert_eq!(refs(deps(&out, "x")), [("/data/a b#c.ipc", "x")]);
+    assert_eq!(out.output.id.namespace, "file");
+    assert_eq!(out.output.id.name, "/data/report%20final#v1?part");
+}
+
+#[test]
+fn strict_concat_reductions_include_rows_used_by_cross_branch_filter() {
+    for filtered in [false, true] {
         let out = analyze(&plan(
             [
-                scan("/a/a.ipc"),
-                scan(right),
-                select(0),
-                select(1),
-                PlanNode::Union {
-                    inputs: vec![2, 3],
-                    schema: schema(&["origin"]),
+                memory(0, &["x"]),
+                memory(1, &["use", "keep"]),
+                PlanNode::Filter {
+                    input: 1,
+                    predicate: named("keep", 0),
+                    schema: schema(&["use", "keep"]),
+                },
+                PlanNode::HConcat {
+                    inputs: vec![0, 2],
+                    strict: true,
+                    schema: schema(&["x", "use", "keep"]),
+                },
+                PlanNode::Filter {
+                    input: 3,
+                    predicate: named("use", 1),
+                    schema: schema(&["x", "use", "keep"]),
+                },
+                PlanNode::Select {
+                    input: if filtered { 4 } else { 3 },
+                    exprs: vec![named("count", 3), named("get", 6), named("first", 8)],
+                    schema: schema(&["count", "get", "first"]),
                 },
             ],
             [
-                col("origin"),
+                col("keep"),
+                col("use"),
+                col("x"),
+                ExprNode::Agg {
+                    name: "null_count".into(),
+                    args: vec![2],
+                },
+                literal(),
+                ExprNode::Gather {
+                    expr: 2,
+                    idx: 4,
+                    scalar: true,
+                },
                 ExprNode::Function {
-                    name: "StringFunction.Uppercase".into(),
-                    args: vec![0],
+                    name: "BooleanFunction.IsNull".into(),
+                    args: vec![5],
+                    height: FunctionHeight::Elementwise,
+                },
+                ExprNode::Agg {
+                    name: "first".into(),
+                    args: vec![2],
+                },
+                ExprNode::Function {
+                    name: "BooleanFunction.IsNull".into(),
+                    args: vec![7],
                     height: FunctionHeight::Elementwise,
                 },
             ],
         ))
         .unwrap();
-        assert_eq!(refs(deps(&out, "origin")), expected);
+        let mut expected = vec![("dataframe_0", "*"), ("dataframe_0", "x")];
+        if filtered {
+            expected.extend([
+                ("dataframe_1", "*"),
+                ("dataframe_1", "keep"),
+                ("dataframe_1", "use"),
+            ]);
+        }
+        for name in ["count", "get", "first"] {
+            assert_eq!(refs(deps(&out, name)), expected, "{name}, {filtered}");
+        }
     }
 }

@@ -33,11 +33,17 @@ impl Analyzer<'_> {
 
         let left = self.get(*input_left);
         let right = self.get(*input_right);
+        let mut left_exprs = self.expressions(id, &left);
+        let mut right_exprs = self.expressions(id, &right);
+        let key_rows = [
+            left_exprs.referenced_rows(left_on.iter().map(|key| key.expr))?,
+            right_exprs.referenced_rows(right_on.iter().map(|key| key.expr))?,
+        ];
         let key_deps = Provenance::merge(
-            self.expressions(id, &left)
+            left_exprs
                 .named(left_on)?
                 .into_iter()
-                .chain(self.expressions(id, &right).named(right_on)?)
+                .chain(right_exprs.named(right_on)?)
                 .map(|(_, value)| value.into_list_value()),
         );
 
@@ -154,6 +160,11 @@ impl Analyzer<'_> {
         };
         if let Some(rows) = preserved_rows {
             value.rows = rows.clone();
+            if predicate.is_some() {
+                for rows in &key_rows {
+                    value.rows.activate(rows.clone());
+                }
+            }
         }
         if preserved_rows.is_none() || predicate.is_some() {
             value.add_row_dependencies(key_deps.clone(), Join, "join key");
@@ -166,6 +177,12 @@ impl Analyzer<'_> {
             value.rows.presence.inferred = true;
         }
         let mut match_controls = vec![key_deps.indirect(Join, "join key")];
+        match_controls.extend(
+            key_rows
+                .into_iter()
+                .flatten()
+                .map(|rows| rows.all().indirect(Join, "join key input rows")),
+        );
         if let Some(predicate) = predicate {
             // Predicates refer to names in the joined scope, including right-side suffixes.
             // Pre-coalescing keys and keys from a semi/anti join can also be referenced.

@@ -2832,12 +2832,15 @@ def test_first_preserves_empty_input_in_list_lengths_and_struct_members(
     frame = pl.LazyFrame({"x": values}, schema={"x": pl.Int64})
     query = frame.select(
         size=pl.concat_list("x").first().list.len(),
+        size_null=pl.concat_list("x").first().list.len().is_null(),
         s=pl.struct("x", pl.lit(2).alias("c")).first(),
         x_null=pl.col("x").first().is_null(),
     ).unnest("s")
-    assert query.collect().row(0) == ((1, 7, 2, False) if values else (None, None, None, True))
+    assert query.collect().row(0) == (
+        (1, False, 7, 2, False) if values else (None, True, None, None, True)
+    )
     facet = _validated_facet(query, validate_event)
-    for name in ("size", "c"):
+    for name in ("size", "size_null", "c"):
         assert any(step[:3] == ("*", "INDIRECT", "AGGREGATION") for step in _steps(facet, name))
     assert any(step[:3] == ("x", "DIRECT", "AGGREGATION") for step in _steps(facet, "x_null"))
     nulls = query.select(pl.col("c").is_null())
@@ -2917,18 +2920,21 @@ def test_horizontal_concat_reductions_use_the_column_rows(how: Any, validate_eve
     )
 
 
+@pytest.mark.parametrize("partitioned", [False, True])
 def test_ipc_hive_enum_override_is_rejected_before_serialization(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validate_event: Any
+    partitioned: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validate_event: Any
 ) -> None:
-    partition = tmp_path / "k=z"
-    partition.mkdir()
-    path = partition / "a.ipc"
+    directory = tmp_path / "k=z" if partitioned else tmp_path
+    directory.mkdir(exist_ok=True)
+    path = directory / "a.ipc"
     pl.DataFrame({"value": [1]}).write_ipc(path)
     query = pl.scan_ipc(
         path,
         hive_partitioning=True,
         hive_schema={"k": pl.Enum(["z", *[f"label{i}" for i in range(30_000)]])},
     )
+    assert query.collect()["value"].to_list() == [1]
+    assert len(query.serialize()) > 481_000
     calls = 0
 
     def serialize_json(_ldf: Any, _writer: Any) -> None:
@@ -2958,13 +2964,100 @@ def test_list_slice_length_affects_size_but_not_outer_nullability(
     query = frame.select(
         sized.is_null().alias("nulls"),
         sized.list.len().alias("size"),
+        sized.list.len().is_null().alias("size_nulls"),
         offset.is_null().alias("offset_nulls"),
         offset.list.len().alias("offset_size"),
     )
-    expected = [(False, 1, False, 1), (False, 1, True, None), (False, 0, False, 1)]
+    expected = [
+        (False, 1, False, False, 1),
+        (False, 1, False, True, None),
+        (False, 0, False, False, 1),
+    ]
     assert query.collect().rows() == ([] if empty else expected)
     fields = _validated_facet(query, validate_event)["fields"]
     assert not fields["nulls"]["inputFields"]
+    assert not fields["size_nulls"]["inputFields"]
     assert {dep["field"] for dep in fields["size"]["inputFields"]} == {"n"}
     for name in ("offset_nulls", "offset_size"):
         assert {dep["field"] for dep in fields[name]["inputFields"]} == {"o"}
+
+
+@pytest.mark.parametrize("name", ["min_by", "max_by"])
+@pytest.mark.parametrize("window", [False, True])
+def test_ranked_reduction_can_return_null_in_nonempty_groups(
+    name: str, window: bool, validate_event: Any
+) -> None:
+    frame = pl.LazyFrame({"g": [0, 1], "x": [7, 8], "k": [None, 4]})
+    ranked = getattr(pl.concat_list("x"), name)("k")
+    struct = getattr(pl.struct(pl.lit(2).alias("member")), name)("k")
+    exprs = [
+        ranked.is_null().alias("missing"),
+        ranked.list.len().alias("size"),
+        struct.struct.field("member").is_null().alias("member_missing"),
+    ]
+    query = (
+        frame.select(*(expr.over("g") for expr in exprs))
+        if window
+        else frame.group_by("g", maintain_order=True).agg(exprs)
+    )
+    assert query.collect().select("missing", "size", "member_missing").rows() == [
+        (True, None, True),
+        (False, 1, False),
+    ]
+    facet = _validated_facet(query, validate_event)
+    for field in ("missing", "size", "member_missing"):
+        steps = _steps(facet, field)
+        expected = {"g", "k"} if window else {"k"}
+        if field == "member_missing":
+            expected.add("*")
+        assert {step[0] for step in steps} == expected
+        assert any(step[:3] == ("k", "INDIRECT", "AGGREGATION") for step in steps)
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_sorted_distinct_counts_track_key_height(keep: bool, validate_event: Any) -> None:
+    frame = pl.LazyFrame({"v": [1], "b": [2], "keep": [keep]})
+    v = pl.col("v")
+    shortened = v.sort_by(pl.col("b").filter("keep"))
+    reordered = v.sort_by("b")
+    query = frame.select(
+        unique_len=shortened.unique().len(),
+        n_unique=shortened.n_unique(),
+        approx_shortened=shortened.approx_n_unique(),
+        reordered=reordered.n_unique(),
+        approx=reordered.approx_n_unique(),
+    )
+    assert query.collect().row(0) == (int(keep), int(keep), int(keep), 1, 1)
+    facet = _validated_facet(query, validate_event)
+    assert {step[0] for step in _steps(facet, "unique_len")} == {"*", "v", "keep"}
+    for name in ("n_unique", "approx_shortened"):
+        assert {step[0] for step in _steps(facet, name)} == {"v", "keep"}
+    for name in ("reordered", "approx"):
+        assert {step[0] for step in _steps(facet, name)} == {"v"}
+
+
+@pytest.mark.parametrize("keep", [[True, True, False], [False, True, True]])
+def test_strict_horizontal_concat_activates_predicate_branch_rows(
+    keep: list[bool], validate_event: Any
+) -> None:
+    left = pl.LazyFrame({"x": [None, 2]}).lineage.add_source(name="left")
+    right = (
+        pl.LazyFrame({"use": [True, False, True], "keep": keep})
+        .lineage.add_source(name="right")
+        .filter("keep")
+    )
+    frame = pl.concat([left, right], how="horizontal")
+    x = pl.col("x")
+    for filtered in (False, True):
+        query = (frame.filter("use") if filtered else frame).select(
+            count=x.null_count(), get=x.get(0).is_null(), first=x.first().is_null()
+        )
+        assert query.collect().row(0) == (
+            (0, False, False) if filtered and not keep[0] else (1, True, True)
+        )
+        fields = _validated_facet(query, validate_event)["fields"]
+        for field in fields.values():
+            refs = {(dep["name"], dep["field"]) for dep in field["inputFields"]}
+            assert refs == {("left", "*"), ("left", "x")} | (
+                {("right", "*"), ("right", "use"), ("right", "keep")} if filtered else set()
+            )

@@ -881,3 +881,191 @@ fn list_slice_length_does_not_nullify_the_outer_list() {
         }
     }
 }
+
+#[test]
+fn distinct_counts_use_sort_key_height_without_sort_key_values() {
+    for (key, expected) in [
+        (1, vec![("dataframe_0", "*"), ("dataframe_0", "a")]),
+        (
+            3,
+            vec![
+                ("dataframe_0", "*"),
+                ("dataframe_0", "a"),
+                ("dataframe_0", "c"),
+            ],
+        ),
+    ] {
+        for name in ["len", "n_unique", "approx_n_unique"] {
+            let result = expressions([
+                col("a"),
+                col("b"),
+                col("c"),
+                ExprNode::Filter { input: 1, by: 2 },
+                ExprNode::SortBy {
+                    expr: 0,
+                    by: vec![key],
+                },
+                ExprNode::Function {
+                    name: "unique".into(),
+                    args: vec![4],
+                    height: FunctionHeight::Changing,
+                },
+                ExprNode::Agg {
+                    name: name.into(),
+                    args: vec![if name == "len" { 5 } else { 4 }],
+                },
+            ]);
+            let expected: Vec<_> = expected
+                .iter()
+                .copied()
+                .filter(|&(_, field)| name == "len" || field != "*")
+                .collect();
+            assert_eq!(refs(deps(&result, "out")), expected, "{name}, {key}");
+        }
+    }
+}
+
+#[test]
+fn list_and_array_lengths_use_receiver_outer_nullability() {
+    for (name, receiver, expected) in [
+        ("ListFunction.Length", 4, vec![]),
+        ("ListFunction.Length", 5, vec![("dataframe_0", "*")]),
+        ("ArrayFunction.Length", 0, vec![("dataframe_0", "a")]),
+    ] {
+        let result = expressions([
+            col("a"),
+            col("b"),
+            literal(),
+            ExprNode::ConcatList {
+                args: vec![0],
+                length_args: vec![],
+            },
+            ExprNode::Function {
+                name: "ListFunction.Slice".into(),
+                args: vec![3, 2, 1],
+                height: FunctionHeight::Elementwise,
+            },
+            ExprNode::Agg {
+                name: "first".into(),
+                args: vec![3],
+            },
+            ExprNode::Function {
+                name: name.into(),
+                args: vec![receiver],
+                height: FunctionHeight::Elementwise,
+            },
+            ExprNode::Function {
+                name: "BooleanFunction.IsNull".into(),
+                args: vec![6],
+                height: FunctionHeight::Elementwise,
+            },
+        ]);
+        assert_eq!(refs(deps(&result, "out")), expected);
+    }
+}
+
+#[test]
+fn ranked_reduction_in_nonempty_groups_can_nullify_lists_and_structs() {
+    let window_expr = |function, key| ExprNode::Window {
+        function,
+        partition_by: vec![key],
+        order_by: vec![],
+        join_mapping: false,
+        explode_mapping: false,
+        rolling: false,
+    };
+    for name in ["min_by", "max_by"] {
+        for window in [false, true] {
+            let output_names = ["missing", "size", "member_missing"];
+            let out = analyze(&plan(
+                [
+                    memory(0, &["x", "g", "k"]),
+                    if window {
+                        PlanNode::Select {
+                            input: 0,
+                            exprs: output_names
+                                .iter()
+                                .enumerate()
+                                .map(|(i, name)| named(name, 11 + i))
+                                .collect(),
+                            schema: schema(&output_names),
+                        }
+                    } else {
+                        PlanNode::GroupBy {
+                            input: 0,
+                            kind: GroupKind::Keys,
+                            keys: vec![named("g", 1)],
+                            aggs: vec![
+                                named("missing", 5),
+                                named("size", 6),
+                                named("member_missing", 10),
+                            ],
+                            schema: schema(&["g", "missing", "size", "member_missing"]),
+                        }
+                    },
+                ],
+                [
+                    col("x"),
+                    col("g"),
+                    col("k"),
+                    ExprNode::ConcatList {
+                        args: vec![0],
+                        length_args: vec![],
+                    },
+                    ExprNode::MinMaxBy {
+                        name: name.into(),
+                        expr: 3,
+                        by: 2,
+                    },
+                    ExprNode::Function {
+                        name: "BooleanFunction.IsNull".into(),
+                        args: vec![4],
+                        height: FunctionHeight::Elementwise,
+                    },
+                    ExprNode::Function {
+                        name: "ListFunction.Length".into(),
+                        args: vec![4],
+                        height: FunctionHeight::Elementwise,
+                    },
+                    literal(),
+                    ExprNode::Struct {
+                        fields: vec![named("member", 7)],
+                    },
+                    ExprNode::MinMaxBy {
+                        name: name.into(),
+                        expr: 8,
+                        by: 2,
+                    },
+                    ExprNode::Function {
+                        name: "BooleanFunction.IsNull".into(),
+                        args: vec![14],
+                        height: FunctionHeight::Elementwise,
+                    },
+                    window_expr(5, 1),
+                    window_expr(6, 1),
+                    window_expr(10, 1),
+                    ExprNode::StructField {
+                        expr: 9,
+                        name: "member".into(),
+                    },
+                ],
+            ))
+            .unwrap();
+            for output in output_names {
+                let fields = deps(&out, output);
+                let mut expected = Vec::new();
+                if output == "member_missing" {
+                    expected.push(("dataframe_0", "*"));
+                }
+                if window {
+                    expected.push(("dataframe_0", "g"));
+                }
+                expected.push(("dataframe_0", "k"));
+                assert_eq!(refs(fields), expected, "{name}, {window}, {output}");
+                assert!(fields
+                    .iter()
+                    .any(|dep| dep.field == "k" && has(dep, Indirect, Aggregation)));
+            }
+        }
+    }
+}

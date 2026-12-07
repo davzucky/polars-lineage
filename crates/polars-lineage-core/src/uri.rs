@@ -42,10 +42,10 @@ pub fn parse_dataset_uri(
     }
 }
 
-pub(crate) fn parse_scan_path(path: &str, fallback_name: &str) -> DatasetId {
+pub(crate) fn parse_polars_path(path: &str, fallback_name: &str) -> DatasetId {
     if let Some((scheme, rest)) = path.split_once("://") {
         if scheme.eq_ignore_ascii_case("file") {
-            // Expanded scan paths carry literal filesystem characters inside the URI.
+            // Expanded scan paths and sink targets carry literal filesystem characters.
             let escaped = rest
                 .replace('%', "%25")
                 .replace('#', "%23")

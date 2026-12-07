@@ -17,7 +17,7 @@ use crate::model::{
     Confidence, DatasetId, DatasetInfo, InputFieldDep, LineageResult, OutputFieldLineage,
     Transformation, TransformationSubtype, TransformationType,
 };
-use crate::uri::{parse_dataset_uri, parse_scan_path};
+use crate::uri::{parse_dataset_uri, parse_polars_path};
 
 use self::expr::{column, Expressions};
 use self::provenance::{normalize, Columns, Provenance};
@@ -62,6 +62,13 @@ impl RowSources {
             std::mem::take(&mut self.presence),
             std::mem::take(&mut self.multiplicity),
         ]);
+    }
+
+    fn activate(&mut self, rows: Option<Self>) {
+        if let Some(rows) = rows {
+            // The branch's row selection and alignment now affect every column.
+            self.add_presence(rows.all());
+        }
     }
 
     fn for_columns(&self, columns: &BTreeSet<String>) -> Option<Self> {
@@ -278,7 +285,7 @@ impl Analyzer<'_> {
                 } else {
                     paths
                         .iter()
-                        .map(|path| parse_scan_path(path, &format!("scan_{id}")))
+                        .map(|path| parse_polars_path(path, &format!("scan_{id}")))
                         .collect()
                 };
                 let generated = row_index
@@ -501,11 +508,11 @@ impl Analyzer<'_> {
             }
             PlanNode::Sort { input, by, .. } => {
                 let mut value = self.get(*input).as_ref().clone();
-                let deps = self
-                    .expressions(id, &value)
-                    .named(by)?
-                    .into_iter()
-                    .map(|(_, dep)| dep.into_list_value());
+                let mut expressions = self.expressions(id, &value);
+                let deps = expressions.named(by)?;
+                let key_rows = expressions.referenced_rows(by.iter().map(|key| key.expr))?;
+                value.rows.activate(key_rows);
+                let deps = deps.into_iter().map(|(_, dep)| dep.into_list_value());
                 value.add_dataset_lineage(Provenance::merge(deps), SortEffect, "sort");
                 value
             }
@@ -518,8 +525,13 @@ impl Analyzer<'_> {
             } => {
                 let upstream = self.get(*input);
                 let mut expressions = self.expressions(id, &upstream);
+                let key_rows = expressions.referenced_rows(keys.iter().map(|key| key.expr))?;
                 let keys = expressions.named(keys)?;
                 let drop_multiplicity = expressions.evaluated_elementwise();
+                let mut rows = upstream.rows.clone();
+                rows.activate(key_rows);
+                let mut expressions =
+                    Expressions::new(&self.plan.exprs, &upstream.columns, &rows, id);
                 expressions.set_nonempty_group(*kind != GroupKind::Rolling);
                 let aggs = expressions.named(aggs)?;
                 let key_deps = Provenance::merge(
@@ -529,7 +541,7 @@ impl Analyzer<'_> {
                 let mut value = NodeLineage {
                     columns: keys.into_iter().chain(aggs).collect(),
                     dataset_lineage: upstream.dataset_lineage.clone(),
-                    rows: upstream.rows.clone(),
+                    rows,
                 };
                 value.rows.column_rows.clear();
                 if *kind == GroupKind::Rolling {
@@ -551,6 +563,19 @@ impl Analyzer<'_> {
                 ..
             } => {
                 let mut value = self.get(*input).as_ref().clone();
+                let key_rows = if value.rows.column_rows.is_empty() {
+                    None
+                } else {
+                    let names = match subset {
+                        Some(subset) => subset
+                            .iter()
+                            .filter(|name| value.rows.column_rows.contains_key(*name))
+                            .cloned()
+                            .collect(),
+                        None => value.rows.column_rows.keys().cloned().collect(),
+                    };
+                    value.rows.for_columns(&names)
+                };
                 let keys = match subset {
                     Some(subset) => subset
                         .iter()
@@ -567,6 +592,7 @@ impl Analyzer<'_> {
                     }
                     Some(_) => value.rows.include_multiplicity_in_presence(),
                 }
+                value.rows.activate(key_rows);
                 value.add_row_dependencies(
                     Provenance::merge(keys.into_iter().map(Provenance::into_list_value)),
                     FilterEffect,
@@ -639,8 +665,7 @@ impl Analyzer<'_> {
                 input, target_uri, ..
             } => {
                 if let Some(uri) = target_uri {
-                    self.sinks
-                        .insert(parse_dataset_uri(Some(uri), "output", None));
+                    self.sinks.insert(parse_polars_path(uri, "output"));
                 }
                 self.get(*input).as_ref().clone()
             }
@@ -687,9 +712,11 @@ impl Analyzer<'_> {
         if let Some(predicate) = predicate {
             let mut expressions = self.expressions(id, value);
             let deps = expressions.value(predicate.expr)?;
+            let predicate_rows = expressions.referenced_rows([predicate.expr])?;
             if !expressions.evaluated_elementwise() {
                 value.rows.include_multiplicity_in_presence();
             }
+            value.rows.activate(predicate_rows);
             value.add_row_dependencies(deps, FilterEffect, "filter predicate");
         }
         Ok(())
@@ -787,7 +814,7 @@ impl Analyzer<'_> {
             ..
         } = root
         {
-            return Ok(parse_dataset_uri(Some(uri), "output", None));
+            return Ok(parse_polars_path(uri, "output"));
         }
         for candidates in [&self.sinks, &self.tagged_destinations] {
             let mut candidates = candidates.iter();
@@ -909,16 +936,13 @@ fn union_columns(schema: &[FieldSchema], branches: &[Rc<NodeLineage>]) -> Column
                 .and_then(|source| source.file_origin.clone());
             let same_origin =
                 constant.is_some() && sources.iter().all(|source| source.file_origin == constant);
-            let mut value = Provenance::merge_choices(sources.into_iter().map(|source| {
+            let value = Provenance::merge_choices(sources.into_iter().map(|source| {
                 if same_origin {
                     source
                 } else {
                     source.materialize_file_origin()
                 }
             }));
-            if same_origin {
-                value.file_origin = constant;
-            }
             (field.name.clone(), value)
         })
         .collect()

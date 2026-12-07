@@ -86,7 +86,7 @@ pub(super) struct Expressions<'a> {
     row_sources: &'a RowSources,
     nonempty_group: bool,
     window_heights: BTreeMap<ScopedExpr, ProjectionHeight>,
-    distinct_rows: BTreeMap<ScopedExpr, Provenance>,
+    distinct_rows: BTreeMap<ScopedExpr, (Provenance, bool)>,
     memo: BTreeMap<ScopedExpr, Rc<Provenance>>,
 }
 
@@ -121,6 +121,40 @@ impl<'a> Expressions<'a> {
             .iter()
             .map(|expr| Ok((expr.output_name.clone(), self.value(expr.expr)?)))
             .collect()
+    }
+
+    pub fn referenced_rows(
+        &self,
+        exprs: impl IntoIterator<Item = ExprId>,
+    ) -> Result<Option<RowSources>, LineageError> {
+        if self.row_sources.column_rows.is_empty() {
+            return Ok(None);
+        }
+        let mut columns = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        let mut pending: Vec<_> = exprs.into_iter().collect();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            match self
+                .arena
+                .get(&id)
+                .ok_or(LineageError::MissingExpression(id))?
+            {
+                ExprNode::Column(name) => {
+                    columns.insert(name.clone());
+                }
+                ExprNode::Opaque {
+                    referenced_columns, ..
+                } => {
+                    columns.extend(referenced_columns.iter().cloned());
+                }
+                _ => pending.extend(self.children(id)?),
+            }
+        }
+        columns.retain(|name| self.row_sources.column_rows.contains_key(name));
+        Ok(self.row_sources.for_columns(&columns))
     }
 
     pub fn value(&mut self, id: ExprId) -> Result<Provenance, LineageError> {
@@ -289,9 +323,10 @@ impl<'a> Expressions<'a> {
                     height.may_drop_rows = true;
                 }
                 Function { name, args, .. } if has_distinct_height(name) => {
-                    height.order_sensitive |=
-                        !self.distinct_operand_multiset_is_order_invariant(args)?;
-                    presence.push(self.distinct_rows[&(id, self.nonempty_group)].clone());
+                    let (rows, order_sensitive) = &self.distinct_rows[&(id, self.nonempty_group)];
+                    height.order_sensitive |= *order_sensitive
+                        || !self.distinct_operand_multiset_is_order_invariant(args)?;
+                    presence.push(rows.clone());
                 }
                 Function {
                     name,
@@ -436,6 +471,14 @@ impl<'a> Expressions<'a> {
 
     fn many(&self, ids: &[ExprId]) -> Provenance {
         Provenance::merge(ids.iter().map(|&id| self.get(id).into_list_value()))
+    }
+
+    fn distinct_values(&self, args: &[ExprId]) -> Provenance {
+        Provenance::merge(
+            self.distinct_operands(args)
+                .map(|arg| self.get(arg).into_list_value()),
+        )
+        .observe_nulls()
     }
 
     fn with_operand_height(
@@ -672,11 +715,17 @@ impl<'a> Expressions<'a> {
                 value
             }
             ExprNode::Function { name, args, height } => match (name.as_str(), args.as_slice()) {
-                ("ListFunction.Length" | "ArrayFunction.Length", [expr]) => self
-                    .get(*expr)
-                    .list_length()
-                    .observe_nulls()
-                    .direct(Transformation, name, false),
+                ("ListFunction.Length" | "ArrayFunction.Length", [expr]) => {
+                    let receiver = self.get(*expr);
+                    let mut length =
+                        receiver
+                            .list_length()
+                            .observe_nulls()
+                            .direct(Transformation, name, false);
+                    length.outer_non_null = receiver.outer_non_null;
+                    length.outer_nulls = Some(Rc::new(receiver.outer_null_sources()));
+                    length
+                }
                 ("coalesce" | "fill_null", _) => {
                     Provenance::merge_choices(args.iter().map(|&arg| self.get(arg).observe_nulls()))
                         .transform_struct(name)
@@ -692,18 +741,10 @@ impl<'a> Expressions<'a> {
                     .direct(Transformation, name, false)
                     .with_non_null_outer(),
                 (name, _) if has_distinct_height(name) => {
-                    let multiset_height = self.projection_height(self.distinct_operands(args))?;
-                    // Sorting a scalar can broadcast it to the sort keys' height.
-                    let distinct_height =
-                        if multiset_height.is_fixed() && !multiset_height.has_series_literal {
-                            self.projection_height(args.iter().copied())?
-                        } else {
-                            multiset_height
-                        };
-                    let distinct_rows = distinct_height.operand_rows(self.row_sources);
-                    let rows = self
-                        .projection_height(args.iter().copied())?
-                        .operand_rows(self.row_sources);
+                    // Sort keys can change the input height without changing the values
+                    // within the multiset. Only drop the keys from value provenance.
+                    let height = self.projection_height(args.iter().copied())?;
+                    let rows = height.operand_rows(self.row_sources);
                     let values =
                         self.many(args)
                             .observe_nulls()
@@ -716,17 +757,17 @@ impl<'a> Expressions<'a> {
                     );
                     self.distinct_rows.insert(
                         (id, self.nonempty_group),
-                        Provenance::merge(
-                            self.distinct_operands(args)
-                                .map(|arg| self.get(arg).into_list_value()),
-                        )
-                        .observe_nulls()
-                        .with_control(
-                            &distinct_rows
-                                .presence
-                                .indirect(Filter, "distinct input rows"),
-                        )
-                        .indirect(FilterEffect, "distinct values"),
+                        (
+                            self.distinct_values(args)
+                                .with_control(
+                                    &rows
+                                        .presence
+                                        .clone()
+                                        .indirect(Filter, "distinct input rows"),
+                                )
+                                .indirect(FilterEffect, "distinct values"),
+                            height.order_sensitive,
+                        ),
                     );
                     if matches!(name, "unique" | "unique_stable") {
                         distinct
@@ -764,12 +805,7 @@ impl<'a> Expressions<'a> {
                         );
                         (non_null, sources)
                     });
-                    let mut values = if args.len() == 1
-                        && *height == FunctionHeight::Elementwise
-                        && first.file_origin.is_some()
-                    {
-                        first
-                    } else if length.is_some() {
+                    let mut values = if length.is_some() {
                         Provenance::merge([first, self.many(&args[1..])])
                     } else {
                         self.many(args)
@@ -876,6 +912,9 @@ impl<'a> Expressions<'a> {
                             "first" | "last" | "first_non_null" | "last_non_null" | "item",
                             [expr],
                         ) => self.select_values(*expr, Aggregation, name, Provenance::default()),
+                        ("n_unique" | "approx_n_unique", _) => {
+                            self.distinct_values(args).direct(Aggregation, name, true)
+                        }
                         _ => self.many(args).direct(
                             Aggregation,
                             name.strip_suffix("(ignore_nulls=false)").unwrap_or(name),
@@ -911,12 +950,15 @@ impl<'a> Expressions<'a> {
                 }
             }
             ExprNode::MinMaxBy { name, expr, by } => {
-                let values = self.select_values(
-                    *expr,
-                    Aggregation,
-                    name,
-                    self.get(*by).indirect(Sort, name),
-                );
+                let key = self.get(*by);
+                let values =
+                    self.select_values(*expr, Aggregation, name, key.clone().indirect(Sort, name));
+                // A nonempty group can still have no valid ranking key.
+                let key_nulls = Rc::new(key.outer_null_sources().indirect(Aggregation, name));
+                let nulls =
+                    Provenance::merge([values.outer_null_sources(), key_nulls.as_ref().clone()]);
+                let mut values = values.with_empty_reduction(&key_nulls);
+                values.outer_nulls = Some(Rc::new(nulls));
                 self.with_operand_height(values, name, [*expr, *by], false)?
             }
             ExprNode::Ternary {
@@ -1025,7 +1067,9 @@ impl<'a> Expressions<'a> {
                     self.get(*idx).indirect(Filter, "gather indices"),
                 )?;
                 if *scalar {
-                    let rows = self.projection_height([*expr])?.rows(self.row_sources);
+                    let rows = self
+                        .projection_height([*expr])?
+                        .operand_rows(self.row_sources);
                     value.outer_nulls = Some(Rc::new(Provenance::merge([
                         value.outer_null_sources(),
                         rows.presence.indirect(Filter, "scalar gather input rows"),
