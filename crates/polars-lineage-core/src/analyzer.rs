@@ -59,6 +59,7 @@ enum OrderEpoch {
     FrameSort(NodeId),
     ExprPermutation(NodeId, ExprId, bool),
     StableExprSort(usize),
+    Reversed(NodeId, Rc<expr::SortScope>),
     ExplodedWindow(Rc<ExplodedWindowPermutation>),
     FramePosition(NodeId),
     ScopedInput(NodeId, ExprId, bool),

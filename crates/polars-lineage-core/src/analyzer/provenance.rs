@@ -640,22 +640,31 @@ impl Provenance {
         let mut replacements = BTreeMap::new();
         for (path, steps) in &value.paths {
             if path.kind == Direct && steps.iter().any(|step| step.subtype == Some(Aggregation)) {
-                let identity = Path {
+                let unmasked = Path {
                     source: path.source.clone(),
                     kind: Direct,
                     masking: false,
                 };
-                if self
-                    .paths
-                    .get(&identity)
-                    .is_some_and(|steps| steps.iter().all(|step| step.subtype == Some(Identity)))
-                {
-                    replacements.insert(path.clone(), (identity, steps.clone()));
+                if let Some(receiver_steps) = self.paths.get(&unmasked).filter(|receiver_steps| {
+                    path.masking
+                        || receiver_steps
+                            .iter()
+                            .all(|step| step.subtype == Some(Identity))
+                }) {
+                    // Keep earlier transformations, but extend only the aggregated path.
+                    let mut steps = steps.clone();
+                    steps.extend(
+                        receiver_steps
+                            .iter()
+                            .filter(|step| step.subtype != Some(Identity))
+                            .cloned(),
+                    );
+                    replacements.insert(path.clone(), (unmasked, steps));
                 }
             }
         }
-        for (identity, _) in replacements.values() {
-            self.paths.remove(identity);
+        for (unmasked, _) in replacements.values() {
+            self.paths.remove(unmasked);
         }
         for (path, (_, steps)) in replacements {
             self.paths.entry(path).or_default().extend(steps);

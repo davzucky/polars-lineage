@@ -129,7 +129,7 @@ struct SortRows {
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct SortScope {
+pub(super) struct SortScope {
     epochs: Vec<OrderEpoch>,
     branches: Vec<(NodeId, Option<usize>)>,
     cartesian_sides: Vec<(NodeId, bool)>,
@@ -201,7 +201,7 @@ pub(super) struct Expressions<'a> {
     window_rows: BTreeMap<ScopedExpr, Rc<RowSources>>,
     list_aggregations: BTreeMap<ScopedExpr, ListAggregation>,
     struct_rows: BTreeMap<ScopedExpr, StructRows>,
-    distinct_rows: BTreeMap<ScopedExpr, (Provenance, bool)>,
+    distinct_rows: BTreeMap<ScopedExpr, (Provenance, bool, bool)>,
     memo: BTreeMap<ScopedExpr, Rc<Provenance>>,
     sort_rows: BTreeMap<ScopedExpr, SortRows>,
     permutation_rows: BTreeMap<ScopedExpr, Rc<RowSources>>,
@@ -396,10 +396,13 @@ impl<'a> Expressions<'a> {
             return Ok(Some(scope.as_ref().clone()));
         }
         let height = self.projection_height([id])?;
-        if !height.inherits_input && self.has_positional_operand(id)? {
+        if !height.inherits_input
+            && (height.has_series_literal || self.has_positional_operand(id)?)
+        {
             let mut rows = height.rows(&self.row_sources);
             let position = self.row_sources.positional_scope();
             rows.epochs = position.epochs;
+            rows.epochs.extend(height.effects.epochs);
             rows.branch_order = position.branch_order;
             return Ok(Some(rows));
         }
@@ -640,22 +643,16 @@ impl<'a> Expressions<'a> {
         receiver: Provenance,
     ) -> Result<(Provenance, ListAggregation), LineageError> {
         let height = self.projection_height([function])?;
-        let broadcasts = height.is_fixed()
-            && !height.has_series_literal
-            && self.literal_list_broadcast(function)?;
+        let broadcasts = !self.list_body_preserves_height(function)?;
         let uncertain = matches!(self.unaliased(function)?, ExprNode::Opaque { .. });
         let collects = !height.is_fixed() || height.has_series_literal;
         let mut value = self.get(function);
-        let broadcast_height = (broadcasts || uncertain).then(|| {
-            let mut rows =
-                Provenance::merge([receiver.list_length(), receiver.outer_null_sources()])
-                    .observe_nulls()
-                    .without_row_order();
-            // An unrecovered body can still change the number of emitted rows.
-            if uncertain {
-                rows = rows.with_control(&value);
-            }
-            rows.indirect(None, "list aggregation broadcast row count")
+        let broadcast_height = broadcasts.then(|| {
+            Provenance::merge([receiver.list_length(), receiver.outer_null_sources()])
+                .observe_nulls()
+                .without_row_order()
+                .with_control(&value)
+                .indirect(None, "list aggregation broadcast row count")
         });
         let mut exact = self.exact_dtypes(function, 0);
         if collects {
@@ -701,32 +698,55 @@ impl<'a> Expressions<'a> {
         Ok(false)
     }
 
-    // Polars broadcasts literal expressions that stay elementwise. A reduction
-    // of a literal still runs once per list, including on empty lists.
-    fn literal_list_broadcast(&self, function: ExprId) -> Result<bool, LineageError> {
-        let mut pending = vec![function];
+    // A reducer anchors a scalar result and element() anchors a collected list.
+    // Polars can still broadcast a nested aggregation under a scalar reducer.
+    fn list_body_preserves_height(&self, function: ExprId) -> Result<bool, LineageError> {
+        let mut anchored = false;
+        let mut pending = vec![(function, true)];
         let mut visited = BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
+        while let Some((id, needs_anchor)) = pending.pop() {
+            if !visited.insert((id, needs_anchor)) {
                 continue;
             }
+            use ExprNode::*;
             let expr = self.expression(id)?;
-            if matches!(
-                expr,
-                ExprNode::Literal {
-                    is_series: false,
-                    ..
+            let child_needs_anchor = match expr {
+                ListAgg { .. } | Opaque { .. } => return Ok(false),
+                _ if !needs_anchor => false,
+                Element | Len | Agg { .. } | Gather { scalar: true, .. } | MinMaxBy { .. } => {
+                    anchored = true;
+                    false
                 }
-            ) {
-                continue;
-            }
-            let children = self.children(id)?;
-            if children.is_empty() || !Self::is_elementwise(expr) {
-                return Ok(false);
-            }
-            pending.extend(children);
+                Literal {
+                    is_series: false, ..
+                }
+                | Sort { .. }
+                | Slice { .. }
+                | Filter { .. } => true,
+                Function { name, height, .. }
+                    if *height == FunctionHeight::Preserving
+                        || matches!(
+                            name.as_str(),
+                            "unique"
+                                | "unique_stable"
+                                | "drop_nulls"
+                                | "drop_nans"
+                                | "gather_every"
+                        ) =>
+                {
+                    true
+                }
+                Literal { .. } | Column(_) => return Ok(false),
+                _ if Self::is_elementwise(expr) => true,
+                _ => return Ok(false),
+            };
+            pending.extend(
+                self.children(id)?
+                    .into_iter()
+                    .map(|child| (child, child_needs_anchor)),
+            );
         }
-        Ok(true)
+        Ok(anchored)
     }
 
     fn ordered_body_rows(
@@ -773,13 +793,20 @@ impl<'a> Expressions<'a> {
         let mut multiplicity = Vec::new();
         let mut value_controls = Vec::new();
         let mut visited = BTreeSet::new();
-        let mut pending: Vec<_> = roots.into_iter().collect();
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
+        let mut pending: Vec<_> = roots.into_iter().map(|id| (id, true)).collect();
+        let mut operands = Vec::new();
+        while let Some((id, track_epochs)) = pending.pop() {
+            if !visited.insert((id, track_epochs)) {
                 continue;
             }
-            if let Some(rows) = self.permutation_rows.get(&(id, self.nonempty_group)) {
-                height.effects.epochs.extend(rows.epochs.clone());
+            let mut child_epochs = track_epochs;
+            if track_epochs {
+                if let Some(rows) = self.permutation_rows.get(&(id, self.nonempty_group)) {
+                    height.effects.epochs.extend(rows.epochs.clone());
+                    // A reverse can cancel a permutation from its receiver.
+                    child_epochs =
+                        !matches!(self.expression(id)?, Function { name, .. } if name == "reverse");
+                }
             }
             match self.expression(id)? {
                 // Reductions have a fixed height even when their value depends on input rows.
@@ -790,7 +817,7 @@ impl<'a> Expressions<'a> {
                     height.uses_frame_rows = true;
                 }
                 ListAgg { input, .. } => {
-                    pending.push(*input);
+                    operands.push(*input);
                     if let Some(rows) =
                         &self.list_aggregations[&(id, self.nonempty_group)].broadcast_height
                     {
@@ -817,7 +844,7 @@ impl<'a> Expressions<'a> {
                             multiplicity.push(controls.multiplicity.clone());
                         }
                     } else {
-                        pending.push(*expr);
+                        operands.push(*expr);
                     }
                 }
                 Window {
@@ -834,7 +861,9 @@ impl<'a> Expressions<'a> {
                         presence.push(partition);
                         let ordering =
                             if let Some(rows) = self.window_rows.get(&(id, self.nonempty_group)) {
-                                height.effects.epochs.extend(rows.epochs.clone());
+                                if track_epochs {
+                                    height.effects.epochs.extend(rows.epochs.clone());
+                                }
                                 &rows.ordering
                             } else {
                                 &self.row_sources.ordering
@@ -870,7 +899,7 @@ impl<'a> Expressions<'a> {
                     expr,
                     preserves_rows,
                 } => {
-                    pending.push(*expr);
+                    operands.push(*expr);
                     height.order_sensitive |= !self.permutation_equivariant([*expr])?;
                     let operand = self
                         .get(*expr)
@@ -885,32 +914,34 @@ impl<'a> Expressions<'a> {
                 }
                 Gather { scalar: true, .. } => {}
                 Gather { idx, .. } => {
-                    pending.push(*idx);
+                    operands.push(*idx);
                     height.may_drop_rows = true;
                     height.order_sensitive |= !self.permutation_equivariant([*idx])?;
                 }
                 Sort { expr } | SortBy { expr, .. } => {
                     let sort = &self.sort_rows[&(id, self.nonempty_group)];
-                    if let Some(rows) = &sort.rows {
-                        height.effects.epochs.extend(rows.epochs.clone());
+                    if track_epochs {
+                        if let Some(rows) = &sort.rows {
+                            height.effects.epochs.extend(rows.epochs.clone());
+                        }
                     }
                     if sort.preserves_input_height {
                         height.inherits_input = true;
                         height.scopes.extend(sort.rows.clone());
                     } else {
-                        pending.push(*expr);
-                        pending.extend(&sort.height_keys);
+                        operands.push(*expr);
+                        operands.extend(&sort.height_keys);
                     }
                 }
                 TopKBy { expr, k, by } => {
-                    pending.push(*expr);
-                    pending.extend(by);
+                    operands.push(*expr);
+                    operands.extend(by);
                     height.may_drop_rows = true;
                     height.order_sensitive |= !self.permutation_equivariant([*k])?;
                     presence.push(self.get(*k).indirect(FilterEffect, "top k limit"));
                 }
                 Filter { input, by } => {
-                    pending.extend([*input, *by]);
+                    operands.extend([*input, *by]);
                     height.may_drop_rows = true;
                     height.order_sensitive |= !self.permutation_equivariant([*input, *by])?;
                     value_controls.push(self.get(*by).indirect(FilterEffect, "filter predicate"));
@@ -920,7 +951,7 @@ impl<'a> Expressions<'a> {
                     offset,
                     length,
                 } => {
-                    pending.push(*input);
+                    operands.push(*input);
                     height.may_drop_rows = true;
                     height.order_sensitive |= !self.permutation_equivariant([*offset, *length])?;
                     value_controls.push(
@@ -929,7 +960,7 @@ impl<'a> Expressions<'a> {
                     );
                 }
                 Function { name, args, .. } if name == "extend_constant" && args.len() == 3 => {
-                    pending.push(args[0]);
+                    operands.push(args[0]);
                     height.order_sensitive |= !self.permutation_equivariant([args[2]])?;
                     presence.push(
                         self.get(args[2])
@@ -937,13 +968,14 @@ impl<'a> Expressions<'a> {
                     );
                 }
                 Function { name, args, .. } if name == "gather_every" && args.len() == 1 => {
-                    pending.push(args[0]);
+                    operands.push(args[0]);
                     height.may_drop_rows = true;
                 }
-                Function { name, args, .. } if has_distinct_height(name) => {
-                    let (rows, order_sensitive) = &self.distinct_rows[&(id, self.nonempty_group)];
-                    height.order_sensitive |= *order_sensitive
-                        || !self.distinct_operand_multiset_is_order_invariant(args)?;
+                Function { name, .. } if has_distinct_height(name) => {
+                    let (rows, order_sensitive, positional) =
+                        &self.distinct_rows[&(id, self.nonempty_group)];
+                    height.has_series_literal |= positional;
+                    height.order_sensitive |= *order_sensitive;
                     presence.push(rows.clone());
                 }
                 Function {
@@ -955,7 +987,7 @@ impl<'a> Expressions<'a> {
                     let uses_rows = *behavior != FunctionHeight::Generating
                         || matches!(name.as_str(), "argwhere" | "arg_where");
                     if uses_rows {
-                        pending.extend(height_operands(name, args));
+                        operands.extend(height_operands(name, args));
                     }
                     if !matches!(
                         behavior,
@@ -963,6 +995,7 @@ impl<'a> Expressions<'a> {
                     ) {
                         height.may_drop_rows = true;
                         height.order_sensitive |= uses_rows
+                            && !self.frame_order_independent(args)?
                             && (!matches!(name.as_str(), "drop_nulls" | "drop_nans" | "mode")
                                 || !self.distinct_operand_multiset_is_order_invariant(args)?);
                         let controls = match (name.as_str(), args.as_slice()) {
@@ -994,8 +1027,9 @@ impl<'a> Expressions<'a> {
                 | Cast { .. }
                 | Ternary { .. }
                 | Struct { .. }
-                | ConcatList { .. } => pending.extend(self.children(id)?),
+                | ConcatList { .. } => operands.extend(self.children(id)?),
             }
+            pending.extend(operands.drain(..).map(|operand| (operand, child_epochs)));
         }
         height.effects.presence = Provenance::merge(presence);
         height.effects.multiplicity = Provenance::merge(multiplicity);
@@ -2129,7 +2163,10 @@ impl<'a> Expressions<'a> {
                                         .indirect(Filter, "distinct input rows"),
                                 )
                                 .indirect(FilterEffect, "distinct values"),
-                            height.order_sensitive,
+                            height.order_sensitive
+                                || (!self.frame_order_independent(args)?
+                                    && !self.distinct_operand_multiset_is_order_invariant(args)?),
+                            height.has_series_literal,
                         ),
                     );
                     if matches!(name, "unique" | "unique_stable") {
@@ -2778,8 +2815,10 @@ impl<'a> Expressions<'a> {
         if deferred_order || self.observes_input_order(id)? {
             let operands = self.children(id)?;
             let scope = self.referenced_rows(operands.iter().copied())?;
-            let height = self.projection_height(operands)?;
-            let ordering = if height.is_fixed() {
+            let height = self.projection_height(operands.iter().copied())?;
+            let ordering = if height.is_fixed()
+                || (height.has_series_literal && self.frame_order_independent(&operands)?)
+            {
                 Provenance::default()
             } else {
                 scope.as_ref().unwrap_or(&self.row_sources).ordering.clone()
@@ -2893,9 +2932,31 @@ impl<'a> Expressions<'a> {
                             .clone()
                     }
                 };
-                let epoch = OrderEpoch::ExprPermutation(self.node, id, self.nonempty_group);
                 scope.ordering = input_order.clone();
-                scope.add_epoch(&epoch, &input_order);
+                if matches!(expr, ExprNode::Function { name, .. } if name == "reverse") {
+                    let domain = self.sort_domain.base;
+                    let base = SortScope::from(&scope);
+                    let previous = scope.epochs.keys().find(|epoch| {
+                        let OrderEpoch::Reversed(parent_domain, parent) = epoch else {
+                            return false;
+                        };
+                        *parent_domain == domain
+                            && parent.branches == base.branches
+                            && parent.cartesian_sides == base.cartesian_sides
+                            && parent
+                                .epochs
+                                .iter()
+                                .eq(base.epochs.iter().filter(|key| key != epoch))
+                    });
+                    if let Some(epoch) = previous.cloned() {
+                        scope.epochs.remove(&epoch);
+                    } else {
+                        scope.add_epoch(&OrderEpoch::Reversed(domain, Rc::new(base)), &input_order);
+                    }
+                } else {
+                    let epoch = OrderEpoch::ExprPermutation(self.node, id, self.nonempty_group);
+                    scope.add_epoch(&epoch, &input_order);
+                }
                 self.permutation_rows
                     .insert((id, self.nonempty_group), Rc::new(scope));
             }

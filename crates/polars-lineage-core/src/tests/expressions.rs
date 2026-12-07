@@ -4137,3 +4137,173 @@ fn exact_sort_preserves_order_dependencies_that_change_values() {
         );
     }
 }
+
+#[test]
+fn nested_list_broadcast_preserves_frame_height_dependencies() {
+    let result = analyze(&plan(
+        [
+            memory(0, &["x", "g"]),
+            PlanNode::Select {
+                input: 0,
+                exprs: vec![named("v", 7)],
+                schema: schema(&["v"]),
+            },
+            PlanNode::Select {
+                input: 1,
+                exprs: vec![named("out", 8)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("g"),
+            ExprNode::Window {
+                function: 0,
+                partition_by: vec![1],
+                order_by: vec![],
+                order_options: None,
+                join_mapping: true,
+                explode_mapping: false,
+                rolling: false,
+            },
+            ExprNode::Element,
+            ExprNode::Agg {
+                name: "implode".into(),
+                args: vec![3],
+            },
+            literal(),
+            ExprNode::ListAgg {
+                input: 4,
+                function: 5,
+            },
+            ExprNode::ListAgg {
+                input: 2,
+                function: 6,
+            },
+            ExprNode::Len,
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        refs(deps(&result, "out")),
+        [("dataframe_0", "*"), ("dataframe_0", "g")]
+    );
+}
+
+#[test]
+fn unique_literal_series_keeps_alignment_without_reading_frame_order() {
+    let result = expressions([
+        ExprNode::Literal {
+            value: "[1, 2, 3]".into(),
+            dtype: "Int64".into(),
+            is_series: true,
+            non_null: true,
+        },
+        ExprNode::Function {
+            name: "unique_stable".into(),
+            args: vec![0],
+            height: FunctionHeight::Changing,
+            options: None,
+        },
+        col("a"),
+        col("b"),
+        ExprNode::SortBy {
+            expr: 2,
+            by: vec![3],
+            stable: None,
+        },
+        ExprNode::BinaryExpr {
+            left: 1,
+            op: "Operator.Multiply".into(),
+            right: 4,
+        },
+        ExprNode::Agg {
+            name: "sum".into(),
+            args: vec![5],
+        },
+    ]);
+    assert_eq!(
+        refs(deps(&result, "out")),
+        [("dataframe_0", "a"), ("dataframe_0", "b")]
+    );
+}
+
+#[test]
+fn reverse_alignment_is_shared_and_reversible() {
+    let reverse = |expr| ExprNode::Function {
+        name: "reverse".into(),
+        args: vec![expr],
+        height: FunctionHeight::Preserving,
+        options: None,
+    };
+    for (right, order_dependent) in [(4, false), (0, true), (5, false)] {
+        let result = expressions([
+            col("a"),
+            col("b"),
+            col("c"),
+            reverse(0),
+            reverse(1),
+            reverse(3),
+            ExprNode::BinaryExpr {
+                left: if right == 5 { 0 } else { 3 },
+                op: "Operator.Multiply".into(),
+                right,
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![6],
+            },
+            ExprNode::Window {
+                function: 7,
+                partition_by: vec![],
+                order_by: vec![2],
+                order_options: Some(WindowOrderOptions::default()),
+                join_mapping: false,
+                explode_mapping: false,
+                rolling: false,
+            },
+        ]);
+        assert_eq!(
+            refs(deps(&result, "out")).contains(&("dataframe_0", "c")),
+            order_dependent
+        );
+    }
+}
+
+#[test]
+fn masked_list_aggregation_absorbs_transformed_receiver_null_path() {
+    let result = expressions([
+        col("a"),
+        ExprNode::Cast {
+            expr: 0,
+            dtype: "List(Int64)".into(),
+            options: None,
+        },
+        ExprNode::Len,
+        ExprNode::ListAgg {
+            input: 1,
+            function: 2,
+        },
+        ExprNode::Function {
+            name: "abs".into(),
+            args: vec![3],
+            height: FunctionHeight::Elementwise,
+            options: None,
+        },
+    ]);
+    let [dep] = deps(&result, "out") else {
+        panic!("expected a single list source");
+    };
+    let [abs] = dep
+        .transformations
+        .iter()
+        .filter(|step| step.description == "abs")
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("expected a single abs transformation");
+    };
+    assert_eq!(
+        (abs.r#type, &abs.subtype, abs.masking),
+        (Direct, &Some(Transformation), true)
+    );
+}

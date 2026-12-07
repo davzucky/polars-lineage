@@ -187,7 +187,15 @@ impl<'py> Walker<'_, 'py> {
             stack.extend(children.into_iter().rev());
         }
         for (description, ids) in opaque {
-            self.finish_opaque(&description, &output_name, scope, ids, &mut next)?;
+            let whole_expression = ids == [root];
+            self.finish_opaque(
+                &description,
+                &output_name,
+                scope,
+                ids,
+                whole_expression,
+                &mut next,
+            )?;
         }
         for window in windows {
             self.expand_window_order(window);
@@ -315,6 +323,7 @@ impl<'py> Walker<'_, 'py> {
         output_name: &str,
         scope: &[FieldSchema],
         ids: Vec<ExprId>,
+        whole_expression: bool,
         next: &mut ExprId,
     ) -> PyResult<()> {
         if self.explain_plan.is_none() {
@@ -340,6 +349,7 @@ impl<'py> Walker<'_, 'py> {
             "list.eval" | "arr.eval" | "array.eval" => &[
                 ".list.eval(",
                 ".list.agg(",
+                ".cumulative_eval(",
                 ".array.eval(",
                 ".arr.eval(",
                 ".array.agg(",
@@ -355,7 +365,7 @@ impl<'py> Walker<'_, 'py> {
             output_name,
             markers,
             scope,
-            ids.len(),
+            (ids.len(), whole_expression),
         );
         for (i, id) in ids.into_iter().enumerate() {
             let (marker, referenced_columns, display) = match recovered.as_ref() {
@@ -394,6 +404,7 @@ impl<'py> Walker<'_, 'py> {
             }
             let description = match marker {
                 Some(".list.eval(" | ".list.agg(") => "opaque_udf:list.eval",
+                Some(".cumulative_eval(") => "opaque_udf:cumulative_eval",
                 Some(".arr.eval(" | ".array.eval(" | ".arr.agg(" | ".array.agg(") => {
                     "opaque_udf:arr.eval"
                 }
@@ -1055,7 +1066,7 @@ fn explained_operands<'a>(
     output_name: &str,
     markers: &'a [&'a str],
     scope: &[FieldSchema],
-    count: usize,
+    (count, whole_expression): (usize, bool),
 ) -> Option<Vec<Operand<'a>>> {
     let mut expressions = plan.to_owned();
     // Polars displays column names verbatim, including quotes and newlines.
@@ -1119,9 +1130,11 @@ fn explained_operands<'a>(
             let columns = named_columns(candidate);
             let alias = candidate
                 .rsplit_once(".alias(")
-                .and_then(|(_, alias)| quoted(alias).filter(|(_, end)| &alias[*end..] == ")"))
-                .map(|(name, _)| name);
-            let matches = alias.as_deref().or_else(|| {
+                .and_then(|(receiver, alias)| {
+                    let (name, end) = quoted(alias)?;
+                    (&alias[end..] == ")").then_some((receiver, name))
+                });
+            let matches = alias.as_ref().map(|(_, name)| name.as_str()).or_else(|| {
                 if candidate.starts_with("len()") {
                     Some("len")
                 } else if output_name == "literal" && columns.is_empty() {
@@ -1137,9 +1150,17 @@ fn explained_operands<'a>(
             {
                 continue;
             }
-            let mut operands = opaque_operands(candidate, markers);
+            let expression = alias.as_ref().map_or(candidate, |(receiver, _)| receiver);
+            let mut operands = opaque_operands(expression, markers);
             if operands.len() != count {
                 operands = vec![(None, columns, None); count];
+            } else if whole_expression && markers.contains(&".list.agg(") {
+                // The visitor stopped at the root. Only a complete call can
+                // describe that node, even if there is a nested list marker.
+                let (marker, _, display) = &operands[0];
+                if display.as_deref() != Some(expression) {
+                    operands[0] = (*marker, columns, None);
+                }
             }
             if let Some(existing) = &mut recovered {
                 for ((marker, columns, display), (new_marker, new_columns, new_display)) in
@@ -1347,6 +1368,7 @@ fn recover_builtin(
     } else {
         let mut nesting = 0usize;
         let mut open = None;
+        let mut end = None;
         for (position, ch) in punctuation(display) {
             match ch {
                 '(' | '[' | '{' => {
@@ -1355,11 +1377,19 @@ fn recover_builtin(
                     }
                     nesting += 1;
                 }
-                ')' | ']' | '}' => nesting = nesting.checked_sub(1)?,
+                ')' | ']' | '}' => {
+                    nesting = nesting.checked_sub(1)?;
+                    if nesting == 0 {
+                        end = (ch == ')').then_some(position + 1);
+                    }
+                }
                 _ => {}
             }
         }
         let open = open?;
+        if nesting != 0 || end != Some(display.len()) {
+            return None;
+        }
         if open == 0 {
             return recover_builtin(
                 display.get(1..)?.strip_suffix(')')?,
@@ -1403,12 +1433,23 @@ fn recover_builtin(
             }
             (
                 "",
-                "implode" | "first" | "last" | "first_non_null" | "last_non_null" | "item" | "sum"
-                | "mean" | "median" | "product" | "count" | "len" | "null_count" | "n_unique"
+                "implode" | "first" | "last" | "first_non_null" | "last_non_null" | "sum" | "mean"
+                | "median" | "product" | "count" | "len" | "null_count" | "n_unique"
                 | "approx_n_unique" | "arg_min" | "arg_max" | "nan_min" | "nan_max",
                 "",
             )
-            | ("", "min" | "max", "" | "propagate_nulls" | "ignore_nulls")
+            | ("", "item", "" | "allow_empty=true" | "allow_empty=false")
+            | (
+                "",
+                "min" | "max",
+                ""
+                | "propagate_nulls"
+                | "ignore_nulls"
+                | "propagate_nulls=true"
+                | "propagate_nulls=false"
+                | "ignore_nulls=true"
+                | "ignore_nulls=false",
+            )
             | ("", "std" | "var" | "skew" | "kurtosis" | "entropy", _) => ExprNode::Agg {
                 name: method.into(),
                 args: vec![expr],

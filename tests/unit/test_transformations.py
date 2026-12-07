@@ -2,6 +2,7 @@ import json
 import sys
 from datetime import date, datetime, time, timedelta
 from io import BytesIO
+from itertools import permutations
 from pathlib import Path
 from typing import Any
 
@@ -6230,3 +6231,194 @@ def test_exact_self_sort_discards_only_order_dependencies(validate_event: Any) -
         query = frame.select(out=1.0 / items.list.first())
         assert query.collect()["out"].to_list() == [sign] * 2
         assert _round20_refs(query, validate_event) == {"A.*", "A.g", "A.w", "A.x"}
+
+
+def test_cumulative_eval_keeps_nested_list_aggregation_operands(validate_event: Any) -> None:
+    x, y, e = pl.col("x"), pl.col("y"), pl.element()
+    for weights, expected in [([0, 0], [3, 4]), ([0, 10], [3, 14])]:
+        frame = _round20_source("A", x=[[1, 2], [4]], y=weights, w=[0, 1], unused=[0, 0])
+        values = x.list.agg(e.reverse()).list.agg(e.sum()) + y
+        query = frame.sort("w").select(out=values.cumulative_eval(e.max()))
+        assert query.collect()["out"].to_list() == expected
+        assert _round20_refs(query, validate_event) == {"A.w", "A.x", "A.y"}
+        nested = frame.sort("w").select(
+            out=values.cumulative_eval(e.max()).abs() + x.list.agg(e.len())
+        )
+        assert nested.collect()["out"].to_list() == [expected[0] + 2, expected[1] + 1]
+        assert _round20_refs(nested, validate_event) == {"A.w", "A.x", "A.y"}
+
+    lists = _round20_source("A", x=[[1, 2], [4]], y=[[0, 0], None])
+    lengths = lists.select(out=(x.list.agg(e.reverse()) + y).list.len())
+    assert lengths.collect()["out"].to_list() == [2, None]
+    assert _round20_refs(lengths, validate_event) == {"A.x", "A.y"}
+
+
+@pytest.mark.parametrize(
+    ("body", "broadcasts"),
+    [
+        (pl.element().implode().list.agg(pl.lit(1)), True),
+        (pl.element().implode().list.agg(pl.lit(1)).sum(), True),
+        (pl.lit(1), True),
+        (pl.lit(-1).abs(), True),
+        (pl.lit(0.5).arctan().first(), False),
+    ],
+    ids=["nested", "reduced-nested", "literal", "transformed-literal", "opaque-receiver"],
+)
+def test_list_aggregation_height_keeps_unproven_broadcasts(
+    body: pl.Expr, broadcasts: bool, validate_event: Any
+) -> None:
+    for lists, count in [([[1, 2], [3]], 3), ([[1, 2, 3], [4, 5, 6]], 6)]:
+        frame = _round20_source("A", x=lists)
+        values = frame.select(v=pl.col("x").list.agg(body))
+        height = values.with_row_index("i").select(out=pl.col("i").max())
+        expected = count if broadcasts else 2
+        assert height.collect().item() == expected - 1
+        assert _round20_refs(height, validate_event) == {"A.*", "A.x"}
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        lambda v: v.unique(maintain_order=True),
+        lambda v: v.reverse(),
+        lambda v: v.sort(),
+        lambda v: v + 1,
+        lambda v: v.cast(pl.Int32),
+        lambda v: v.drop_nulls(),
+        lambda v: v.slice(0, 3),
+        lambda v: v.head(3),
+        lambda v: v.tail(3),
+        lambda v: v.shift(1),
+    ],
+    ids=[
+        "stable-unique",
+        "reverse",
+        "sort",
+        "add",
+        "cast",
+        "drop-nulls",
+        "slice",
+        "head",
+        "tail",
+        "shift",
+    ],
+)
+def test_transformed_literal_series_keep_positional_alignment(
+    transform: Any, validate_event: Any
+) -> None:
+    weights = transform(pl.lit(pl.Series([1, 2, 3])))
+    x = pl.col("x")
+    outcomes = [set(), set()]
+    for keys in ([0, 1, 2], [1, 0, 2]):
+        frame = _round20_source("A", x=[1, 2, 5], w=keys, g=[0, 0, 0])
+        for i, (expr, refs) in enumerate(
+            [
+                ((weights * x.sort_by("w")).sum(), {"A.w", "A.x"}),
+                ((weights * x).sum().over("g", order_by="w"), {"A.g", "A.w", "A.x"}),
+            ]
+        ):
+            query = frame.select(out=expr)
+            outcomes[i].add(query.collect()["out"][0])
+            assert _round20_refs(query, validate_event) == refs
+        constant = frame.sort("w").select(out=weights.sum())
+        assert not _round20_refs(constant, validate_event)
+    assert all(len(result) == 2 for result in outcomes)
+
+
+def test_reverse_shares_alignment_and_cancels_but_shift_does_not(validate_event: Any) -> None:
+    x, y = pl.col("x"), pl.col("y")
+    results = [set() for _ in range(4)]
+    for keys in permutations(range(3)):
+        frame = _round20_source("A", x=[1, 2, 5], y=[2, 3, 4], g=[0] * 3, w=list(keys))
+        for i, (pair, refs) in enumerate(
+            [
+                (x.reverse() * y.reverse(), {"A.g", "A.x", "A.y"}),
+                (x.reverse() * x, {"A.g", "A.w", "A.x"}),
+                (x.reverse().reverse() * x, {"A.g", "A.x"}),
+                (x.shift(1) * y.shift(1), {"A.g", "A.w", "A.x", "A.y"}),
+            ]
+        ):
+            query = frame.select(out=pair.sum().over("g", order_by="w"))
+            collected = query.collect()["out"].to_list()
+            assert collected == [collected[0]] * 3
+            results[i].add(collected[0])
+            assert _round20_refs(query, validate_event) == refs
+    assert results == [{28}, {14, 21, 29}, {30}, {8, 22, 26}]
+
+
+def test_list_length_masks_cast_receiver_paths(validate_event: Any) -> None:
+    frame = _round20_source("A", x=pl.Series([[1, None], [], None], dtype=pl.List(pl.Int32)))
+    receiver = pl.col("x").cast(pl.List(pl.Int64))
+    for body in (
+        receiver.list.agg(pl.len()).abs(),
+        receiver.list.len().abs(),
+        receiver.list.agg(pl.len().abs()),
+    ):
+        query = frame.select(out=body)
+        assert query.collect()["out"].to_list() == [2, 0, None]
+        steps = _validated_facet(query, validate_event)["fields"]["out"]["inputFields"][0][
+            "transformations"
+        ]
+        assert [
+            (step["type"], step["subtype"], step["masking"])
+            for step in steps
+            if step["description"] == "abs"
+        ] == [("DIRECT", "TRANSFORMATION", True)]
+
+
+@pytest.mark.parametrize("allow_empty", [False, True])
+def test_list_item_keeps_value_lineage_without_changing_height(
+    allow_empty: bool, validate_event: Any
+) -> None:
+    for lists in ([[], [1]], [[1], []]) if allow_empty else ([[1], [2]], [[2], [1]]):
+        frame = _round20_source("A", x=lists)
+        values = frame.select(out=pl.col("x").list.agg(pl.element().item(allow_empty=allow_empty)))
+        assert values.collect()["out"].to_list() == [items[0] if items else None for items in lists]
+        assert _round20_refs(values, validate_event) == {"A.x"}
+        height = values.with_row_index("i").select(out=pl.col("i").max())
+        assert height.collect().item() == 1
+        assert _round20_refs(height, validate_event) == {"A.*"}
+
+
+@pytest.mark.parametrize(
+    ("method", "options"),
+    [
+        ("first", {"ignore_nulls": True}),
+        ("last", {"ignore_nulls": True}),
+        ("any", {"ignore_nulls": False}),
+        ("all", {"ignore_nulls": False}),
+        ("std", {"ddof": 0}),
+        ("var", {"ddof": 0}),
+        ("quantile", {"quantile": 0.5, "interpolation": "linear"}),
+        ("skew", {"bias": False}),
+        ("kurtosis", {"bias": False, "fisher": False}),
+        ("entropy", {"base": 2.0, "normalize": False}),
+    ],
+)
+def test_list_scalar_reducer_options_preserve_height(
+    method: str, options: dict[str, Any], validate_event: Any
+) -> None:
+    values = [[False, None], [True]] if method in {"any", "all"} else [[1, 2, 5], [1, 3, None]]
+    frame = _round20_source("A", x=values)
+    query = frame.select(out=pl.col("x").list.agg(getattr(pl.element(), method)(**options)))
+    height = query.with_row_index("i").select(out=pl.col("i").max())
+    assert height.collect().item() == 1
+    assert _round20_refs(height, validate_event) == {"A.*"}
+    assert any(
+        field == "x" and kind == "DIRECT" and subtype == "AGGREGATION"
+        for field, kind, subtype, _ in _steps(_validated_facet(query, validate_event), "out")
+    )
+
+
+def test_reverse_does_not_cancel_across_different_frame_orders(validate_event: Any) -> None:
+    x = pl.col("x")
+    for keys, expected in [([0, 1, 2], 30), ([1, 0, 2], 17)]:
+        frame = _round20_source("A", x=[1, 2, 5], w=[0, 1, 2], k=keys)
+        query = (
+            frame.sort("w")
+            .with_columns(rx=x.reverse())
+            .sort("k")
+            .select(out=(pl.col("rx").reverse() * x).sum())
+        )
+        assert query.collect().item() == expected
+        assert _round20_refs(query, validate_event) == {"A.k", "A.w", "A.x"}
