@@ -306,8 +306,22 @@ fn horizontal_concat_maps_columns_and_rejects_ambiguous_names() {
         [],
     );
     let out = analyze(&graph).unwrap();
-    assert_eq!(refs(deps(&out, "a")), [("dataframe_0", "a")]);
-    assert_eq!(refs(deps(&out, "b")), [("dataframe_1", "b")]);
+    assert_eq!(
+        refs(deps(&out, "a")),
+        [
+            ("dataframe_0", "*"),
+            ("dataframe_0", "a"),
+            ("dataframe_1", "*")
+        ]
+    );
+    assert_eq!(
+        refs(deps(&out, "b")),
+        [
+            ("dataframe_0", "*"),
+            ("dataframe_1", "*"),
+            ("dataframe_1", "b")
+        ]
+    );
     graph.nodes.insert(1, memory(1, &["a", "b"]));
     assert_eq!(
         analyze(&graph),

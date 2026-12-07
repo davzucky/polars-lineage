@@ -59,7 +59,7 @@ pub(super) fn map_columns(
             columns: exploded, ..
         } => {
             for name in exploded {
-                let mut value = lookup(name)?.explode();
+                let mut value = lookup(name)?.explode(exploded.len() > 1);
                 value.is_frame_constant_scalar = false;
                 output.insert(name.clone(), value);
             }

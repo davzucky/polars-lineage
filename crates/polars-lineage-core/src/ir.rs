@@ -156,6 +156,11 @@ pub enum PlanNode {
         #[serde(default)]
         include_file_paths: Option<String>,
     },
+    /// A literal zero slice lowered to a scan by Polars before traversal.
+    EmptySliceScan {
+        scan_id: usize,
+        schema: Vec<FieldSchema>,
+    },
     DataFrameScan {
         scan_id: usize,
         schema: Vec<FieldSchema>,
@@ -284,6 +289,7 @@ impl PlanNode {
         match self {
             Self::Scan { schema, .. }
             | Self::DataFrameScan { schema, .. }
+            | Self::EmptySliceScan { schema, .. }
             | Self::PythonScan { schema, .. }
             | Self::Select { schema, .. }
             | Self::HStack { schema, .. }

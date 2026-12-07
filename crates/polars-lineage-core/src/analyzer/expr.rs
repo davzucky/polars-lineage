@@ -12,7 +12,8 @@ use crate::LineageError;
 
 use super::provenance::{Columns, Provenance};
 use super::{
-    broadcast_height, postorder, slice_height, OrderEpoch, ReverseDomain, RowSources, SortDomain,
+    broadcast_height, multiplied_height, postorder, slice_height, sliced_height, CollectedHeights,
+    OrderEpoch, ReverseDomain, RowSources, SortDomain,
 };
 
 #[derive(Default)]
@@ -33,6 +34,7 @@ pub(super) struct ProjectionHeight {
     // A sibling's scalar exploded window can vary the row count without
     // removing its last row when the input is nonempty.
     sibling_counts: Option<(Provenance, Provenance)>,
+    collected_height: Option<Provenance>,
 }
 
 impl ProjectionHeight {
@@ -102,6 +104,8 @@ impl ProjectionHeight {
         }
         if self.exact.is_some() {
             rows.clear_height();
+        } else if let Some(height) = &self.collected_height {
+            rows.set_height(height.clone(), Provenance::default());
         }
         rows
     }
@@ -273,6 +277,7 @@ pub(super) struct Expressions<'a> {
     pub node: NodeId,
     row_sources: Cow<'a, RowSources>,
     input_height: Option<usize>,
+    collected_heights: Option<&'a CollectedHeights>,
     exact_heights: BTreeMap<ScopedExpr, Option<usize>>,
     element: Option<ListElement>,
     nonempty_group: bool,
@@ -327,6 +332,7 @@ impl<'a> Expressions<'a> {
             node,
             row_sources,
             input_height: None,
+            collected_heights: None,
             exact_heights: BTreeMap::new(),
             element: None,
             nonempty_group: false,
@@ -348,6 +354,18 @@ impl<'a> Expressions<'a> {
     pub fn with_input_height(mut self, height: Option<usize>) -> Self {
         self.input_height = height;
         self
+    }
+
+    pub fn with_collected_heights(mut self, heights: &'a CollectedHeights) -> Self {
+        self.collected_heights = Some(heights);
+        self
+    }
+
+    fn collected_height(&self, id: ExprId) -> Option<&(Option<usize>, Provenance)> {
+        let ExprNode::Column(name) = self.unaliased(id).ok()? else {
+            return None;
+        };
+        self.collected_heights?.get(name)
     }
 
     pub fn set_nonempty_group(&mut self, nonempty: bool) {
@@ -1034,22 +1052,21 @@ impl<'a> Expressions<'a> {
                 self.integer_literal(*length)?
                     .and_then(|n| usize::try_from(n).ok()),
             ) {
-                (Some(height), Some(offset), Some(len)) => {
-                    Some(slice_height(height, offset, Some(len)))
-                }
+                (_, _, Some(0)) => Some(0),
+                (height, Some(offset), Some(len)) => sliced_height(height, offset, Some(len)),
                 _ => None,
             },
             Explode {
                 expr,
                 preserves_rows,
                 options,
-            } => self.exact_height(*expr).and_then(|height| {
-                if height == 0 {
-                    Some(0)
-                } else {
-                    height.checked_mul(self.get(*expr).explode_width(*preserves_rows, *options)?)
-                }
-            }),
+            } => match self.collected_height(*expr) {
+                Some((exact, _)) => *exact,
+                None => multiplied_height(
+                    self.exact_height(*expr),
+                    self.get(*expr).explode_width(*preserves_rows, *options),
+                ),
+            },
             Function {
                 name,
                 args,
@@ -1095,6 +1112,27 @@ impl<'a> Expressions<'a> {
         }
     }
 
+    fn literal_slice_bounds(
+        &self,
+        offset: ExprId,
+        length: ExprId,
+    ) -> Result<(Option<i128>, Option<usize>), LineageError> {
+        Ok((
+            self.integer_literal(offset)?,
+            self.integer_literal(length)?
+                .and_then(|len| usize::try_from(len).ok()),
+        ))
+    }
+
+    fn slice_retains_all(&self, input: ExprId, offset: Option<i128>, len: Option<usize>) -> bool {
+        self.exact_height(input)
+            .zip(offset)
+            .zip(len)
+            .is_some_and(|((height, offset), len)| {
+                slice_height(height, offset, Some(len)) == height
+            })
+    }
+
     pub fn projection_height(
         &self,
         roots: impl IntoIterator<Item = ExprId>,
@@ -1109,6 +1147,12 @@ impl<'a> Expressions<'a> {
         let mut visited = BTreeSet::new();
         let mut pending: Vec<_> = roots.into_iter().map(|id| (id, true)).collect();
         height.exact = broadcast_height(pending.iter().map(|&(id, _)| self.exact_height(id)));
+        if let [(id, _)] = pending.as_slice() {
+            if let Explode { expr, .. } = self.unaliased(*id)? {
+                height.collected_height =
+                    self.collected_height(*expr).map(|(_, deps)| deps.clone());
+            }
+        }
         let mut operands = Vec::new();
         while let Some((id, track_epochs)) = pending.pop() {
             if !visited.insert((id, track_epochs)) {
@@ -1225,12 +1269,24 @@ impl<'a> Expressions<'a> {
                     options,
                 } => {
                     operands.push(*expr);
-                    height.order_sensitive |= !self.permutation_equivariant([*expr])?;
+                    height.order_sensitive |= !match self.unaliased(*expr)? {
+                        ConcatList { length_args, .. }
+                        | ConcatArray {
+                            array_args: length_args,
+                            ..
+                        } => {
+                            // Scalar operands can provide rows, but their values and
+                            // permutation cannot change a concatenated container's width.
+                            self.permutation_equivariant(length_args.iter().copied())?
+                        }
+                        _ => self.permutation_equivariant([*expr])?,
+                    };
                     let list = self.get(*expr);
                     if let Some(width) = list.explode_width(*preserves_rows, *options) {
                         height.changes_input_height |= width != 1;
                         height.may_drop_rows |= width == 0;
                     } else {
+                        height.changes_input_height = true;
                         let operand = self
                             .with_cardinality_rows(list.list_length(), [*expr])?
                             .indirect(None, "explode row cardinality");
@@ -1285,12 +1341,17 @@ impl<'a> Expressions<'a> {
                     length,
                 } => {
                     operands.push(*input);
-                    height.may_drop_rows = true;
-                    height.order_sensitive |= !self.permutation_equivariant([*offset, *length])?;
-                    value_controls.push(
-                        self.many(&[*offset, *length])
-                            .indirect(FilterEffect, "slice bounds"),
-                    );
+                    let (start, len) = self.literal_slice_bounds(*offset, *length)?;
+                    if !self.slice_retains_all(*input, start, len) {
+                        height.may_drop_rows = true;
+                        height.changes_input_height = true;
+                        height.order_sensitive |=
+                            !self.permutation_equivariant([*offset, *length])?;
+                        value_controls.push(
+                            self.many(&[*offset, *length])
+                                .indirect(FilterEffect, "slice bounds"),
+                        );
+                    }
                 }
                 Function { name, args, .. } if name == "extend_constant" && args.len() == 3 => {
                     operands.push(args[0]);
@@ -1346,7 +1407,12 @@ impl<'a> Expressions<'a> {
                             ("repeat" | "RangeFunction.LinearSpace", [.., count]) => {
                                 self.get(*count)
                             }
-                            ("drop_nulls" | "drop_nans", _) => self.unordered_values(args),
+                            ("drop_nulls", [arg]) => self
+                                .get(*arg)
+                                .without_null_padding()
+                                .outer_null_sources()
+                                .without_row_order(),
+                            ("drop_nans", _) => self.unordered_values(args),
                             _ => self.many(args),
                         };
                         let controls = if uses_rows {
@@ -1622,23 +1688,31 @@ impl<'a> Expressions<'a> {
                 Some(Struct { fields }) if depth == 0 && kind == ExactDtype::Ordered => {
                     pending.extend(fields.iter().map(|field| child(field.expr, depth, kind)));
                 }
-                Some(StructField { expr, name }) => match self.unaliased(*expr) {
-                    Ok(Struct { fields }) => {
-                        let Some(field) = fields.iter().find(|field| field.output_name == *name)
-                        else {
-                            return false;
-                        };
-                        pending.push(child(field.expr, depth, kind));
+                Some(StructField { expr, name }) => {
+                    let mut structure = self.unaliased(*expr);
+                    while let Ok(Gather { expr, .. }) = structure {
+                        structure = self.unaliased(*expr);
                     }
-                    Ok(Column(column))
-                        if self.schema.iter().any(|field| {
-                            field.name == *column
-                                && field.children.iter().any(|field| {
-                                    field.name == *name && field_has_exact_dtype(field, depth, kind)
-                                })
-                        }) => {}
-                    _ => return false,
-                },
+                    match structure {
+                        Ok(Struct { fields }) => {
+                            let Some(field) =
+                                fields.iter().find(|field| field.output_name == *name)
+                            else {
+                                return false;
+                            };
+                            pending.push(child(field.expr, depth, kind));
+                        }
+                        Ok(Column(column))
+                            if self.schema.iter().any(|field| {
+                                field.name == *column
+                                    && field.children.iter().any(|field| {
+                                        field.name == *name
+                                            && field_has_exact_dtype(field, depth, kind)
+                                    })
+                            }) => {}
+                        _ => return false,
+                    }
+                }
                 Some(Window { .. })
                     if self
                         .window_exact
@@ -2295,7 +2369,15 @@ impl<'a> Expressions<'a> {
 
     fn observes_input_order(&self, id: ExprId) -> Result<bool, LineageError> {
         let observes = match self.expression(id)? {
-            ExprNode::Gather { .. } | ExprNode::Slice { .. } | ExprNode::MinMaxBy { .. } => true,
+            ExprNode::Gather { .. } | ExprNode::MinMaxBy { .. } => true,
+            ExprNode::Slice {
+                input,
+                offset,
+                length,
+            } => {
+                let (start, len) = self.literal_slice_bounds(*offset, *length)?;
+                len != Some(0) && !self.slice_retains_all(*input, start, len)
+            }
             ExprNode::Agg { name, args } => !self.is_order_invariant_reduction(name, args),
             ExprNode::Function { name, height, .. } => {
                 (*height == FunctionHeight::Preserving && !is_equivariant_uniqueness(name))
@@ -2435,12 +2517,24 @@ impl<'a> Expressions<'a> {
             .epochs
             .keys()
             .any(|epoch| matches!(epoch, OrderEpoch::ScopedInput(..)));
-        if matches!(name, "sum" | "count" | "min" | "max" | "mean")
-            || (name == "first" && !can_reorder)
-        {
-            value.without_trailing_padding()
-        } else {
-            value
+        if name == "sum" {
+            if let Ok(ExprNode::Function { name, args, .. }) = self.unaliased(id) {
+                if let ("BooleanFunction.IsNotNull", [receiver]) = (name.as_str(), args.as_slice())
+                {
+                    return self
+                        .get(*receiver)
+                        .without_null_padding()
+                        .outer_null_sources()
+                        .direct(Transformation, name, false)
+                        .with_non_null_outer();
+                }
+            }
+        }
+        match name {
+            "sum" | "count" | "min" | "max" | "mean" | "median" | "product" | "std" | "var"
+            | "quantile" | "first_non_null" | "last_non_null" => value.without_null_padding(),
+            "first" if !can_reorder => value.without_trailing_padding(),
+            _ => value,
         }
     }
 
@@ -2629,6 +2723,16 @@ impl<'a> Expressions<'a> {
         Ok(id)
     }
 
+    pub(super) fn collects_every_group_row(&self, id: ExprId) -> Result<bool, LineageError> {
+        let ExprNode::Agg { name, args } = self.unaliased(id)? else {
+            return Ok(false);
+        };
+        Ok(name == "implode"
+            && self
+                .projection_height(args.iter().copied())?
+                .preserves_input_height())
+    }
+
     pub(super) fn unaliased(&self, id: ExprId) -> Result<&'a ExprNode, LineageError> {
         self.expression(self.unaliased_id(id)?)
     }
@@ -2757,6 +2861,8 @@ impl<'a> Expressions<'a> {
                     "Operator.EqValidity" | "Operator.NotEqValidity"
                 ) {
                     values.observe_nulls()
+                } else if null_propagating_binary(op) {
+                    values.with_exposed_join_nullability()
                 } else {
                     values.with_value_nullability()
                 };
@@ -2767,7 +2873,7 @@ impl<'a> Expressions<'a> {
                 dtype,
                 options,
             } => {
-                let value = self.get(*expr).with_value_nullability();
+                let value = self.get(*expr).with_exposed_join_nullability();
                 let outer_non_null = value.outer_non_null;
                 let outer_nulls = value.outer_nulls.clone();
                 let description = format!("cast to {dtype}");
@@ -2791,39 +2897,42 @@ impl<'a> Expressions<'a> {
                 }
                 cast
             }
-            ExprNode::ConcatList { args, length_args } => {
-                let length =
-                    Provenance::merge(length_args.iter().map(|&arg| self.get(arg).list_length()));
-                // Scalar and Array arguments are single elements, even when null.
-                // Only List arguments can nullify the resulting outer list.
-                let mut value = Provenance::merge(args.iter().map(|arg| {
-                    let value = self.get(*arg).into_list_value_with_deferred_order();
-                    if length_args.contains(arg) {
-                        value.with_value_nullability()
+            ExprNode::ConcatList { args, length_args }
+            | ExprNode::ConcatArray {
+                args,
+                array_args: length_args,
+            } => {
+                let array = matches!(expr, ExprNode::ConcatArray { .. });
+                let shape_operands: Vec<_> = length_args
+                    .iter()
+                    .copied()
+                    .filter(|&arg| {
+                        let value = self.get(arg);
+                        !value.outer_non_null || (!array && value.fixed_list_len.is_none())
+                    })
+                    .collect();
+                let length = Provenance::merge(shape_operands.iter().map(|&arg| {
+                    let value = self.get(arg);
+                    if array {
+                        value.outer_null_sources()
                     } else {
-                        value.observe_nulls()
+                        value.list_length()
                     }
                 }))
-                .direct(Transformation, "ListFunction.Concat", false)
+                .with_control(&self.paired_control(shape_operands, false)?);
+                let mut value = Provenance::merge_choices(
+                    args.iter()
+                        .map(|&arg| self.get(arg).without_list_length().observe_nulls()),
+                )
+                .transform_struct(if array {
+                    "ArrayFunction.Concat"
+                } else {
+                    "ListFunction.Concat"
+                })
                 .with_list_length(Some(length));
-                if length_args.is_empty() {
-                    value.fixed_list_len = Some(args.len());
-                }
-                value
-            }
-            ExprNode::ConcatArray { args, array_args } => {
-                let mut value = self
-                    .many(args)
-                    .with_value_nullability()
-                    .direct(Transformation, "ArrayFunction.Concat", false)
-                    .with_list_length(
-                        array_args
-                            .iter()
-                            .all(|&arg| self.get(arg).outer_non_null)
-                            .then(Provenance::default),
-                    );
+                // A scalar contributes one element even when it is null.
                 value.fixed_list_len = args.iter().try_fold(0usize, |width, arg| {
-                    width.checked_add(if array_args.contains(arg) {
+                    width.checked_add(if length_args.contains(arg) {
                         self.get(*arg).fixed_list_len?
                     } else {
                         1
@@ -2943,10 +3052,54 @@ impl<'a> Expressions<'a> {
                         .direct(Transformation, name, false)
                         .with_non_null_outer()
                 }
+                ("reverse", [expr]) => self.get(*expr).move_null_padding().transform_struct(name),
+                ("drop_nulls", [expr]) => self
+                    .get(*expr)
+                    .without_null_padding()
+                    .observe_nulls()
+                    .transform_struct(name),
                 _ => {
+                    let preserves_padding = (args.len() == 2
+                        && matches!(name.as_str(), "log" | "pow"))
+                        || (args.len() == 1
+                            && matches!(
+                                name.as_str(),
+                                "abs"
+                                    | "negate"
+                                    | "sqrt"
+                                    | "cbrt"
+                                    | "exp"
+                                    | "log1p"
+                                    | "floor"
+                                    | "ceil"
+                                    | "sign"
+                                    | "sin"
+                                    | "cos"
+                                    | "tan"
+                                    | "arcsin"
+                                    | "arccos"
+                                    | "arctan"
+                                    | "sinh"
+                                    | "cosh"
+                                    | "tanh"
+                                    | "arcsinh"
+                                    | "arccosh"
+                                    | "arctanh"
+                                    | "degrees"
+                                    | "radians"
+                                    | "round"
+                                    | "round_sig_figs"
+                            ));
                     let mut first = args
                         .first()
-                        .map(|&id| self.get(id).expose_trailing_padding())
+                        .map(|&id| {
+                            let value = self.get(id);
+                            if preserves_padding {
+                                value
+                            } else {
+                                value.expose_null_padding()
+                            }
+                        })
                         .unwrap_or_default();
                     let operation = list_operation(name);
                     let list_order = if first.list_order.is_empty() {
@@ -3024,6 +3177,8 @@ impl<'a> Expressions<'a> {
                         "drop_nulls" | "fill_null_with_strategy" | "interpolate" | "interpolate_by"
                     ) {
                         values.observe_nulls()
+                    } else if preserves_padding {
+                        values.with_exposed_join_nullability()
                     } else {
                         values.with_value_nullability()
                     };
@@ -3450,6 +3605,7 @@ impl<'a> Expressions<'a> {
                     );
                     // The display fallback can represent a window that returns the
                     // original nullable list instead of wrapping it in a new list.
+                    value.fixed_list_len = None;
                     if !inferred_mapping {
                         value = value.with_non_null_outer();
                     }
@@ -3484,6 +3640,15 @@ impl<'a> Expressions<'a> {
                         }
                         if bindings.len() == partition_by.len() {
                             value.window_order_keys = Some(bindings.into());
+                            value.is_window_partition_count = !explode_mapping
+                                && !join_mapping
+                                && partition_by.len() == 1
+                                && self.has_exact_dtype(
+                                    partition_by[0],
+                                    0,
+                                    ExactDtype::ScalarOrder,
+                                )
+                                && matches!(self.unaliased(*function)?, ExprNode::Len);
                         }
                     }
                     value.defer_row_order(partition_order);
@@ -3647,13 +3812,30 @@ impl<'a> Expressions<'a> {
                 input,
                 offset,
                 length,
-            } => self.select_positions(
-                *input,
-                "slice",
-                self.many(&[*offset, *length])
-                    .indirect(Filter, "slice bounds"),
-            )?,
-            ExprNode::Explode { expr, .. } => self.get(*expr).explode(),
+            } => {
+                let bounds = self
+                    .many(&[*offset, *length])
+                    .indirect(Filter, "slice bounds");
+                let (start, len) = self.literal_slice_bounds(*offset, *length)?;
+                if len == Some(0) {
+                    Provenance::default()
+                } else if self.slice_retains_all(*input, start, len) {
+                    self.get(*input)
+                } else {
+                    let controls = if start.is_none_or(|start| start < 0) {
+                        let height = self.projection_height([*input])?;
+                        let input_rows = height.operand_rows(&self.row_sources).height();
+                        Provenance::merge([
+                            bounds,
+                            input_rows.without_covered_row_counts(&self.get(*input)),
+                        ])
+                    } else {
+                        bounds
+                    };
+                    self.select_positions(*input, "slice", controls)?
+                }
+            }
+            ExprNode::Explode { expr, .. } => self.get(*expr).explode(false),
             ExprNode::Opaque {
                 description,
                 referenced_columns,
@@ -3747,7 +3929,17 @@ impl<'a> Expressions<'a> {
                 if matches!(expr, ExprNode::Struct { .. }) {
                     result.with_value_control(control);
                 } else {
+                    // Concatenation computes shape separately from scalar element pairing.
+                    let concat_length = match expr {
+                        ExprNode::ConcatList { .. } | ExprNode::ConcatArray { .. } => {
+                            result.list_length.take()
+                        }
+                        _ => None,
+                    };
                     result = result.with_control(&control);
+                    if concat_length.is_some() {
+                        result.list_length = concat_length;
+                    }
                 }
             }
             let null_operands = match expr {
@@ -3776,7 +3968,14 @@ impl<'a> Expressions<'a> {
                 let nulls = Provenance::merge(
                     nullable
                         .iter()
-                        .map(|&arg| self.get(arg).outer_null_sources())
+                        .map(|&arg| {
+                            let value = self.get(arg);
+                            if matches!(expr, ExprNode::BinaryExpr { .. }) {
+                                value.without_null_padding().outer_null_sources()
+                            } else {
+                                value.outer_null_sources()
+                            }
+                        })
                         .chain([alignment]),
                 );
                 result.outer_non_null = nullable.is_empty();
@@ -3915,6 +4114,10 @@ fn null_propagating_binary(op: &str) -> bool {
         "Operator.Plus"
             | "Operator.Minus"
             | "Operator.Multiply"
+            | "Operator.Divide"
+            | "Operator.TrueDivide"
+            | "Operator.FloorDivide"
+            | "Operator.Modulus"
             | "Operator.Eq"
             | "Operator.NotEq"
             | "Operator.Lt"

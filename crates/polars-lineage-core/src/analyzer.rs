@@ -27,6 +27,8 @@ use TransformationSubtype::{
     Transformation as Transform,
 };
 
+type CollectedHeights = BTreeMap<String, (Option<usize>, Provenance)>;
+
 #[derive(Clone, Default)]
 struct NodeLineage {
     columns: Columns,
@@ -34,6 +36,8 @@ struct NodeLineage {
     dataset_lineage: Vec<InputFieldDep>,
     rows: RowSources,
     exact_height: Option<usize>,
+    // Exploding a complete collection of disjoint groups emits one row per input row.
+    collected_heights: CollectedHeights,
     sort_domain: SortDomain,
 }
 
@@ -49,6 +53,22 @@ fn broadcast_height(heights: impl IntoIterator<Item = Option<usize>>) -> Option<
         }
     }
     all_singletons.then_some(1)
+}
+
+fn multiplied_height(height: Option<usize>, width: Option<usize>) -> Option<usize> {
+    if height == Some(0) || width == Some(0) {
+        Some(0)
+    } else {
+        height?.checked_mul(width?)
+    }
+}
+
+fn sliced_height(height: Option<usize>, offset: i128, len: Option<usize>) -> Option<usize> {
+    if len == Some(0) {
+        Some(0)
+    } else {
+        height.map(|height| slice_height(height, offset, len))
+    }
 }
 
 fn slice_height(height: usize, offset: i128, len: Option<usize>) -> usize {
@@ -245,11 +265,28 @@ impl RowSources {
         }
     }
 
-    fn include_ordering_in_presence(&mut self) {
+    fn include_ordering_in_membership(&mut self) {
         for rows in self.column_rows.values_mut() {
-            Rc::make_mut(rows).include_ordering_in_presence();
+            Rc::make_mut(rows).include_ordering_in_membership();
         }
-        self.include_presence(self.ordering.clone());
+        self.include_membership(self.ordering.clone());
+    }
+
+    fn include_membership(&mut self, control: Provenance) {
+        if control.is_empty() {
+            return;
+        }
+        if self.height.is_none() {
+            self.height = Some((self.presence.clone(), self.multiplicity.clone()));
+        }
+        self.presence = Provenance::merge([std::mem::take(&mut self.presence), control]);
+    }
+
+    fn add_membership(&mut self, control: Provenance) {
+        for rows in self.column_rows.values_mut() {
+            Rc::make_mut(rows).add_membership(control.clone());
+        }
+        self.include_membership(control);
     }
 
     fn clear_multiplicity(&mut self) {
@@ -263,10 +300,14 @@ impl RowSources {
     }
 
     fn clear_height(&mut self) {
-        self.height = Some((Provenance::default(), Provenance::default()));
+        self.set_height(Provenance::default(), Provenance::default());
+    }
+
+    fn set_height(&mut self, presence: Provenance, multiplicity: Provenance) {
         for rows in self.column_rows.values_mut() {
-            Rc::make_mut(rows).clear_height();
+            Rc::make_mut(rows).set_height(presence.clone(), multiplicity.clone());
         }
+        self.height = Some((presence, multiplicity));
     }
 
     fn height_scope(&self) -> Self {
@@ -716,7 +757,9 @@ impl Analyzer<'_> {
             .get(&id)
             .ok_or(LineageError::MissingNode(id))?;
         Ok(match node {
-            Scan { .. } | DataFrameScan { .. } | PythonScan { .. } => vec![],
+            Scan { .. } | DataFrameScan { .. } | PythonScan { .. } | EmptySliceScan { .. } => {
+                vec![]
+            }
             Cache { cache_id, .. } if self.plan.source_tags.contains_key(cache_id) => vec![],
             Join {
                 input_left,
@@ -784,6 +827,13 @@ impl Analyzer<'_> {
                 let mut value = self.source(datasets, schema, &generated);
                 value.columns.extend(origin);
                 self.scan_filter(id, &mut value, predicate.as_ref())?;
+                value
+            }
+            EmptySliceScan { scan_id, schema } => {
+                let dataset = parse_dataset_uri(None, &format!("dataframe_{scan_id}"), None);
+                let mut value = self.source(vec![dataset], schema, &[]);
+                value.exact_height = Some(0);
+                value.rows = RowSources::default();
                 value
             }
             DataFrameScan {
@@ -994,7 +1044,7 @@ impl Analyzer<'_> {
                     .map(|branch| {
                         column(&branch.columns, id, key)
                             .cloned()
-                            .map(Provenance::into_list_value)
+                            .map(|key| key.into_list_value().observe_row_order())
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut value = NodeLineage {
@@ -1006,7 +1056,9 @@ impl Analyzer<'_> {
                 if value.exact_height.is_some() {
                     value.rows.clear_height();
                 }
-                value.add_dataset_lineage(Provenance::merge(keys), SortEffect, "merge sorted");
+                let key_order = Provenance::merge(keys).indirect(SortEffect, "merge sorted");
+                value.dataset_lineage.extend(key_order.dependencies());
+                value.rows.add_ordering(key_order);
                 value
             }
             Select { input, exprs, .. }
@@ -1165,6 +1217,43 @@ impl Analyzer<'_> {
                         }
                     }
                 }
+                if anchors_frame
+                    && sibling_height.is_none()
+                    && !upstream.collected_heights.is_empty()
+                {
+                    // A fixed-length sibling may broadcast a singleton group frame.
+                    let mut preserves_groups = true;
+                    for expr in exprs {
+                        let height = expressions.projection_height([expr.expr])?;
+                        if !height.preserves_input_height() && height.exact != Some(1) {
+                            preserves_groups = false;
+                            break;
+                        }
+                    }
+                    value.collected_heights.clear();
+                    if preserves_groups {
+                        if retains_input {
+                            value
+                                .collected_heights
+                                .clone_from(&upstream.collected_heights);
+                        }
+                        for expr in exprs {
+                            let collected = match expressions.unaliased(expr.expr)? {
+                                ExprNode::Column(name) => upstream.collected_heights.get(name),
+                                _ => None,
+                            };
+                            if let Some(collected) = collected {
+                                value
+                                    .collected_heights
+                                    .insert(expr.output_name.clone(), collected.clone());
+                            } else {
+                                value.collected_heights.remove(&expr.output_name);
+                            }
+                        }
+                    }
+                } else {
+                    value.collected_heights.clear();
+                }
                 value.columns.extend(columns);
                 value
             }
@@ -1205,6 +1294,15 @@ impl Analyzer<'_> {
                         Provenance::merge(by.iter().zip(keys).filter_map(|(key, (_, dep))| {
                             varying.contains(&key.expr).then(|| dep.into_list_value())
                         }));
+                    let partition_order = if varying.len() == 1 {
+                        expressions
+                            .value(varying[0])?
+                            .into_list_value()
+                            .without_row_order()
+                            .indirect(SortEffect, "sort")
+                    } else {
+                        Provenance::default()
+                    };
                     value.add_dataset_lineage(deps.clone(), SortEffect, "sort");
                     let order = Provenance::merge(
                         std::iter::once(deps).chain(
@@ -1221,19 +1319,40 @@ impl Analyzer<'_> {
                         .rows
                         .position_epochs
                         .insert(OrderEpoch::FramePosition(id), position_order);
-                    value.rows.sort_order(&order, &key_scopes);
-                    // A frame sort shifts existing operands together. A series
-                    // generated later starts from the new positions instead.
-                    value.rows.add_epoch(&OrderEpoch::FrameSort(id), &order);
-                    for column in value.columns.values_mut() {
+                    let frame = value.rows.frame_scope();
+                    let mut partition_counts = Vec::new();
+                    for (name, column) in &mut value.columns {
                         if let Some(partitions) = column.window_order_keys.take() {
                             if sort_bindings.get(..partitions.len()).is_some_and(|prefix| {
                                 partitions.iter().all(|key| prefix.contains(key))
                             }) {
                                 column.clear_row_order();
+                                if column.is_window_partition_count
+                                    && partitions.len() == 1
+                                    && varying.len() == 1
+                                {
+                                    partition_counts.push((
+                                        name.clone(),
+                                        value.rows.column_scope(name, &frame).clone(),
+                                    ));
+                                }
                             }
                         }
-                        *column = std::mem::take(column).expose_trailing_padding();
+                        *column = std::mem::take(column).expose_null_padding();
+                    }
+                    value.rows.sort_order(&order, &key_scopes);
+                    // A frame sort shifts existing operands together. A series
+                    // generated later starts from the new positions instead.
+                    value.rows.add_epoch(&OrderEpoch::FrameSort(id), &order);
+                    if !partition_counts.is_empty() {
+                        for (name, mut rows) in partition_counts {
+                            // A count is constant within each key. Sorting it by that same
+                            // key needs the key values, regardless of their previous order.
+                            rows.ordering = partition_order.clone();
+                            rows.position_epochs.clone_from(&value.rows.position_epochs);
+                            rows.add_epoch(&OrderEpoch::FrameSort(id), &order);
+                            value.rows.column_rows.insert(name, Rc::new(rows));
+                        }
                     }
                 }
                 value
@@ -1300,7 +1419,19 @@ impl Analyzer<'_> {
                         }
                     }
                 }
+                let mut collected_heights = BTreeMap::new();
+                if *kind == GroupKind::Keys {
+                    for agg in aggs {
+                        if expressions.collects_every_group_row(agg.expr)? {
+                            collected_heights.insert(
+                                agg.output_name.clone(),
+                                (upstream.exact_height, upstream.rows.height()),
+                            );
+                        }
+                    }
+                }
                 let mut value = NodeLineage {
+                    collected_heights,
                     columns: key_values
                         .into_iter()
                         .chain(agg_values)
@@ -1341,6 +1472,7 @@ impl Analyzer<'_> {
             } => {
                 let mut value = self.get(*input).as_ref().clone();
                 value.exact_height = None;
+                value.collected_heights.clear();
                 let key_rows = if value.rows.column_rows.is_empty() {
                     None
                 } else {
@@ -1409,6 +1541,12 @@ impl Analyzer<'_> {
                     dataset_lineage: upstream.dataset_lineage.clone(),
                     rows,
                     exact_height: upstream.exact_height,
+                    collected_heights: match function {
+                        MapFunctionKind::Explode { .. } | MapFunctionKind::Unpivot { .. } => {
+                            BTreeMap::new()
+                        }
+                        _ => upstream.collected_heights.clone(),
+                    },
                     sort_domain: if matches!(function, MapFunctionKind::Hint) {
                         upstream.sort_domain.clone()
                     } else {
@@ -1430,14 +1568,14 @@ impl Analyzer<'_> {
                         .iter()
                         .find_map(|list| list.explode_width(*preserves_rows, *options));
                     // A successful multi-column explode has the same output width for each operand.
-                    value.exact_height = upstream.exact_height.and_then(|height| {
-                        if height == 0 {
-                            Some(0)
-                        } else {
-                            height.checked_mul(width?)
-                        }
-                    });
-                    if width.is_none() && value.exact_height.is_none() {
+                    value.exact_height = multiplied_height(upstream.exact_height, width);
+                    let collected = columns
+                        .iter()
+                        .find_map(|name| upstream.collected_heights.get(name));
+                    if let Some((exact, height)) = collected {
+                        value.exact_height = *exact;
+                        value.rows.set_height(height.clone(), Provenance::default());
+                    } else if width.is_none() && value.exact_height.is_none() {
                         let mut cardinality =
                             Provenance::merge(exploded.into_iter().map(Provenance::list_length));
                         let names = columns.iter().cloned().collect();
@@ -1475,8 +1613,12 @@ impl Analyzer<'_> {
                 {
                     for name in existing {
                         value.rows.column_rows.remove(name);
+                        value.collected_heights.remove(name);
                     }
                     for (old, new) in existing.iter().zip(new_names) {
+                        if let Some(height) = upstream.collected_heights.get(old) {
+                            value.collected_heights.insert(new.clone(), height.clone());
+                        }
                         if let Some(rows) = upstream.rows.column_rows.get(old) {
                             value.rows.column_rows.insert(new.clone(), Rc::clone(rows));
                         }
@@ -1514,11 +1656,29 @@ impl Analyzer<'_> {
                 input, offset, len, ..
             } => {
                 let mut value = self.get(*input).as_ref().clone();
-                value.exact_height = value
-                    .exact_height
-                    .map(|height| slice_height(height, i128::from(*offset), *len));
-                value.rows.include_multiplicity_in_presence();
-                value.rows.include_ordering_in_presence();
+                let output_height = sliced_height(value.exact_height, i128::from(*offset), *len);
+                if output_height.is_none() || output_height != value.exact_height {
+                    let input_height = value.rows.height();
+                    value.collected_heights.clear();
+                    value.rows.include_multiplicity_in_presence();
+                    value.rows.include_ordering_in_membership();
+                    if *offset < 0 {
+                        value.rows.add_membership(input_height);
+                        let frame = value.rows.frame_scope();
+                        for (name, column) in &value.columns {
+                            let padding = column.null_padding();
+                            if !padding.is_empty() {
+                                let rows = value
+                                    .rows
+                                    .column_rows
+                                    .entry(name.clone())
+                                    .or_insert_with(|| Rc::new(frame.clone()));
+                                Rc::make_mut(rows).add_membership(padding);
+                            }
+                        }
+                    }
+                }
+                value.exact_height = output_height;
                 if value.exact_height.is_some() {
                     value.rows.clear_height();
                 }
@@ -1595,6 +1755,9 @@ impl Analyzer<'_> {
             .sort_domain
             .bindings
             .retain(|name, _| value.columns.contains_key(name));
+        value
+            .collected_heights
+            .retain(|name, _| value.columns.contains_key(name));
         normalize(&mut value.dataset_lineage);
         for field in schema {
             if let (Some(width), Some(column)) = (
@@ -1624,6 +1787,7 @@ impl Analyzer<'_> {
             &self.sort_interner,
         )
         .with_input_height(input.exact_height)
+        .with_collected_heights(&input.collected_heights)
     }
 
     fn scan_filter(
@@ -1647,7 +1811,11 @@ impl Analyzer<'_> {
         description: &str,
     ) -> Result<(), LineageError> {
         let mut expressions = self.expressions(id, value);
-        let deps = expressions.value(predicate.expr)?.observe_row_order();
+        let predicate_value = expressions.value(predicate.expr)?;
+        let deps = predicate_value.clone().observe_row_order();
+        let count_deps = predicate_value
+            .without_row_order()
+            .indirect(subtype.clone(), description);
         let predicate_rows = if value.rows.column_rows.is_empty() {
             expressions.projected_rows(predicate.expr)?
         } else {
@@ -1679,7 +1847,15 @@ impl Analyzer<'_> {
                 || rows.is_opposite_cartesian_side(*join, false))
             .then_some(*join)
         });
+        let (presence, multiplicity) = value.rows.height_parts();
+        let height = Provenance::merge(
+            [presence.clone(), count_deps]
+                .into_iter()
+                .chain(predicate_rows.as_ref().map(RowSources::all)),
+        );
+        let multiplicity = multiplicity.clone();
         value.exact_height = None;
+        value.collected_heights.clear();
         value.rows.activate(predicate_rows, &value.columns);
         if value
             .rows
@@ -1694,6 +1870,7 @@ impl Analyzer<'_> {
             value.rows.clear_cartesian_sides();
         }
         value.add_row_dependencies(deps, subtype, description);
+        value.rows.set_height(height, multiplicity);
         Ok(())
     }
 
@@ -1910,7 +2087,7 @@ fn union_columns(schema: &[FieldSchema], branches: &[Rc<NodeLineage>]) -> Column
                         .get(&field.name)
                         .cloned()
                         .unwrap_or_default()
-                        .expose_trailing_padding()
+                        .expose_null_padding()
                 })
                 .collect();
             (field.name.clone(), Provenance::merge_union(sources))
@@ -1924,20 +2101,20 @@ fn opaque_node(
     description: &str,
 ) -> NodeLineage {
     let inferred = format!("inferred: {description}");
-    let values = Provenance::merge(inputs.iter().flat_map(|branch| {
-        branch
-            .columns
-            .values()
-            .map(|value| value.clone().expose_trailing_padding().output_value())
-    }));
+    let values = Provenance::merge(
+        inputs
+            .iter()
+            .flat_map(|branch| branch.columns.values().map(Provenance::output_value)),
+    );
     let mut controls = Vec::new();
     for input in inputs {
         controls.push(input.rows.height());
         let frame = input.rows.frame_scope();
         let mut rows: Vec<_> = input
             .columns
-            .keys()
-            .map(|name| input.rows.column_scope(name, &frame))
+            .iter()
+            .filter(|(_, column)| !column.is_frame_constant_scalar)
+            .map(|(name, _)| input.rows.column_scope(name, &frame))
             .collect();
         controls.extend(RowSources::paired_order(rows.iter().copied()));
         while let Some(scope) = rows.pop() {

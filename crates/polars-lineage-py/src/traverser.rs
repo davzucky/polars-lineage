@@ -4,6 +4,7 @@ mod expr;
 mod join_validation;
 mod plan_json;
 mod scan;
+mod zero_slice;
 
 use self::scan::IpcScan;
 
@@ -242,6 +243,7 @@ impl<'py> Walker<'_, 'py> {
         // Opaque expressions can refer to the whole explain plan. Find all
         // tagged cache boundaries before matching expressions by position.
         self.ipc_scans = self.read_ipc_scans(root, &postorder).unwrap_or_default();
+        let mut empty_scans = BTreeSet::new();
         for PendingNode {
             id,
             schema,
@@ -253,10 +255,26 @@ impl<'py> Walker<'_, 'py> {
             self.explain_scope = explain_scope;
             self.nt.call_method1("set_node", (id,))?;
             let plan = match node {
-                Ok(node) => self.plan_node(id, &node, schema, inputs)?,
+                Ok(node) => {
+                    let plan = self.plan_node(id, &node, schema, inputs)?;
+                    if matches!(plan, PlanNode::DataFrameScan { .. })
+                        && node
+                            .getattr("df")
+                            .and_then(|df| df.call_method0("height"))
+                            .and_then(|height| height.extract::<usize>())
+                            .ok()
+                            == Some(0)
+                    {
+                        empty_scans.insert(id);
+                    }
+                    plan
+                }
                 Err(error) => self.opaque_node(id, &error, inputs, schema)?,
             };
             self.nodes.insert(id, plan);
+        }
+        if !empty_scans.is_empty() {
+            self.recover_zero_slices(&empty_scans);
         }
         Ok(())
     }

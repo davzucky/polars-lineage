@@ -421,6 +421,7 @@ def test_horizontal_padding_reductions(flip: bool, validate_event: Any) -> None:
         (x.sum(), 24, {"A.x"}),
         (x.first(), 11, {"A.x"}),
         (x.count(), 2, {"A.*", "A.x"}),
+        (x.is_not_null().sum(), 2, {"A.x"}),
         (x.max(), 13, {"A.x"}),
         (x.min(), 11, {"A.x"}),
         (x.mean(), 12.0, {"A.x"}),
@@ -433,7 +434,6 @@ def test_horizontal_padding_reductions(flip: bool, validate_event: Any) -> None:
         (x.fill_null(1).sum(), 24 + flip),
         (x.n_unique(), 2 + flip),
         (x.is_null().sum(), int(flip)),
-        (x.is_not_null().sum(), 2),
         (x.reverse().first(), None if flip else 13),
         (x.implode(), [11, 13, None] if flip else [11, 13]),
     ]:

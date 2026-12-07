@@ -52,6 +52,7 @@ pub(super) struct Provenance {
     // Sorting a scalar window by its partition keys restores the same sequence
     // when the only deferred order comes from assigning values to partitions.
     pub window_order_keys: Option<Rc<[(super::NodeId, String)]>>,
+    pub is_window_partition_count: bool,
     // One entry per list level, outermost first.
     pub list_order: Vec<Rc<Self>>,
     // Some(empty) means the value itself cannot nullify the outer container.
@@ -59,9 +60,10 @@ pub(super) struct Provenance {
     // Outer joins can replace these values with nulls. Keep match controls
     // available to null-sensitive expressions and keep plain field mappings direct.
     nullability: Option<Rc<Self>>,
-    // Extending a horizontal concat only appends nulls. Reductions that
-    // ignore those nulls can read the original arm without this control.
-    trailing_padding: Option<Rc<Self>>,
+    // Horizontal concat appends nulls. A permutation can move them before
+    // real values, but still leaves the non-null multiset unchanged.
+    null_padding: Option<Rc<Self>>,
+    padding_may_lead: bool,
     // Keep these controls visible when a source-less value is merged with
     // other values, and when a transformation exposes deferred nullability.
     exposed_nullability: Option<Rc<Self>>,
@@ -188,10 +190,12 @@ impl Provenance {
     pub fn output_value(&self) -> Self {
         let (mut value, member_nulls) = self.clone().observe_row_order().flatten_value();
         let exposed = value.exposed_nullability.take();
+        let padding = value.null_padding.take();
         Self::merge(
             [value, member_nulls]
                 .into_iter()
-                .chain(exposed.as_deref().cloned()),
+                .chain(exposed.as_deref().cloned())
+                .chain(padding.as_deref().cloned()),
         )
     }
 
@@ -253,6 +257,7 @@ impl Provenance {
                 lengths.extend(field.row_order.as_deref().cloned());
                 lengths.extend(field.list_order.iter().map(|order| order.as_ref().clone()));
                 member_nulls.extend(field.nullability.as_deref().cloned());
+                member_nulls.extend(field.null_padding.as_deref().cloned());
                 member_nulls.extend(field.exposed_nullability.as_deref().cloned());
             }
             if let Some(length) = &field.list_length {
@@ -384,7 +389,8 @@ impl Provenance {
                 }
             }
             Self::merge_nullability(&mut result.nullability, part.nullability);
-            Self::merge_nullability(&mut result.trailing_padding, part.trailing_padding);
+            result.padding_may_lead |= part.padding_may_lead && part.null_padding.is_some();
+            Self::merge_nullability(&mut result.null_padding, part.null_padding);
             Self::merge_nullability(&mut result.exposed_nullability, part.exposed_nullability);
             for (path, steps) in part.paths {
                 result.paths.entry(path).or_default().extend(steps);
@@ -465,7 +471,8 @@ impl Provenance {
         if let Some(length) = &self.list_length {
             let mut length = length.as_ref().clone();
             Self::merge_nullability(&mut length.nullability, self.nullability.clone());
-            Self::merge_nullability(&mut length.trailing_padding, self.trailing_padding.clone());
+            Self::merge_nullability(&mut length.null_padding, self.null_padding.clone());
+            length.padding_may_lead |= self.padding_may_lead;
             Self::merge_nullability(
                 &mut length.exposed_nullability,
                 self.exposed_nullability.clone(),
@@ -480,6 +487,15 @@ impl Provenance {
 
     pub fn with_list_length(mut self, length: Option<Self>) -> Self {
         self.list_length = length.map(Rc::new);
+        self
+    }
+
+    pub fn without_list_length(mut self) -> Self {
+        if let Some(length) = self.list_length.take() {
+            // Length controls may also determine which elements are present.
+            self = self.with_control(&length);
+        }
+        self.fixed_list_len = None;
         self
     }
 
@@ -570,11 +586,15 @@ impl Provenance {
                 ..self.clone().into_list_value()
             })
             .transform_struct(description);
+        if let Some(order) = &self.row_order {
+            value.defer_row_order(order.as_ref().clone());
+        }
         if let Some(control) = &self.nullability {
             value = value.with_nullability(control);
         }
-        if let Some(control) = &self.trailing_padding {
+        if let Some(control) = &self.null_padding {
             value = value.with_trailing_padding(control);
+            value.padding_may_lead |= self.padding_may_lead;
         }
         if self.exposed_nullability.is_some() {
             value.outer_non_null = false;
@@ -623,20 +643,39 @@ impl Provenance {
             self.outer_nulls = Some(Rc::new(Self::default()));
         }
         self.outer_non_null = false;
-        Self::merge_nullability(&mut self.trailing_padding, Some(Rc::clone(control)));
+        Self::merge_nullability(&mut self.null_padding, Some(Rc::clone(control)));
         self
     }
 
-    pub fn expose_trailing_padding(mut self) -> Self {
-        Self::merge_nullability(&mut self.exposed_nullability, self.trailing_padding.take());
-        self.map_members(Self::expose_trailing_padding);
+    pub fn expose_null_padding(mut self) -> Self {
+        Self::merge_nullability(&mut self.exposed_nullability, self.null_padding.take());
+        self.map_members(Self::expose_null_padding);
+        self
+    }
+
+    pub fn without_null_padding(mut self) -> Self {
+        self.null_padding = None;
+        self.padding_may_lead = false;
+        self.map_members(Self::without_null_padding);
         self
     }
 
     pub fn without_trailing_padding(mut self) -> Self {
-        self.trailing_padding = None;
+        if !self.padding_may_lead {
+            self.null_padding = None;
+        }
         self.map_members(Self::without_trailing_padding);
         self
+    }
+
+    pub fn move_null_padding(mut self) -> Self {
+        self.padding_may_lead |= self.null_padding.is_some();
+        self.map_members(Self::move_null_padding);
+        self
+    }
+
+    pub fn null_padding(&self) -> Self {
+        self.null_padding.as_deref().cloned().unwrap_or_default()
     }
 
     pub fn explode_width(
@@ -656,12 +695,17 @@ impl Provenance {
         (self.outer_non_null || width == usize::from(keep_nulls)).then_some(width)
     }
 
-    pub fn explode(mut self) -> Self {
+    pub fn explode(mut self, pairs_elements: bool) -> Self {
         self.list_length = None;
         self.fixed_list_len = None;
         if !self.list_order.is_empty() {
             let order = self.list_order.remove(0);
-            self = self.with_control(&order);
+            if pairs_elements {
+                // Independent list permutations can change which elements are paired.
+                self = self.with_control(&order);
+            } else {
+                self.defer_row_order(order.as_ref().clone());
+            }
         }
         // The outer container's null mask does not describe its elements.
         self.outer_non_null = false;
@@ -715,7 +759,8 @@ impl Provenance {
             });
         value.inferred |= self.inferred;
         value.nullability = self.nullability.clone();
-        value.trailing_padding = self.trailing_padding.clone();
+        value.null_padding = self.null_padding.clone();
+        value.padding_may_lead = self.padding_may_lead;
         value.exposed_nullability = self.exposed_nullability.clone();
         value.observe_nulls()
     }
@@ -761,7 +806,7 @@ impl Provenance {
             [
                 self.nullability.take(),
                 self.exposed_nullability.take(),
-                self.trailing_padding.take(),
+                self.null_padding.take(),
             ]
             .into_iter()
             .flatten()
@@ -771,8 +816,13 @@ impl Provenance {
     }
 
     pub fn with_value_nullability(mut self) -> Self {
+        self = self.with_exposed_join_nullability();
+        Self::merge_nullability(&mut self.exposed_nullability, self.null_padding.take());
+        self
+    }
+
+    pub fn with_exposed_join_nullability(mut self) -> Self {
         Self::merge_nullability(&mut self.exposed_nullability, self.nullability.take());
-        Self::merge_nullability(&mut self.exposed_nullability, self.trailing_padding.take());
         self
     }
 

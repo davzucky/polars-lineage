@@ -215,7 +215,7 @@ impl Analyzer<'_> {
         }
 
         for column in value.columns.values_mut() {
-            *column = std::mem::take(column).expose_trailing_padding();
+            *column = std::mem::take(column).expose_null_padding();
         }
         value.inherit(&[left.clone(), right.clone()]);
         if cartesian {

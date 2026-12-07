@@ -627,8 +627,8 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                 },
                 non_null,
                 value: string(&value)?,
-                // Only lossless scalars can serve as canonical sort keys.
-                dtype: if is_series || scalar_option(&value) {
+                // Lists carry their width even when they are scalar literals.
+                dtype: if is_series || scalar_option(&value) || value.cast::<PyList>().is_ok() {
                     string(&dtype)?
                 } else {
                     String::new()
