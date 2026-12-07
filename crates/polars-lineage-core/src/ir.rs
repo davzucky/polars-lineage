@@ -338,6 +338,9 @@ pub enum ExprNode {
         dtype: String,
         #[serde(default)]
         is_series: bool,
+        // Length of a Series or of the elements in a scalar list literal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known_len: Option<usize>,
         #[serde(default)]
         non_null: bool,
     },

@@ -534,7 +534,12 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
         "Literal" => {
             let value = expr.getattr("value")?;
             let series = kind(&value)? == "PySeries";
-            let is_series = series && value.call_method0("len")?.extract::<usize>()? != 1;
+            let known_len = if series {
+                Some(value.call_method0("len")?.extract::<usize>()?)
+            } else {
+                value.cast::<PyList>().ok().map(|list| list.len())
+            };
+            let is_series = series && known_len != Some(1);
             let non_null = if series {
                 !value.call_method0("has_nulls")?.extract::<bool>()?
             } else {
@@ -552,6 +557,7 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
             };
             ExprNode::Literal {
                 is_series,
+                known_len,
                 non_null,
                 value: string(&value)?,
                 // Only lossless scalars can serve as canonical sort keys.
@@ -1368,15 +1374,15 @@ fn recover_builtin(
             value: display.into(),
             dtype: String::new(),
             is_series: true,
+            known_len: None,
             non_null: false,
         }
-    } else if display.starts_with('[')
-        && serde_json::from_str::<Vec<serde_json::Value>>(display).is_ok()
-    {
+    } else if let Ok(items) = serde_json::from_str::<Vec<Value>>(display) {
         ExprNode::Literal {
             value: display.into(),
             dtype: "List(Unknown)".into(),
             is_series: false,
+            known_len: Some(items.len()),
             non_null: true,
         }
     } else if is_display_scalar(display) {
@@ -1384,6 +1390,7 @@ fn recover_builtin(
             value: display.into(),
             dtype: displayed_literal_dtype(display).into(),
             is_series: false,
+            known_len: None,
             non_null: display.rsplit(": ").next() != Some("null"),
         }
     } else {

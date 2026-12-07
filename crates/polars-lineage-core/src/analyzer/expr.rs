@@ -16,6 +16,7 @@ use super::{postorder, OrderEpoch, ReverseDomain, RowSources, SortDomain};
 #[derive(Default)]
 pub(super) struct ProjectionHeight {
     pub(super) inherits_input: bool,
+    pub(super) fixed_non_one: bool,
     inherits_presence: bool,
     may_drop_rows: bool,
     order_sensitive: bool,
@@ -74,6 +75,10 @@ impl ProjectionHeight {
         } else if self.inherits_presence {
             RowSources {
                 presence: input.presence.clone(),
+                height: input
+                    .height
+                    .as_ref()
+                    .map(|(presence, _)| (presence.clone(), Provenance::default())),
                 ..RowSources::default()
             }
         } else {
@@ -82,13 +87,15 @@ impl ProjectionHeight {
         rows.add_presence(self.effects.presence.clone());
         rows.add_presence(self.value_controls.clone());
         rows.add_ordering(self.effects.ordering.clone());
-        rows.multiplicity =
-            Provenance::merge([rows.multiplicity, self.effects.multiplicity.clone()]);
+        rows.add_multiplicity(self.effects.multiplicity.clone());
         if self.may_drop_rows {
             rows.include_multiplicity_in_presence();
         }
         if self.order_sensitive && self.may_drop_rows {
             rows.add_presence(input.ordering.clone());
+        }
+        if self.fixed_non_one {
+            rows.clear_height();
         }
         rows
     }
@@ -164,6 +171,7 @@ impl GroupInputs {
 struct StructRows {
     rows: Rc<RowSources>,
     height_controls: Option<RowSources>,
+    fixed_non_one: bool,
 }
 
 struct SortRows {
@@ -381,7 +389,7 @@ impl<'a> Expressions<'a> {
     fn inherited_scope(
         &self,
         id: ExprId,
-    ) -> Result<(Option<Rc<RowSources>>, Option<&RowSources>), LineageError> {
+    ) -> Result<(Option<Rc<RowSources>>, Option<&StructRows>), LineageError> {
         self.inherited_scope_in(id, &self.row_sources)
     }
 
@@ -389,10 +397,10 @@ impl<'a> Expressions<'a> {
         &self,
         mut id: ExprId,
         input_rows: &RowSources,
-    ) -> Result<(Option<Rc<RowSources>>, Option<&RowSources>), LineageError> {
+    ) -> Result<(Option<Rc<RowSources>>, Option<&StructRows>), LineageError> {
         let mut visited = BTreeSet::new();
         let mut members = Vec::new();
-        let (mut scope, height_controls) = loop {
+        let (mut scope, structure) = loop {
             if !visited.insert(id) {
                 return Err(LineageError::ExpressionCycle(id));
             }
@@ -426,15 +434,12 @@ impl<'a> Expressions<'a> {
                     );
                 }
                 ExprNode::Struct { .. } => {
-                    break self.struct_rows.get(&(id, self.nonempty_group)).map_or(
-                        (None, None),
-                        |structure| {
-                            (
-                                Some(Rc::clone(&structure.rows)),
-                                structure.height_controls.as_ref(),
-                            )
-                        },
-                    )
+                    break self
+                        .struct_rows
+                        .get(&(id, self.nonempty_group))
+                        .map_or((None, None), |structure| {
+                            (Some(Rc::clone(&structure.rows)), Some(structure))
+                        })
                 }
                 _ => break (None, None),
             }
@@ -442,7 +447,7 @@ impl<'a> Expressions<'a> {
         for name in members.into_iter().rev() {
             scope = scope.and_then(|rows| rows.member_scope(name));
         }
-        Ok((scope, height_controls))
+        Ok((scope, structure))
     }
 
     pub fn projected_rows(&self, id: ExprId) -> Result<Option<RowSources>, LineageError> {
@@ -545,6 +550,7 @@ impl<'a> Expressions<'a> {
         Ok(StructRows {
             rows: Rc::new(rows),
             height_controls,
+            fixed_non_one: height.fixed_non_one,
         })
     }
 
@@ -909,77 +915,30 @@ impl<'a> Expressions<'a> {
         })
     }
 
-    // A non-singleton of known length fixes the height of a successful Select.
-    // Only follow operands whose length must broadcast to the result length.
-    pub(super) fn select_has_fixed_height(
+    fn generator_fixes_height(
         &self,
-        roots: impl IntoIterator<Item = ExprId>,
+        name: &str,
+        args: &[ExprId],
+        options: Option<&str>,
     ) -> Result<bool, LineageError> {
-        use ExprNode::*;
-
-        let mut pending: Vec<_> = roots.into_iter().collect();
-        let mut visited = BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
-                continue;
+        match (name, args) {
+            ("RangeFunction.IntRange", [start, end]) => {
+                let (Some(start), Some(end), Some(step)) = (
+                    self.integer_literal(*start)?,
+                    self.integer_literal(*end)?,
+                    options.and_then(|step| step.parse::<i64>().ok()),
+                ) else {
+                    return Ok(false);
+                };
+                let singleton = (start < end && step > 0 || start > end && step < 0)
+                    && start.abs_diff(end) <= u128::from(step.unsigned_abs());
+                Ok(step != 0 && !singleton)
             }
-            let expr = self.expression(id)?;
-            match expr {
-                Literal {
-                    is_series: true, ..
-                } => return Ok(true),
-                Function {
-                    name,
-                    args,
-                    options,
-                    height: FunctionHeight::Generating,
-                } => match (name.as_str(), args.as_slice()) {
-                    ("RangeFunction.IntRange", [start, end]) => {
-                        if let (Some(start), Some(end), Some(step)) = (
-                            self.integer_literal(*start)?,
-                            self.integer_literal(*end)?,
-                            options.as_deref().and_then(|step| step.parse::<i64>().ok()),
-                        ) {
-                            if step != 0 {
-                                let singleton = (start < end && step > 0
-                                    || start > end && step < 0)
-                                    && start.abs_diff(end) <= u128::from(step.unsigned_abs());
-                                if !singleton {
-                                    return Ok(true);
-                                }
-                            }
-                        }
-                    }
-                    ("repeat", [_, count])
-                        if self
-                            .integer_literal(*count)?
-                            .is_some_and(|n| n >= 0 && n != 1) =>
-                    {
-                        return Ok(true);
-                    }
-                    _ => {}
-                },
-                Function {
-                    name,
-                    args,
-                    height: FunctionHeight::Elementwise | FunctionHeight::Preserving,
-                    ..
-                } => pending.extend(height_operands(name, args)),
-                Sort { expr } | SortBy { expr, .. } => pending.push(*expr),
-                ListAgg { input, .. }
-                    if self.list_aggregations[&(id, self.nonempty_group)]
-                        .broadcast_height
-                        .is_none() =>
-                {
-                    pending.push(*input);
-                }
-                _ if Self::is_elementwise(expr) && !matches!(expr, ListAgg { .. }) => {
-                    pending.extend(self.children(id)?);
-                }
-                _ => {}
-            }
+            ("repeat", [_, count]) | ("RangeFunction.LinearSpace", [_, _, count]) => Ok(self
+                .integer_literal(*count)?
+                .is_some_and(|n| n >= 0 && n != 1)),
+            _ => Ok(false),
         }
-        Ok(false)
     }
 
     fn integer_literal(&self, id: ExprId) -> Result<Option<i128>, LineageError> {
@@ -1011,10 +970,10 @@ impl<'a> Expressions<'a> {
         let mut group_counts = Vec::new();
         let mut value_controls = Vec::new();
         let mut visited = BTreeSet::new();
-        let mut pending: Vec<_> = roots.into_iter().map(|id| (id, true)).collect();
+        let mut pending: Vec<_> = roots.into_iter().map(|id| (id, true, true)).collect();
         let mut operands = Vec::new();
-        while let Some((id, track_epochs)) = pending.pop() {
-            if !visited.insert((id, track_epochs)) {
+        while let Some((id, track_epochs, binds_height)) = pending.pop() {
+            if !visited.insert((id, track_epochs, binds_height)) {
                 continue;
             }
             let mut child_epochs = track_epochs;
@@ -1026,9 +985,21 @@ impl<'a> Expressions<'a> {
                         !matches!(self.expression(id)?, Function { name, .. } if name == "reverse");
                 }
             }
-            match self.expression(id)? {
+            let expr = self.expression(id)?;
+            // Follow fixed lengths through nodes whose operands broadcast to
+            // their output. A row-changing operation can break that equality.
+            let mut bind_operands = binds_height;
+            match expr {
                 // Reductions have a fixed height even when their value depends on input rows.
-                Literal { is_series, .. } => height.has_series_literal |= is_series,
+                Literal {
+                    is_series,
+                    known_len,
+                    ..
+                } => {
+                    height.has_series_literal |= is_series;
+                    height.fixed_non_one |=
+                        binds_height && *is_series && known_len.is_some_and(|n| n != 1);
+                }
                 Len | Agg { .. } | MinMaxBy { .. } => {}
                 Element => {
                     height.inherits_input = true;
@@ -1039,6 +1010,7 @@ impl<'a> Expressions<'a> {
                     if let Some(rows) =
                         &self.list_aggregations[&(id, self.nonempty_group)].broadcast_height
                     {
+                        bind_operands = false;
                         height.may_drop_rows = true;
                         presence.push(rows.clone());
                     }
@@ -1052,11 +1024,13 @@ impl<'a> Expressions<'a> {
                     }
                 }
                 StructField { expr, .. } => {
-                    if let (Some(scope), height_controls) = self.inherited_scope(id)? {
+                    if let (Some(scope), structure) = self.inherited_scope(id)? {
                         height.inherits_input = true;
                         height.scopes.push(scope);
+                        height.fixed_non_one |= binds_height
+                            && structure.is_some_and(|structure| structure.fixed_non_one);
                         // Sibling height changes also affect the containing projection.
-                        if let Some(controls) = height_controls {
+                        if let Some(controls) = structure.and_then(|s| s.height_controls.as_ref()) {
                             height.has_struct_height_controls = true;
                             presence.push(controls.presence.clone());
                             multiplicity.push(controls.multiplicity.clone());
@@ -1124,6 +1098,7 @@ impl<'a> Expressions<'a> {
                     expr,
                     preserves_rows,
                 } => {
+                    bind_operands = false;
                     operands.push(*expr);
                     height.order_sensitive |= !self.permutation_equivariant([*expr])?;
                     let operand = self
@@ -1139,6 +1114,18 @@ impl<'a> Expressions<'a> {
                 }
                 Gather { scalar: true, .. } => {}
                 Gather { idx, .. } => {
+                    if let Literal {
+                        known_len: Some(len),
+                        ..
+                    } = self.unaliased(*idx)?
+                    {
+                        height.fixed_non_one |= binds_height && *len != 1;
+                    } else {
+                        presence.push(
+                            self.get(*idx)
+                                .indirect(FilterEffect, "gather index cardinality"),
+                        );
+                    }
                     operands.push(*idx);
                     height.may_drop_rows = true;
                     height.order_sensitive |= !self.permutation_equivariant([*idx])?;
@@ -1159,6 +1146,7 @@ impl<'a> Expressions<'a> {
                     }
                 }
                 TopKBy { expr, k, by } => {
+                    bind_operands = false;
                     operands.push(*expr);
                     operands.extend(by);
                     height.may_drop_rows = true;
@@ -1166,6 +1154,7 @@ impl<'a> Expressions<'a> {
                     presence.push(self.get(*k).indirect(FilterEffect, "top k limit"));
                 }
                 Filter { input, by } => {
+                    bind_operands = false;
                     operands.extend([*input, *by]);
                     height.may_drop_rows = true;
                     height.order_sensitive |= !self.permutation_equivariant([*input, *by])?;
@@ -1176,6 +1165,7 @@ impl<'a> Expressions<'a> {
                     offset,
                     length,
                 } => {
+                    bind_operands = false;
                     operands.push(*input);
                     height.may_drop_rows = true;
                     height.order_sensitive |= !self.permutation_equivariant([*offset, *length])?;
@@ -1185,6 +1175,7 @@ impl<'a> Expressions<'a> {
                     );
                 }
                 Function { name, args, .. } if name == "extend_constant" && args.len() == 3 => {
+                    bind_operands = false;
                     operands.push(args[0]);
                     height.order_sensitive |= !self.permutation_equivariant([args[2]])?;
                     presence.push(
@@ -1193,6 +1184,7 @@ impl<'a> Expressions<'a> {
                     );
                 }
                 Function { name, args, .. } if name == "gather_every" && args.len() == 1 => {
+                    bind_operands = false;
                     operands.push(args[0]);
                     height.may_drop_rows = true;
                 }
@@ -1219,8 +1211,16 @@ impl<'a> Expressions<'a> {
                     name,
                     args,
                     height: behavior,
-                    ..
+                    options,
                 } => {
+                    if binds_height && *behavior == FunctionHeight::Generating {
+                        height.fixed_non_one |=
+                            self.generator_fixes_height(name, args, options.as_deref())?;
+                    }
+                    bind_operands &= matches!(
+                        behavior,
+                        FunctionHeight::Elementwise | FunctionHeight::Preserving
+                    );
                     let uses_rows = *behavior != FunctionHeight::Generating
                         || matches!(name.as_str(), "argwhere" | "arg_where");
                     if uses_rows {
@@ -1266,7 +1266,11 @@ impl<'a> Expressions<'a> {
                 | Struct { .. }
                 | ConcatList { .. } => operands.extend(self.children(id)?),
             }
-            pending.extend(operands.drain(..).map(|operand| (operand, child_epochs)));
+            pending.extend(
+                operands
+                    .drain(..)
+                    .map(|id| (id, child_epochs, bind_operands)),
+            );
         }
         height.effects.multiplicity = Provenance::merge(multiplicity);
         if !group_counts.is_empty() {
@@ -1692,10 +1696,47 @@ impl<'a> Expressions<'a> {
         Ok(matches!(end, ExprNode::Len))
     }
 
+    pub(super) fn is_frame_constant_scalar(&self, root: ExprId) -> Result<bool, LineageError> {
+        use ExprNode::*;
+
+        let mut pending = vec![root];
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let expr = self.expression(id)?;
+            match expr {
+                Column(name) if column(self.columns, self.node, name)?.is_frame_constant_scalar => {
+                }
+                Len
+                | Agg { .. }
+                | MinMaxBy { .. }
+                | Gather { scalar: true, .. }
+                | Literal {
+                    is_series: false, ..
+                } => {}
+                ListAgg { input, .. }
+                    if self.list_aggregations[&(id, self.nonempty_group)]
+                        .broadcast_height
+                        .is_none() =>
+                {
+                    pending.push(*input);
+                }
+                _ if Self::is_elementwise(expr)
+                    && !matches!(expr, Column(_) | Element | ListAgg { .. } | Literal { .. }) =>
+                {
+                    pending.extend(self.children(id)?);
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
     fn frame_scalar_partition(&self, keys: &[ExprId]) -> Result<bool, LineageError> {
         for &key in keys {
-            let height = self.projection_height([key])?;
-            if !height.is_fixed() || height.has_series_literal {
+            if !self.is_frame_constant_scalar(key)? {
                 return Ok(false);
             }
         }
@@ -1841,7 +1882,6 @@ impl<'a> Expressions<'a> {
                         pending.extend(settings.iter().map(|&arg| (arg, in_generator, false)));
                     }
                 }
-                ExprNode::Alias { expr, .. } => pending.push((*expr, in_generator, ignores_order)),
                 ExprNode::Sort { expr } | ExprNode::SortBy { expr, .. } if ignores_order => {
                     pending.push((*expr, in_generator, true));
                     // The reduction ignores the permutation, but a key can
@@ -1855,6 +1895,27 @@ impl<'a> Expressions<'a> {
                 }
                 ExprNode::ListAgg { input, .. } => pending.push((*input, in_generator, false)),
                 ExprNode::Window { .. } => {}
+                _ if ignores_order && Self::is_elementwise(expr) => {
+                    let children = self.children(id)?;
+                    // A permutation can change how two row-varying operands
+                    // pair up, even when the final reduction ignores order.
+                    let mut row_operands = 0;
+                    if children.len() > 1 {
+                        for &child in &children {
+                            if !self.is_frame_constant_scalar(child)? {
+                                row_operands += 1;
+                                if row_operands == 2 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    pending.extend(
+                        children
+                            .into_iter()
+                            .map(|child| (child, in_generator, row_operands < 2)),
+                    );
+                }
                 _ => {
                     // Generators run per group. Only their arguments can
                     // read the group's rows or length.
@@ -1946,8 +2007,12 @@ impl<'a> Expressions<'a> {
             Literal {
                 is_series: false,
                 dtype,
+                known_len,
                 ..
-            } if !dtype.is_empty() => vec![],
+            } if !dtype.is_empty() => {
+                *known_len = None;
+                vec![]
+            }
             Alias { expr, .. } => return Ok(self.canonical_keys[expr]),
             Cast { expr, dtype, .. } if !dtype.is_empty() => vec![expr],
             BinaryExpr { left, right, .. } => vec![left, right],
@@ -2151,6 +2216,9 @@ impl<'a> Expressions<'a> {
     }
 
     fn window_partitions(&self, keys: &[ExprId]) -> Result<Provenance, LineageError> {
+        if self.frame_scalar_partition(keys)? {
+            return Ok(Provenance::default());
+        }
         let mut deps = Provenance::merge(
             keys.iter()
                 .map(|&key| self.get(key).into_list_value().without_row_order()),
@@ -2185,7 +2253,7 @@ impl<'a> Expressions<'a> {
         if !order_by.is_empty() || !scalar_partition {
             rows.reverse_domain = ReverseDomain::Expression(self.node, id);
         }
-        if !scalar_partition && rows.all().is_empty() {
+        if !scalar_partition && rows.height().is_empty() {
             // A fixed-height frame can still have variable-sized partitions.
             rows.add_multiplicity(self.window_partitions(partition_by)?);
         }
@@ -2277,10 +2345,11 @@ impl<'a> Expressions<'a> {
         let null_rows = Rc::new(null_rows.indirect(Aggregation, "reduction input row count"));
         let outer_nulls = nullable
             .then(|| Provenance::merge([values.outer_null_sources(), null_rows.as_ref().clone()]));
-        let controls = if counts_duplicates {
-            rows.all()
-        } else {
-            rows.presence
+        let controls = match name {
+            "len" => rows.height(),
+            "BooleanFunction.IsEmpty" => rows.height_parts().0.clone(),
+            _ if counts_duplicates => rows.all(),
+            _ => rows.presence,
         };
         let mut value = Self::with_row_count(values, name, controls);
         if let Some(nulls) = outer_nulls {
@@ -2486,7 +2555,7 @@ impl<'a> Expressions<'a> {
                     .direct(Aggregation, "len", true)
                     .with_non_null_outer()
             }
-            ExprNode::Len => self.row_sources.all().with_non_null_outer(),
+            ExprNode::Len => self.row_sources.height().with_non_null_outer(),
             ExprNode::Alias { expr, .. } => {
                 return Ok(Rc::clone(&self.memo[&(*expr, self.nonempty_group)]));
             }
@@ -2834,7 +2903,7 @@ impl<'a> Expressions<'a> {
                     let height = self.projection_height(args.iter().copied())?;
                     let size = height
                         .operand_rows(&self.row_sources)
-                        .all()
+                        .height()
                         .indirect(None, "implode list length");
                     let mut values = Provenance::merge(
                         args.iter()
@@ -3124,7 +3193,7 @@ impl<'a> Expressions<'a> {
                 let length = if produces_list {
                     let length = height
                         .rows(&self.row_sources)
-                        .all()
+                        .height()
                         .indirect(None, "window list length");
                     let mut length =
                         Provenance::merge([length, partition.clone(), alignment.clone()]);

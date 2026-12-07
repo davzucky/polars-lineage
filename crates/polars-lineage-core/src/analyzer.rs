@@ -103,6 +103,9 @@ struct RowSources {
     presence: Provenance,
     // These sources can duplicate an input row, but cannot remove it.
     multiplicity: Provenance,
+    // A projection can fix the count while filters or duplication still
+    // determine which source rows provide the values.
+    height: Option<(Provenance, Provenance)>,
     ordering: Provenance,
     // Reversals cancel only over the same sequence of rows within a scope.
     reverse_domain: ReverseDomain,
@@ -122,14 +125,28 @@ impl RowSources {
         Provenance::merge([self.presence.clone(), self.multiplicity.clone()])
     }
 
+    fn height_parts(&self) -> (&Provenance, &Provenance) {
+        self.height
+            .as_ref()
+            .map_or((&self.presence, &self.multiplicity), |(p, m)| (p, m))
+    }
+
+    fn height(&self) -> Provenance {
+        let (presence, multiplicity) = self.height_parts();
+        Provenance::merge([presence.clone(), multiplicity.clone()])
+    }
+
     fn add_presence(&mut self, value: Provenance) {
         for rows in self.column_rows.values_mut() {
             Rc::make_mut(rows).add_presence(value.clone());
         }
-        self.presence = Provenance::merge([std::mem::take(&mut self.presence), value]);
+        self.include_presence(value);
     }
 
     fn add_multiplicity(&mut self, value: Provenance) {
+        if let Some((_, multiplicity)) = &mut self.height {
+            *multiplicity = Provenance::merge([std::mem::take(multiplicity), value.clone()]);
+        }
         for scope in self.column_rows.values_mut() {
             Rc::make_mut(scope).add_multiplicity(value.clone());
         }
@@ -137,6 +154,9 @@ impl RowSources {
     }
 
     fn include_multiplicity_in_presence(&mut self) {
+        if let Some((presence, multiplicity)) = &mut self.height {
+            *presence = Provenance::merge([std::mem::take(presence), std::mem::take(multiplicity)]);
+        }
         for rows in self.column_rows.values_mut() {
             Rc::make_mut(rows).include_multiplicity_in_presence();
         }
@@ -198,22 +218,38 @@ impl RowSources {
         for rows in self.column_rows.values_mut() {
             Rc::make_mut(rows).include_ordering_in_presence();
         }
-        self.presence =
-            Provenance::merge([std::mem::take(&mut self.presence), self.ordering.clone()]);
+        self.include_presence(self.ordering.clone());
     }
 
     fn clear_multiplicity(&mut self) {
         self.multiplicity = Provenance::default();
+        if let Some((_, multiplicity)) = &mut self.height {
+            *multiplicity = Provenance::default();
+        }
         for rows in self.column_rows.values_mut() {
             Rc::make_mut(rows).clear_multiplicity();
         }
     }
 
+    fn has_height_dependencies(&self) -> bool {
+        let (presence, multiplicity) = self.height_parts();
+        !presence.is_empty()
+            || !multiplicity.is_empty()
+            || self
+                .column_rows
+                .values()
+                .any(|rows| rows.has_height_dependencies())
+    }
+
     fn clear_height(&mut self) {
-        self.presence = Provenance::default();
-        self.multiplicity = Provenance::default();
+        let (presence, multiplicity) = self.height_parts();
+        if !presence.is_empty() || !multiplicity.is_empty() {
+            self.height = Some((Provenance::default(), Provenance::default()));
+        }
         for rows in self.column_rows.values_mut() {
-            Rc::make_mut(rows).clear_height();
+            if rows.has_height_dependencies() {
+                Rc::make_mut(rows).clear_height();
+            }
         }
     }
 
@@ -233,6 +269,7 @@ impl RowSources {
         Self {
             presence: self.presence.clone(),
             multiplicity: self.multiplicity.clone(),
+            height: self.height.clone(),
             ordering: self.ordering.clone(),
             reverse_domain: self.reverse_domain,
             epochs: self.epochs.clone(),
@@ -273,15 +310,20 @@ impl RowSources {
         for scope in self.column_rows.values_mut() {
             Rc::make_mut(scope).activate_rows(&rows, &presence);
         }
-        self.presence = Provenance::merge([std::mem::take(&mut self.presence), presence]);
+        self.include_presence(presence);
+    }
+
+    fn include_presence(&mut self, value: Provenance) {
+        if let Some((presence, _)) = &mut self.height {
+            *presence = Provenance::merge([std::mem::take(presence), value.clone()]);
+        }
+        self.presence = Provenance::merge([std::mem::take(&mut self.presence), value]);
     }
 
     fn activate_rows(&mut self, rows: &Self, presence: &Provenance) {
-        self.presence = Provenance::merge(
-            [std::mem::take(&mut self.presence), presence.clone()]
-                .into_iter()
-                .chain(Self::paired_order([&*self, rows])),
-        );
+        self.include_presence(Provenance::merge(
+            std::iter::once(presence.clone()).chain(Self::paired_order([&*self, rows])),
+        ));
         for scope in self.column_rows.values_mut() {
             Rc::make_mut(scope).activate_rows(rows, presence);
         }
@@ -382,6 +424,7 @@ impl RowSources {
         Some(Self {
             presence: Provenance::merge(rows.iter().map(|rows| rows.presence.clone())),
             multiplicity: Provenance::merge(rows.iter().map(|rows| rows.multiplicity.clone())),
+            height: Self::combine_heights(rows.iter().copied()),
             ordering: Provenance::merge(rows.iter().map(|rows| rows.ordering.clone())),
             epochs: rows.iter().flat_map(|rows| rows.epochs.clone()).collect(),
             position_epochs: rows
@@ -402,6 +445,18 @@ impl RowSources {
             branch_order,
             ..Self::default()
         })
+    }
+
+    fn combine_heights<'a>(
+        rows: impl Iterator<Item = &'a Self> + Clone,
+    ) -> Option<(Provenance, Provenance)> {
+        if !rows.clone().any(|rows| rows.height.is_some()) {
+            return None;
+        }
+        Some((
+            Provenance::merge(rows.clone().map(|rows| rows.height_parts().0.clone())),
+            Provenance::merge(rows.map(|rows| rows.height_parts().1.clone())),
+        ))
     }
 
     fn union_epochs<'a>(
@@ -474,6 +529,7 @@ impl NodeLineage {
         self.rows = RowSources {
             presence: Provenance::merge(inputs.iter().map(|s| s.rows.presence.clone())),
             multiplicity: Provenance::merge(inputs.iter().map(|s| s.rows.multiplicity.clone())),
+            height: RowSources::combine_heights(inputs.iter().map(|s| &s.rows)),
             ordering: Provenance::merge(inputs.iter().map(|s| s.rows.ordering.clone())),
             ..RowSources::default()
         };
@@ -810,6 +866,7 @@ impl Analyzer<'_> {
                                 let mut rows = RowSources {
                                     presence: height.presence.clone(),
                                     multiplicity: height.multiplicity.clone(),
+                                    height: height.height.clone(),
                                     ordering: branch.rows.ordering.clone(),
                                     epochs: branch.rows.epochs.clone(),
                                     ..RowSources::default()
@@ -890,8 +947,9 @@ impl Analyzer<'_> {
             | Reduce { input, exprs, .. } => {
                 let upstream = self.get(*input);
                 let mut expressions = self.expressions(id, &upstream);
-                let columns = expressions.named(exprs)?;
-                let mut value = if matches!(node, HStack { .. }) {
+                let mut columns = expressions.named(exprs)?;
+                let retains_input = matches!(node, HStack { .. });
+                let mut value = if retains_input {
                     upstream.as_ref().clone()
                 } else {
                     NodeLineage {
@@ -905,13 +963,14 @@ impl Analyzer<'_> {
                 };
                 let mut sibling_height = None;
                 let mut fixed_height = false;
-                let mut anchors_frame = false;
-                if matches!(node, Select { .. }) {
+                let mut anchors_frame = retains_input;
+                if !matches!(node, Reduce { .. }) {
                     let height =
                         expressions.projection_height(exprs.iter().map(|expr| expr.expr))?;
-                    fixed_height =
-                        expressions.select_has_fixed_height(exprs.iter().map(|expr| expr.expr))?;
-                    value.rows = height.rows(&upstream.rows);
+                    fixed_height = height.fixed_non_one;
+                    if !retains_input {
+                        value.rows = height.rows(&upstream.rows);
+                    }
                     if fixed_height {
                         value.rows.clear_height();
                     } else {
@@ -919,13 +978,19 @@ impl Analyzer<'_> {
                             .dataset_lineage
                             .extend(height.effects.all().dependencies());
                         sibling_height = height.sibling_height();
+                        if retains_input {
+                            if let Some((presence, multiplicity)) = &sibling_height {
+                                value.rows.add_presence(presence.clone());
+                                value.rows.add_multiplicity(multiplicity.clone());
+                            }
+                        }
                     }
-                    if !height.effects.ordering.is_empty() {
+                    if !retains_input && !height.effects.ordering.is_empty() {
                         value.rows.record_position_order(id);
                     }
                     // A frame-height operand anchors alignment, even when a
                     // fixed-length sibling determines the output height.
-                    anchors_frame = height.preserves_input_height();
+                    anchors_frame |= height.preserves_input_height();
                     if !anchors_frame {
                         for expr in exprs {
                             if expressions
@@ -944,7 +1009,9 @@ impl Analyzer<'_> {
                     }
                 }
                 if !matches!(node, Reduce { .. }) {
-                    for expr in exprs {
+                    for (expr, (_, column)) in exprs.iter().zip(&mut columns) {
+                        column.is_frame_constant_scalar =
+                            expressions.is_frame_constant_scalar(expr.expr)?;
                         let binding = match expressions.unaliased(expr.expr)? {
                             ExprNode::Column(name)
                                 if value.sort_domain.base == upstream.sort_domain.base =>
@@ -961,8 +1028,15 @@ impl Analyzer<'_> {
                                 .bindings
                                 .insert(expr.output_name.clone(), binding);
                         }
-                        if let Some(mut rows) = expressions.projected_rows(expr.expr)? {
-                            // All projected columns share the height of the Select.
+                        let mut rows = expressions.projected_rows(expr.expr)?;
+                        if rows.is_none() && fixed_height {
+                            let height = expressions.projection_height([expr.expr])?;
+                            if !retains_input || !height.inherits_input {
+                                rows = Some(height.rows(&upstream.rows));
+                            }
+                        }
+                        if let Some(mut rows) = rows {
+                            // All output columns share the projection's height.
                             if fixed_height {
                                 rows.clear_height();
                             } else {
@@ -975,6 +1049,9 @@ impl Analyzer<'_> {
                                 {
                                     rows.add_presence(upstream.rows.presence.clone());
                                     rows.add_multiplicity(upstream.rows.multiplicity.clone());
+                                    if upstream.rows.height.is_some() {
+                                        rows.height = value.rows.height.clone();
+                                    }
                                 }
                             }
                             value
@@ -1092,7 +1169,14 @@ impl Analyzer<'_> {
                     }
                 }
                 let mut value = NodeLineage {
-                    columns: key_values.into_iter().chain(agg_values).collect(),
+                    columns: key_values
+                        .into_iter()
+                        .chain(agg_values)
+                        .map(|(name, mut column)| {
+                            column.is_frame_constant_scalar = false;
+                            (name, column)
+                        })
+                        .collect(),
                     dataset_lineage: upstream.dataset_lineage.clone(),
                     rows,
                     ..NodeLineage::default()
@@ -1109,7 +1193,7 @@ impl Analyzer<'_> {
                     value.add_dataset_lineage(key_deps, GroupEffect, "group by");
                 } else {
                     if drop_multiplicity {
-                        value.rows.multiplicity = Provenance::default();
+                        value.rows.clear_multiplicity();
                     } else {
                         value.rows.include_multiplicity_in_presence();
                     }
@@ -1209,15 +1293,15 @@ impl Analyzer<'_> {
                         Provenance::merge(exploded).indirect(None, "explode row cardinality");
                     value.dataset_lineage.extend(cardinality.dependencies());
                     if *preserves_rows {
-                        value.rows.multiplicity =
-                            Provenance::merge([value.rows.multiplicity, cardinality]);
+                        value.rows.add_multiplicity(cardinality);
                     } else {
                         value.rows.add_presence(cardinality);
                     }
                 } else if let MapFunctionKind::RowIndex { name, .. } = function {
+                    let (presence, multiplicity) = value.rows.height_parts();
                     let mut rows = RowSources {
-                        presence: value.rows.presence.clone(),
-                        multiplicity: value.rows.multiplicity.clone(),
+                        presence: presence.clone(),
+                        multiplicity: multiplicity.clone(),
                         ..value.rows.positional_scope()
                     };
                     rows.add_epoch(

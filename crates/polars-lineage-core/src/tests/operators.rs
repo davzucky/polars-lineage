@@ -2170,6 +2170,7 @@ fn frame_sort_keys_affect_distinct_and_positional_pairing_but_not_list_length() 
                 value: "[1, 2]".into(),
                 dtype: "Int64".into(),
                 is_series: true,
+                known_len: Some(2),
                 non_null: true,
             },
             multiply(4),
@@ -2425,6 +2426,7 @@ fn sorted_frame_position_epochs_and_join_window_list_order() {
                 value: "[true, false]".into(),
                 dtype: "Boolean".into(),
                 is_series: true,
+                known_len: Some(2),
                 non_null: true,
             },
             col("w"),
@@ -2548,6 +2550,7 @@ fn position_epochs_survive_union_and_do_not_change_standalone_counts() {
                 value: "[1, 4]".into(),
                 dtype: "Int64".into(),
                 is_series: true,
+                known_len: Some(2),
                 non_null: true,
             },
             col("w"),
@@ -2688,6 +2691,7 @@ fn joins_and_successive_sorts_preserve_positional_alignment() {
                 value: "[1, 4]".into(),
                 dtype: "Int64".into(),
                 is_series: true,
+                known_len: Some(2),
                 non_null: true,
             },
             col("w"),
@@ -2714,15 +2718,7 @@ fn joins_and_successive_sorts_preserve_positional_alignment() {
     };
     for (input, expr, expected) in [
         (4, 6, vec![("dataframe_0", "k"), ("dataframe_0", "y")]),
-        (
-            4,
-            7,
-            vec![
-                ("dataframe_0", "*"),
-                ("dataframe_0", "k"),
-                ("dataframe_0", "y"),
-            ],
-        ),
+        (4, 7, vec![("dataframe_0", "k"), ("dataframe_0", "y")]),
         (
             6,
             9,
@@ -2779,11 +2775,7 @@ fn joins_and_successive_sorts_preserve_positional_alignment() {
     graph.nodes.insert(10, select(9, 17));
     assert_eq!(
         refs(deps(&analyze(&graph).unwrap(), "out")),
-        [
-            ("dataframe_0", "*"),
-            ("dataframe_0", "k"),
-            ("dataframe_0", "y")
-        ],
+        [("dataframe_0", "k"), ("dataframe_0", "y")],
     );
 }
 

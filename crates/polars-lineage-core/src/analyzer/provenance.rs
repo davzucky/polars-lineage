@@ -58,6 +58,7 @@ pub(super) struct Provenance {
     // other values, and when a transformation exposes deferred nullability.
     exposed_nullability: Option<Rc<Self>>,
     pub outer_non_null: bool,
+    pub is_frame_constant_scalar: bool,
 }
 
 impl Provenance {
@@ -570,6 +571,7 @@ impl Provenance {
     }
 
     pub fn with_nullability(mut self, control: &Rc<Self>) -> Self {
+        self.is_frame_constant_scalar = false;
         if self.outer_non_null {
             self.outer_nulls = Some(Rc::new(Self::default()));
         }

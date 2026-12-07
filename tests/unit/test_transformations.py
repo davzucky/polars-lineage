@@ -6945,7 +6945,7 @@ def test_ordered_join_and_explode_windows_keep_equivariant_body_order(
 @pytest.mark.parametrize(
     ("key", "refs"),
     [
-        (pl.len(), {"A.*", "A.x"}),
+        (pl.len(), {"A.x"}),
         (pl.col("x").sum(), {"A.x"}),
         (pl.lit(0), {"A.x"}),
         (pl.lit(0).first(), {"A.x"}),
@@ -7286,3 +7286,121 @@ def test_list_local_len_controls_inner_length_only(body: pl.Expr, validate_event
             query = projected.select(out=expr)
             assert query.collect(optimizations=pl.QueryOptFlags.none())["out"].to_list() == expected
             assert _round20_refs(query, validate_event) == refs
+
+
+@pytest.mark.parametrize(
+    ("operation", "expected", "membership"),
+    [
+        (lambda a: a.filter("keep").select("x", v=pl.int_range(2)), 5, "keep"),
+        (lambda a: a.filter("keep").with_columns(v=pl.int_range(2)), 5, "keep"),
+        (lambda a: a.explode("l", empty_as_null=False).select("x", v=pl.int_range(4)), 12, "l"),
+    ],
+    ids=["filter-select", "filter-with-columns", "explode"],
+)
+def test_fixed_projection_preserves_row_membership(
+    operation: Any, expected: int, membership: str, validate_event: Any
+) -> None:
+    x, v = pl.col("x"), pl.col("v")
+    frame = _round20_source("A", x=[2, 3, 4], keep=[True, True, False], l=[[0], [0, 1], [0]])
+    projected = operation(frame)
+    query = projected.select(out=x.sum(), witness=v.sum())
+    assert query.collect()["out"].item() == expected
+    assert _round20_refs(query, validate_event) == {"A.x", f"A.{membership}"}
+    for count in (x.len(), v.len(), pl.len(), pl.col("i").len()):
+        query = projected.with_row_index("i").select(out=count, witness=v.sum())
+        assert query.collect()["out"].item() == (4 if membership == "l" else 2)
+        assert _round20_refs(query, validate_event) == set()
+
+
+def test_with_columns_broadcasts_to_the_output_height(validate_event: Any) -> None:
+    x, n, v = pl.col("x"), pl.col("n"), pl.col("v")
+    filtered = _round20_source("A", x=[2, 3, 4], keep=[True, True, False]).filter("keep")
+    query = filtered.with_columns(v=pl.int_range(1)).select(out=v.len(), witness=x.sum())
+    assert query.collect()["out"].item() == 2
+    assert _round20_refs(query, validate_event) == {"A.*", "A.keep"}
+    for k in (2, 3):
+        frame = _round20_source("A", x=[1], n=[k])
+        query = frame.with_columns(r=pl.repeat(0, n.sum())).select(
+            out=x.len(), witness=pl.col("r").sum()
+        )
+        assert query.collect()["out"].item() == k
+        assert _round20_refs(query, validate_event) == {"A.*", "A.n"}
+
+
+@pytest.mark.parametrize("k", [2, 3])
+def test_projection_height_for_unknown_and_fixed_expressions(k: int, validate_event: Any) -> None:
+    x, n, m, idx = map(pl.col, ["x", "n", "m", "idx"])
+    v, r = pl.col("v"), pl.col("r")
+    singleton = pl.lit(pl.Series([[1, 2]])).list.agg(pl.element().sum())
+    frame = _round20_source("A", x=[3, 2, 1], n=[k, 0, 0], m=[k, 1, 1], idx=[0, 1, 2])
+    for expr, count, height, refs in [
+        (singleton, k, k, {"A.n"}),
+        (pl.lit(pl.Series([1, 2, 3])), 1, 3, set()),
+        (pl.int_range(3), 1, 3, set()),
+        (pl.repeat(1, 3), 1, 3, set()),
+        (pl.linear_space(0, 1, 3), 1, 3, set()),
+        (x.gather([0, 1, 2]), 1, 3, set()),
+        (x.gather(pl.int_range(3)), 1, 3, set()),
+        (pl.lit(0).sort_by(pl.int_range(3)), 1, 3, set()),
+        (pl.int_range(3).sort_by(pl.int_range(3)), 1, 3, set()),
+        (pl.struct(v=pl.int_range(3), q=pl.lit(0)).struct.field("v"), 1, 3, set()),
+        (x.gather([0]), k, k, {"A.n"}),
+        (x.gather(idx), 1, 3, {"A.*", "A.idx", "A.n"}),
+        (pl.linear_space(0, 1, m.max()), 1, k, {"A.m", "A.n"}),
+    ]:
+        # Use a data-dependent singleton for the control cases.
+        repeat = pl.repeat(0, n.sum() - (k - count))
+        query = frame.select(v=expr, r=repeat).select(out=v.len(), witness=r.sum())
+        assert query.collect()["out"].item() == height
+        assert _round20_refs(query, validate_event) == refs, expr
+
+
+@pytest.mark.parametrize("w", [[1, 2, 3], [3, 2, 1]])
+def test_group_order_invariance_through_row_local_wrappers(
+    w: list[int], validate_event: Any
+) -> None:
+    frame = _round20_source("A", g=[0, 0, 1], t=[0, 1, 2], x=[1, 2, 4], y=[3, 5, 7], w=w)
+    frame = frame.with_columns(q=pl.col("t").sort_by("w", maintain_order=True))
+    x = pl.col("x").sort_by("q")
+    for expr, expected, refs in [
+        (x.cast(pl.Int32).sum(), [3, 4], {"A.x"}),
+        (x.cast(pl.Int128).sum(), [3, 4], {"A.x"}),
+        (x.cast(pl.Duration("us")).sum().dt.total_microseconds(), [3, 4], {"A.x"}),
+        ((x + 1).abs().sum(), [5, 5], {"A.x"}),
+        (x.cast(pl.Float64).sum(), [3.0, 4.0], {"A.g", "A.t", "A.w", "A.x"}),
+        (x.cast(pl.Int32).first(), [1 if w[0] == 1 else 2, 4], {"A.g", "A.t", "A.w", "A.x"}),
+        (
+            (x * pl.col("y")).sum(),
+            [13 if w[0] == 1 else 11, 28],
+            {"A.g", "A.t", "A.w", "A.x", "A.y"},
+        ),
+    ]:
+        query = frame.group_by("g").agg(out=expr).sort("g")
+        assert query.collect()["out"].to_list() == expected
+        assert _round20_refs(query, validate_event) == refs, expr
+
+
+@pytest.mark.parametrize("n", [1, 2, None])
+def test_window_partition_on_a_broadcast_scalar(n: int | None, validate_event: Any) -> None:
+    source = _round20_source("A", n=pl.Series([n], dtype=pl.Int64))
+    g = pl.col("g")
+    maximum = pl.col("n").max()
+    fixed = source.select(g=maximum, r=pl.int_range(4)).with_columns(h=g + 1)
+    for query, expected, refs in [
+        (fixed.select(out=pl.len().over("g")), [4] * 4, set()),
+        (fixed.select(out=g.len().over(["g", "h"])), [4] * 4, set()),
+        (fixed.select(out=g.first().over("g")), [n] * 4, {"A.n"}),
+        (source.with_columns(g=maximum).select(out=pl.len().over("g")), [1], {"A.*"}),
+    ]:
+        for options in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+            assert query.collect(optimizations=options)["out"].to_list() == expected
+        assert _round20_refs(query, validate_event) == refs
+
+
+def test_vertical_concat_can_break_constant_partition_keys(validate_event: Any) -> None:
+    n = pl.col("n")
+    left = _round20_source("A", n=[1]).select(g=n.max(), r=pl.int_range(2))
+    right = _round20_source("B", n=[2]).select(g=n.max(), r=pl.int_range(2))
+    query = pl.concat([left, right]).select(out=pl.len().over("g"))
+    assert query.collect()["out"].to_list() == [2, 2, 2, 2]
+    assert _round20_refs(query, validate_event) == {"A.n", "B.n"}

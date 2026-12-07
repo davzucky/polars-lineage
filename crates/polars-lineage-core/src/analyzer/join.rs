@@ -215,6 +215,10 @@ impl Analyzer<'_> {
         }
 
         value.inherit(&[left.clone(), right.clone()]);
+        if !cartesian {
+            // Key matches depend on membership even when each input has a fixed size.
+            value.rows.height = None;
+        }
         if left_only {
             // Right-side duplicates cannot change whether a key exists.
             value.rows.multiplicity = left.rows.multiplicity.clone();
