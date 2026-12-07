@@ -117,6 +117,8 @@ struct WindowBody {
     uses_order: bool,
     has_known_permutation: bool,
     row_local: bool,
+    alignment: Option<RowSources>,
+    scatter_order: Option<ScatterOrder>,
 }
 
 struct StructRows {
@@ -181,6 +183,19 @@ pub(super) struct ExplodedWindowPermutation {
     order_options: Option<WindowOrderOptions>,
     frame: SortScope,
     body_order: WindowBodyOrder,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ScatterOrder {
+    Reversed(SortScope),
+    Positional,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ScatteredWindowPermutation {
+    domain: ReverseDomain,
+    partitions: Vec<CanonicalOrderKey>,
+    order: ScatterOrder,
 }
 
 #[derive(Default)]
@@ -679,7 +694,8 @@ impl<'a> Expressions<'a> {
     }
 
     // An anchor makes Polars emit one value per outer list, even for an empty
-    // or null list. A nested broadcast can escape even a scalar reducer.
+    // or null list. A nested broadcast over the current elements can escape
+    // even a scalar reducer.
     fn list_body_preserves_height(&self, function: ExprId) -> Result<bool, LineageError> {
         let mut anchored = false;
         let mut pending = vec![(function, true)];
@@ -692,16 +708,14 @@ impl<'a> Expressions<'a> {
             let expr = self.expression(id)?;
             let child_needs_anchor = match expr {
                 ListAgg { input, .. } => {
-                    if self
+                    let nested_broadcast = self
                         .list_aggregations
                         .get(&(id, self.nonempty_group))
-                        .is_none_or(|aggregation| aggregation.broadcast_height.is_some())
-                        || !self.references_list_elements(*input)?
-                    {
+                        .is_none_or(|aggregation| aggregation.broadcast_height.is_some());
+                    if nested_broadcast && self.references_list_elements(*input)? {
                         return Ok(false);
                     }
-                    anchored = true;
-                    pending.push((*input, false));
+                    pending.push((*input, needs_anchor));
                     continue;
                 }
                 Opaque { .. } => return Ok(false),
@@ -709,38 +723,26 @@ impl<'a> Expressions<'a> {
                 Element
                 | Len
                 | Agg { .. }
-                | Gather { scalar: true, .. }
+                | Gather { .. }
                 | MinMaxBy { .. }
                 | Sort { .. }
+                | SortBy { .. }
+                | TopKBy { .. }
                 | Slice { .. }
+                | Filter { .. }
+                | Explode { .. }
                 | Literal {
                     is_series: true, ..
+                }
+                | Function {
+                    height:
+                        FunctionHeight::Preserving
+                        | FunctionHeight::Changing
+                        | FunctionHeight::Generating,
+                    ..
                 } => {
                     anchored = true;
                     false
-                }
-                Function { name, .. }
-                    if matches!(
-                        name.as_str(),
-                        "reverse"
-                            | "unique"
-                            | "unique_stable"
-                            | "drop_nulls"
-                            | "drop_nans"
-                            | "shift"
-                    ) =>
-                {
-                    anchored = true;
-                    false
-                }
-                Literal {
-                    is_series: false, ..
-                }
-                | Filter { .. } => true,
-                Function { name, height, .. }
-                    if *height == FunctionHeight::Preserving || name == "gather_every" =>
-                {
-                    true
                 }
                 Column(_) => return Ok(false),
                 _ if Self::is_elementwise(expr) => true,
@@ -800,6 +802,12 @@ impl<'a> Expressions<'a> {
             uses_order: height.order_sensitive || self.uses_row_order(function)?,
             has_known_permutation: self.window_body_has_known_permutation(function)?,
             row_local: self.window_body_is_row_local(function)?,
+            alignment: self.projected_rows(function)?,
+            scatter_order: if !ordered && height.preserves_input_height() {
+                self.scatter_order(function)?
+            } else {
+                None
+            },
             ordered_rows,
             height,
             value: self.get(function),
@@ -1413,6 +1421,10 @@ impl<'a> Expressions<'a> {
 
     // Length-dependent expressions can be frame-dependent without reading its order.
     fn frame_order_independent(&self, roots: &[ExprId]) -> Result<bool, LineageError> {
+        self.frame_independent(roots, true)
+    }
+
+    fn frame_independent(&self, roots: &[ExprId], allow_len: bool) -> Result<bool, LineageError> {
         let mut pending = roots.to_vec();
         let mut visited = BTreeSet::new();
         while let Some(id) = pending.pop() {
@@ -1435,7 +1447,10 @@ impl<'a> Expressions<'a> {
                 return Ok(false);
             }
             let children = self.children(id)?;
-            if children.is_empty() && !matches!(expr, ExprNode::Literal { .. } | ExprNode::Len) {
+            if children.is_empty()
+                && !matches!(expr, ExprNode::Literal { .. })
+                && !(allow_len && matches!(expr, ExprNode::Len))
+            {
                 return Ok(false);
             }
             pending.extend(children);
@@ -1457,38 +1472,33 @@ impl<'a> Expressions<'a> {
             return Ok(false);
         }
         let end = match self.unaliased(end)? {
-            // The visitor exposes the range bound's implicit cast to Int64.
-            ExprNode::Cast { expr, dtype, .. } if dtype == "Int64" => self.unaliased(*expr)?,
+            // Narrow range bounds use a strict cast and reject an overflowing length.
+            ExprNode::Cast {
+                expr,
+                dtype,
+                options,
+            } if matches!(dtype.as_str(), "Int64" | "UInt64" | "Int128")
+                || (*options == Some(0)
+                    && matches!(
+                        dtype.as_str(),
+                        "Int8" | "Int16" | "Int32" | "UInt8" | "UInt16" | "UInt32"
+                    )) =>
+            {
+                self.unaliased(*expr)?
+            }
             end => end,
         };
         Ok(matches!(end, ExprNode::Len))
     }
 
     fn constant_partition(&self, keys: &[ExprId]) -> Result<bool, LineageError> {
-        let mut pending = keys.to_vec();
-        let mut visited = BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
-                continue;
-            }
-            let expr = self.expression(id)?;
-            if !Self::is_elementwise(expr)
-                || matches!(
-                    expr,
-                    ExprNode::Column(_)
-                        | ExprNode::Element
-                        | ExprNode::ListAgg { .. }
-                        | ExprNode::Literal {
-                            is_series: true,
-                            ..
-                        }
-                )
-            {
+        for &key in keys {
+            let height = self.projection_height([key])?;
+            if !height.is_fixed() || height.has_series_literal {
                 return Ok(false);
             }
-            pending.extend(self.children(id)?);
         }
-        Ok(true)
+        self.frame_independent(keys, false)
     }
 
     fn list_ignores_element_order(&self, name: &str, args: &[ExprId]) -> bool {
@@ -1538,6 +1548,9 @@ impl<'a> Expressions<'a> {
                 _ if Self::is_elementwise(expr) && !matches!(expr, ExprNode::ListAgg { .. }) => {
                     pending.extend(self.children(id)?);
                 }
+                ExprNode::Function { name, args, .. } if is_equivariant_uniqueness(name) => {
+                    pending.extend(args);
+                }
                 _ => {
                     let height = self.projection_height([id])?;
                     if !height.is_fixed() || height.has_series_literal {
@@ -1547,6 +1560,24 @@ impl<'a> Expressions<'a> {
             }
         }
         Ok(true)
+    }
+
+    fn scatter_order(&self, function: ExprId) -> Result<Option<ScatterOrder>, LineageError> {
+        let body = self.unaliased(function)?;
+        if self.is_canonical_self_sort(body) {
+            return Ok(Some(ScatterOrder::Positional));
+        }
+        if let ExprNode::Function { name, args, .. } = body {
+            if let [receiver] = args.as_slice() {
+                if name == "reverse" && self.window_body_is_row_local(*receiver)? {
+                    let scope = self.alignment_scope(*receiver)?;
+                    return Ok(scope
+                        .as_ref()
+                        .map(|rows| ScatterOrder::Reversed(rows.into())));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn has_positional_operand(&self, id: ExprId) -> Result<bool, LineageError> {
@@ -1738,6 +1769,32 @@ impl<'a> Expressions<'a> {
         )))
     }
 
+    fn scattered_window_epoch(
+        &mut self,
+        id: ExprId,
+        partition_by: &[ExprId],
+        order: Option<ScatterOrder>,
+    ) -> Result<OrderEpoch, LineageError> {
+        let distinct = OrderEpoch::ExprPermutation(self.node, id, self.nonempty_group);
+        let Some(order) = order else {
+            return Ok(distinct);
+        };
+        let mut partitions = Vec::with_capacity(partition_by.len());
+        for &key in partition_by {
+            let Some(key) = self.canonical_order_key(key)? else {
+                return Ok(distinct);
+            };
+            partitions.push(key);
+        }
+        Ok(OrderEpoch::ScatteredWindow(Rc::new(
+            ScatteredWindowPermutation {
+                domain: self.row_sources.reverse_domain,
+                partitions,
+                order,
+            },
+        )))
+    }
+
     pub(super) fn paired_control(
         &self,
         operands: impl IntoIterator<Item = ExprId>,
@@ -1767,11 +1824,7 @@ impl<'a> Expressions<'a> {
             ExprNode::Gather { .. } | ExprNode::Slice { .. } | ExprNode::MinMaxBy { .. } => true,
             ExprNode::Agg { name, args } => !self.is_order_invariant_reduction(name, args),
             ExprNode::Function { name, height, .. } => {
-                (*height == FunctionHeight::Preserving
-                    && !matches!(
-                        name.as_str(),
-                        "BooleanFunction.IsUnique" | "BooleanFunction.IsDuplicated"
-                    ))
+                (*height == FunctionHeight::Preserving && !is_equivariant_uniqueness(name))
                     || matches!(
                         name.as_str(),
                         "gather_every"
@@ -2573,6 +2626,8 @@ impl<'a> Expressions<'a> {
                     uses_order,
                     has_known_permutation,
                     row_local,
+                    alignment: body_rows,
+                    scatter_order,
                 } = body.expect("window body evaluated before its mapping");
                 if *rolling {
                     value.outer_non_null = false;
@@ -2621,7 +2676,17 @@ impl<'a> Expressions<'a> {
                 if !rolling {
                     let keys = self.referenced_rows(partition_by.iter().copied())?;
                     let scatters_positions = !*join_mapping && !one_row_per_group && !row_local;
-                    if *explode_mapping || scatters_positions || keys.is_some() {
+                    if !explode_mapping
+                        && !join_mapping
+                        && row_local
+                        && !one_row_per_group
+                        && order_by.is_empty()
+                    {
+                        if let Some(rows) = body_rows {
+                            self.window_rows
+                                .insert((id, self.nonempty_group), Rc::new(rows));
+                        }
+                    } else if *explode_mapping || scatters_positions || keys.is_some() {
                         let mut rows = self.row_sources.frame_scope();
                         if let Some(keys) = keys {
                             rows.epochs.extend(keys.epochs);
@@ -2682,10 +2747,14 @@ impl<'a> Expressions<'a> {
                         } else if scatters_positions {
                             // The body is scattered to the current group positions.
                             // Reducing it alone need not observe this alignment.
-                            rows.epochs.insert(
-                                OrderEpoch::ExprPermutation(self.node, id, self.nonempty_group),
-                                rows.ordering.clone(),
+                            let epoch =
+                                self.scattered_window_epoch(id, partition_by, scatter_order)?;
+                            let order = Provenance::merge(
+                                std::iter::once(rows.ordering.clone())
+                                    .chain(body_rows.map(|body| body.ordering))
+                                    .chain(value.row_order.as_deref().cloned()),
                             );
+                            rows.epochs.insert(epoch, order);
                         }
                         self.window_rows
                             .insert((id, self.nonempty_group), Rc::new(rows));
@@ -2821,17 +2890,20 @@ impl<'a> Expressions<'a> {
                         }
                         _ => OrderEpoch::ExprPermutation(self.node, id, self.nonempty_group),
                     };
-                    // Pairing with unpermuted rows can still observe the
-                    // receiver's previous order.
-                    let positional_order =
-                        Provenance::merge([order.clone(), scope.ordering.clone()]);
-                    scope.epochs.insert(epoch, positional_order);
                     if canonical {
                         // Equal scalar values have the same representation.
-                        // Keep the input epochs for pairing with unsorted rows.
+                        // The sorted sequence is independent of the receiver's order.
+                        scope.epochs.clear();
+                        scope.epochs.insert(
+                            OrderEpoch::IndependentSeries(self.node, id, self.nonempty_group),
+                            order.clone(),
+                        );
                         scope.ordering = order.clone();
                         values.clear_row_order();
                     } else {
+                        let positional_order =
+                            Provenance::merge([order.clone(), scope.ordering.clone()]);
+                        scope.epochs.insert(epoch, positional_order);
                         scope.add_ordering(order.clone());
                     }
                     rows = Some(Rc::new(scope));
@@ -3081,8 +3153,9 @@ impl<'a> Expressions<'a> {
                 | ExprNode::Explode { .. }
                 | ExprNode::Opaque { .. }
                 | ExprNode::Window { rolling: true, .. }
-        ) || matches!(expr, ExprNode::Function { height, .. }
-                if !matches!(height, FunctionHeight::Elementwise | FunctionHeight::Generating))
+        ) || matches!(expr, ExprNode::Function { name, height, .. }
+                if !matches!(height, FunctionHeight::Elementwise | FunctionHeight::Generating)
+                    && !is_equivariant_uniqueness(name))
             || matches!(expr, ExprNode::ListAgg { .. })
                 && self.list_aggregations[&(id, self.nonempty_group)]
                     .broadcast_height
@@ -3180,6 +3253,13 @@ fn defers_sequence_order(name: &str) -> bool {
     matches!(
         name,
         "reverse" | "shuffle" | "unique" | "unique_stable" | "drop_nulls" | "drop_nans"
+    )
+}
+
+fn is_equivariant_uniqueness(name: &str) -> bool {
+    matches!(
+        name,
+        "BooleanFunction.IsUnique" | "BooleanFunction.IsDuplicated"
     )
 }
 

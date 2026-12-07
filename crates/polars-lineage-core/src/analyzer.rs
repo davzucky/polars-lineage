@@ -58,9 +58,11 @@ impl SortDomain {
 enum OrderEpoch {
     FrameSort(NodeId),
     ExprPermutation(NodeId, ExprId, bool),
+    IndependentSeries(NodeId, ExprId, bool),
     StableExprSort(usize),
     Reversed(ReverseDomain, Rc<expr::SortScope>),
     ExplodedWindow(Rc<ExplodedWindowPermutation>),
+    ScatteredWindow(Rc<expr::ScatteredWindowPermutation>),
     FramePosition(NodeId),
     ScopedInput(NodeId, ExprId, bool),
     CartesianSide(NodeId, bool, Box<Self>),
@@ -69,6 +71,16 @@ enum OrderEpoch {
 }
 
 impl OrderEpoch {
+    fn is_independent_series(&self) -> bool {
+        match self {
+            Self::IndependentSeries(..) => true,
+            Self::CartesianSide(_, _, epoch)
+            | Self::JoinRight(_, epoch)
+            | Self::UnionArms(_, _, epoch) => epoch.is_independent_series(),
+            _ => false,
+        }
+    }
+
     fn relevant_to(&self, rows: &RowSources) -> bool {
         match self {
             Self::CartesianSide(node, right, epoch) => {
@@ -296,6 +308,14 @@ impl RowSources {
             }
         }
         let mut orders = Vec::new();
+        // A globally sorted series has its own sequence. Pairing it against
+        // frame-relative values can observe how those values were ordered.
+        if epochs
+            .iter()
+            .any(|(epoch, (_, seen))| *seen < rows.len() && epoch.is_independent_series())
+        {
+            orders.extend(rows.iter().map(|scope| scope.ordering.clone()));
+        }
         for branches in branches.into_values().filter(|branches| branches.len() > 1) {
             for (&index, scopes) in &branches {
                 for &(scope, order) in scopes {
@@ -901,7 +921,21 @@ impl Analyzer<'_> {
                     if !height.effects.ordering.is_empty() {
                         value.rows.record_position_order(id);
                     }
-                    if height.preserves_input_height() {
+                    // A frame-height operand fixes the row sequence. A singleton
+                    // can still broadcast, so height controls are retained above.
+                    let mut anchors_frame = height.preserves_input_height();
+                    if !anchors_frame {
+                        for expr in exprs {
+                            if expressions
+                                .projection_height([expr.expr])?
+                                .preserves_input_height()
+                            {
+                                anchors_frame = true;
+                                break;
+                            }
+                        }
+                    }
+                    if anchors_frame {
                         value.sort_domain = upstream.sort_domain.clone();
                     } else {
                         value.rows.reverse_domain = ReverseDomain::Frame(id);
