@@ -88,21 +88,10 @@ fn from_url(url: &Url, raw: &str) -> (String, String) {
     };
     let dotted_path = || url.path().trim_matches('/').replace('/', ".");
     match scheme {
-        "file" if host.is_empty() => {
-            let path = url
-                .to_file_path()
-                .ok()
-                .and_then(|path| path.into_os_string().into_string().ok())
-                .unwrap_or_else(|| {
-                    // Drive-less POSIX dataset names are valid on Windows too.
-                    percent_decode_str(url.path())
-                        .decode_utf8()
-                        .ok()
-                        .filter(|path| !path.contains('\0'))
-                        .map_or_else(|| url.path().to_owned(), |path| path.into_owned())
-                });
-            ("file".into(), path)
-        }
+        "file" if host.is_empty() => (
+            "file".into(),
+            decode_file_path(url.path()).unwrap_or_else(|| url.path().to_owned()),
+        ),
         "s3" | "gs" => (namespace, object_key()),
         "http" | "https" => (namespace, url.path().trim_start_matches('/').to_owned()),
         "abfs" | "abfss" if !url.username().is_empty() => (
@@ -130,4 +119,24 @@ fn from_url(url: &Url, raw: &str) -> (String, String) {
         }
         _ => (namespace, url.path().to_owned()),
     }
+}
+
+// Local scan URIs can contain literal query and fragment delimiters. Callers
+// pass the path component under their own URI syntax, then share this decoding.
+pub fn decode_file_path(path: &str) -> Option<String> {
+    let path = percent_decode_str(path).decode_utf8().ok()?;
+    if path.contains('\0') {
+        return None;
+    }
+    #[cfg(windows)]
+    if matches!(path.as_bytes(), [b'/', drive, b':', rest @ ..]
+        if drive.is_ascii_alphabetic() && (rest.is_empty() || rest.starts_with(b"/")))
+    {
+        return Some(if path.len() == 3 {
+            format!("{}\\", &path[1..])
+        } else {
+            path[1..].replace('/', "\\")
+        });
+    }
+    Some(path.into_owned())
 }

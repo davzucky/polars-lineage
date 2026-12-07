@@ -277,3 +277,17 @@ fn exporters_escape_identifiers_for_their_output_formats() {
 fn malformed_uri_does_not_surface_credentials_as_a_file_path() {
     uri("postgres://user:secret@host:bad/db", "postgres", "fallback");
 }
+
+#[test]
+fn local_uri_paths_match_raw_dataset_names() {
+    for (encoded, raw) in [
+        ("file:///data/report%7C", "/data/report|"),
+        ("file:///data/report%7C/", "/data/report|/"),
+        ("file:///data/a%20b.ipc", "/data/a b.ipc"),
+    ] {
+        let resolve = |path| parse_dataset_uri(Some(path), "fallback", None);
+        assert_eq!(resolve(encoded), resolve(raw), "{encoded}");
+    }
+    #[cfg(windows)]
+    uri("file:///C:/data/a%20b.ipc", "file", r"C:\data\a b.ipc");
+}

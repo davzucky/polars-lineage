@@ -13,7 +13,6 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-percent-encoding = "2"
 polars-lineage-core = { path = "../polars-lineage-core" }
 pyo3 = { version = "0.28", features = ["abi3-py311"] }
 serde_json.workspace = true

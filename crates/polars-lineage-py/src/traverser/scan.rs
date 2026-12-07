@@ -1,7 +1,7 @@
 use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 use std::path::Path;
 
-use percent_encoding::percent_decode_str;
+use polars_lineage_core::uri::decode_file_path;
 use pyo3::exceptions::PyNotImplementedError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -68,18 +68,7 @@ fn local_file_uri_path(uri: &str) -> Option<String> {
         }
         rest
     };
-    // Scan URIs are filesystem paths. URL parsing would normalize their characters.
-    let path = percent_decode_str(path).decode_utf8().ok()?;
-    #[cfg(windows)]
-    let path = match path.as_bytes() {
-        [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => {
-            path[1..].replace('/', "\\")
-        }
-        _ => path.replace('/', "\\"),
-    };
-    #[cfg(not(windows))]
-    let path = path.into_owned();
-    Some(path)
+    decode_file_path(path)
 }
 
 fn expand_local_paths(py: Python<'_>, scan: &IpcScan) -> PyResult<Vec<String>> {
@@ -415,6 +404,17 @@ mod tests {
             decoded_ipc_path("file:///data/a%20b#c?.ipc"),
             "/data/a b#c?.ipc"
         );
+    }
+
+    #[test]
+    fn drive_less_file_uri_and_scan_paths_agree() {
+        use polars_lineage_core::uri::parse_dataset_uri;
+
+        let uri = "file:///data/a%20b.ipc";
+        let scanned = decoded_ipc_path(uri);
+        let parse = |path| parse_dataset_uri(Some(path), "fallback", None);
+        assert_eq!(scanned, "/data/a b.ipc");
+        assert_eq!(parse(uri), parse(&scanned));
     }
 
     #[test]

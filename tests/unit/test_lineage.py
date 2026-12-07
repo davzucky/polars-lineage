@@ -658,3 +658,21 @@ def test_ipc_union_keeps_file_origins_after_struct_consumption(
     assert query.collect()["value"].n_unique() == 2
     validate_event(query.lineage.extract())
     assert _dependencies(query, "value") == {(str(path), "*") for path in paths}
+
+
+@pytest.mark.parametrize(
+    "filename", ["a b.ipc", pytest.param("report|", marks=_WINDOWS_FILENAME_SKIP)]
+)
+def test_ipc_and_explicit_file_uri_have_the_same_identity(
+    filename: str, tmp_path: Path, validate_event: Any
+) -> None:
+    path = tmp_path / filename
+    data = pl.DataFrame({"x": [1]})
+    data.write_ipc(path)
+    for frame in (
+        data.lazy().lineage.add_source(name="local", uri=str(path)),
+        data.lazy().lineage.add_source(name="local", uri=path.as_uri()),
+        pl.scan_ipc(path.as_uri(), glob=False),
+    ):
+        validate_event(frame.lineage.extract())
+        assert _dependencies(frame, "x") == {(str(path), "x")}
