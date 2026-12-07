@@ -4385,6 +4385,15 @@ fn materialized_reverse_respects_row_and_partition_boundaries() {
             select(2, 27),
             select(2, 28),
             select(2, 29),
+            select(2, 30),
+            PlanNode::Select {
+                input: 2,
+                exprs: vec![named("x", 0), named("rx", 12), named("idx", 32)],
+                schema: schema(&["x", "rx", "idx"]),
+            },
+            select(16, 22),
+            select(16, 35),
+            select(2, 36),
         ],
         [
             col("x"),
@@ -4435,6 +4444,39 @@ fn materialized_reverse_respects_row_and_partition_boundaries() {
             sum(24),
             sum(26),
             sum(21),
+            ExprNode::Window {
+                function: 22,
+                partition_by: vec![17],
+                order_by: vec![],
+                order_options: None,
+                explode_mapping: false,
+                join_mapping: false,
+                rolling: false,
+            },
+            ExprNode::Literal {
+                value: "0".into(),
+                dtype: "Int64".into(),
+                is_series: false,
+                non_null: true,
+            },
+            ExprNode::Function {
+                name: "RangeFunction.IntRange".into(),
+                args: vec![31, 5],
+                height: FunctionHeight::Generating,
+                options: Some("1".into()),
+            },
+            col("idx"),
+            multiply(18, 33),
+            sum(34),
+            ExprNode::Window {
+                function: 22,
+                partition_by: vec![17],
+                order_by: vec![0],
+                order_options: Some(WindowOrderOptions::default()),
+                explode_mapping: false,
+                join_mapping: false,
+                rolling: false,
+            },
         ],
     );
 
@@ -4448,6 +4490,10 @@ fn materialized_reverse_respects_row_and_partition_boundaries() {
         (12, &["*", "w", "x"][..]),
         (13, &["w", "x"][..]),
         (14, &["x", "y"][..]),
+        (15, &["x"][..]),
+        (17, &["x"][..]),
+        (18, &["*", "w", "x"][..]),
+        (19, &["w", "x"][..]),
     ] {
         graph.root = root;
         let result = analyze(&graph).unwrap();
@@ -4531,6 +4577,42 @@ fn list_aggregation_height_distinguishes_anchored_and_broadcast_bodies() {
                 name: "max".into(),
                 args: vec![10],
             },
+            ExprNode::Literal {
+                value: "None".into(),
+                dtype: "Null".into(),
+                is_series: false,
+                non_null: false,
+            },
+            ExprNode::Cast {
+                expr: 12,
+                dtype: "List(Int64)".into(),
+                options: Some(0),
+            },
+            ExprNode::ListAgg {
+                input: 13,
+                function: 3,
+            },
+            ExprNode::Literal {
+                value: "[1, 2]".into(),
+                dtype: "List(Int64)".into(),
+                is_series: false,
+                non_null: true,
+            },
+            ExprNode::ListAgg {
+                input: 15,
+                function: 3,
+            },
+            ExprNode::Slice {
+                input: 5,
+                offset: 18,
+                length: 5,
+            },
+            ExprNode::Literal {
+                value: "0".into(),
+                dtype: "Int64".into(),
+                is_series: false,
+                non_null: true,
+            },
         ],
     );
 
@@ -4539,6 +4621,9 @@ fn list_aggregation_height_distinguishes_anchored_and_broadcast_bodies() {
         (6, &["*", "x"][..]),
         (7, &["*"][..]),
         (8, &["*", "x"][..]),
+        (14, &["*", "x"][..]),
+        (16, &["*", "x"][..]),
+        (17, &["*"][..]),
     ] {
         graph
             .exprs
@@ -4549,5 +4634,157 @@ fn list_aggregation_height_distinguishes_anchored_and_broadcast_bodies() {
             .map(|dep| dep.field.as_str())
             .collect();
         assert_eq!(fields, expected, "list body {function}");
+    }
+}
+
+#[test]
+fn nonlocal_series_keep_alignment_through_projections() {
+    let function = |name: &str, args, height| ExprNode::Function {
+        name: name.into(),
+        args,
+        height,
+        options: None,
+    };
+    let window = |function| ExprNode::Window {
+        function,
+        partition_by: vec![1],
+        order_by: vec![],
+        order_options: None,
+        explode_mapping: false,
+        join_mapping: false,
+        rolling: false,
+    };
+    let multiply = |right| ExprNode::BinaryExpr {
+        left: 0,
+        op: "Operator.Multiply".into(),
+        right,
+    };
+    let sum = |arg| ExprNode::Agg {
+        name: "sum".into(),
+        args: vec![arg],
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "g", "w"]),
+            PlanNode::Sort {
+                input: 0,
+                by: vec![named("w", 2)],
+                schema: schema(&["x", "g", "w"]),
+            },
+            PlanNode::HStack {
+                input: 1,
+                exprs: vec![],
+                schema: schema(&["x", "g", "w", "y"]),
+            },
+            PlanNode::Select {
+                input: 1,
+                exprs: vec![named("out", 24)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("g"),
+            col("w"),
+            ExprNode::Len,
+            ExprNode::Literal {
+                value: "0".into(),
+                dtype: "Int64".into(),
+                is_series: false,
+                non_null: true,
+            },
+            ExprNode::Function {
+                name: "RangeFunction.IntRange".into(),
+                args: vec![4, 3],
+                height: FunctionHeight::Generating,
+                options: Some("1".into()),
+            },
+            ExprNode::Sort { expr: 0 },
+            function("reverse", vec![0], FunctionHeight::Preserving),
+            function("cum_sum", vec![0], FunctionHeight::Preserving),
+            sum(0),
+            ExprNode::BinaryExpr {
+                left: 0,
+                op: "Operator.Plus".into(),
+                right: 4,
+            },
+            window(5),
+            window(6),
+            window(7),
+            window(8),
+            window(9),
+            window(10),
+            function("shift", vec![5, 4], FunctionHeight::Preserving),
+            ExprNode::Slice {
+                input: 5,
+                offset: 4,
+                length: 3,
+            },
+            function("unique_stable", vec![6], FunctionHeight::Changing),
+            function("drop_nulls", vec![6], FunctionHeight::Changing),
+            ExprNode::Slice {
+                input: 6,
+                offset: 4,
+                length: 4,
+            },
+            function("reverse", vec![6], FunctionHeight::Preserving),
+            multiply(11),
+            sum(23),
+            col("y"),
+            function("cum_count", vec![5], FunctionHeight::Preserving),
+            function("unique_stable", vec![5], FunctionHeight::Changing),
+        ],
+    );
+    for (expr, expected) in [
+        (11, &["*", "g", "w", "x"][..]),
+        (12, &["g", "w", "x"][..]),
+        (13, &["g", "w", "x"][..]),
+        (14, &["g", "w", "x"][..]),
+        (15, &["g", "x"][..]),
+        (16, &["g", "x"][..]),
+        (17, &["*", "w", "x"][..]),
+        (18, &["*", "w", "x"][..]),
+        (19, &["*", "w", "x"][..]),
+        (20, &["w", "x"][..]),
+        (21, &["w", "x"][..]),
+        (22, &["w", "x"][..]),
+        (26, &["*", "w", "x"][..]),
+        (27, &["*", "w", "x"][..]),
+    ] {
+        for projected in [false, true] {
+            let PlanNode::HStack { exprs, .. } = graph.nodes.get_mut(&2).unwrap() else {
+                unreachable!();
+            };
+            *exprs = vec![named("y", expr)];
+            let PlanNode::Select { input, .. } = graph.nodes.get_mut(&3).unwrap() else {
+                unreachable!();
+            };
+            *input = if projected { 2 } else { 1 };
+            graph
+                .exprs
+                .insert(23, multiply(if projected { 25 } else { expr }));
+            let result = analyze(&graph).unwrap();
+            let fields: Vec<_> = deps(&result, "out")
+                .iter()
+                .map(|dep| dep.field.as_str())
+                .collect();
+            assert_eq!(
+                fields, expected,
+                "expression {expr}, projected = {projected}"
+            );
+        }
+    }
+    for (expr, expected) in [(11, &["*", "g"][..]), (12, &["g", "x"][..])] {
+        let PlanNode::Select { input, .. } = graph.nodes.get_mut(&3).unwrap() else {
+            unreachable!();
+        };
+        *input = 1;
+        graph.exprs.insert(24, sum(expr));
+        let result = analyze(&graph).unwrap();
+        let fields: Vec<_> = deps(&result, "out")
+            .iter()
+            .map(|dep| dep.field.as_str())
+            .collect();
+        assert_eq!(fields, expected, "standalone window {expr}");
     }
 }

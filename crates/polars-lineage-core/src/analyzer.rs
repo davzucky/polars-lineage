@@ -323,7 +323,8 @@ impl RowSources {
                     || rows
                         .iter()
                         .any(|rows| !rows.epochs.contains_key(epoch) && epoch.relevant_to(rows)));
-            mismatch.then(|| order.clone())
+            // A distinct epoch can have no source-dependent order to report.
+            (mismatch && !order.is_empty()).then(|| order.clone())
         }));
         (!orders.is_empty()).then(|| Provenance::merge(orders))
     }
@@ -1144,11 +1145,12 @@ impl Analyzer<'_> {
                         value.rows.add_presence(cardinality);
                     }
                 } else if let MapFunctionKind::RowIndex { name, .. } = function {
-                    let rows = RowSources {
+                    let mut rows = RowSources {
                         presence: value.rows.presence.clone(),
                         multiplicity: value.rows.multiplicity.clone(),
                         ..value.rows.positional_scope()
                     };
+                    rows.add_epoch(&OrderEpoch::FramePosition(id), &Provenance::default());
                     value.rows.column_rows.insert(name.clone(), Rc::new(rows));
                 } else if matches!(function, MapFunctionKind::Other { .. }) {
                     value.rows.column_rows.clear();

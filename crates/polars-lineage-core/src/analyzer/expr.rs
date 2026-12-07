@@ -116,6 +116,7 @@ struct WindowBody {
     ordered_rows: Option<RowSources>,
     uses_order: bool,
     has_known_permutation: bool,
+    row_local: bool,
 }
 
 struct StructRows {
@@ -560,6 +561,7 @@ impl<'a> Expressions<'a> {
                     let key = (expr, self.nonempty_group);
                     self.list_aggregations.insert(key, aggregation);
                     self.memo.insert(key, Rc::new(value));
+                    self.record_alignment(expr)?;
                 } else {
                     let body = inner.window_body(function, self.has_ordered_window_scope(expr)?)?;
                     self.record_value(expr, Some(body))?;
@@ -581,6 +583,7 @@ impl<'a> Expressions<'a> {
     fn record_value(&mut self, expr: ExprId, body: Option<WindowBody>) -> Result<(), LineageError> {
         let value = self.evaluate(expr, body)?;
         self.memo.insert((expr, self.nonempty_group), value);
+        self.record_alignment(expr)?;
         Ok(())
     }
 
@@ -693,6 +696,7 @@ impl<'a> Expressions<'a> {
                         .list_aggregations
                         .get(&(id, self.nonempty_group))
                         .is_none_or(|aggregation| aggregation.broadcast_height.is_some())
+                        || !self.references_list_elements(*input)?
                     {
                         return Ok(false);
                     }
@@ -708,6 +712,7 @@ impl<'a> Expressions<'a> {
                 | Gather { scalar: true, .. }
                 | MinMaxBy { .. }
                 | Sort { .. }
+                | Slice { .. }
                 | Literal {
                     is_series: true, ..
                 } => {
@@ -715,7 +720,15 @@ impl<'a> Expressions<'a> {
                     false
                 }
                 Function { name, .. }
-                    if matches!(name.as_str(), "reverse" | "unique" | "unique_stable") =>
+                    if matches!(
+                        name.as_str(),
+                        "reverse"
+                            | "unique"
+                            | "unique_stable"
+                            | "drop_nulls"
+                            | "drop_nans"
+                            | "shift"
+                    ) =>
                 {
                     anchored = true;
                     false
@@ -723,11 +736,9 @@ impl<'a> Expressions<'a> {
                 Literal {
                     is_series: false, ..
                 }
-                | Slice { .. }
                 | Filter { .. } => true,
                 Function { name, height, .. }
-                    if *height == FunctionHeight::Preserving
-                        || matches!(name.as_str(), "drop_nulls" | "drop_nans" | "gather_every") =>
+                    if *height == FunctionHeight::Preserving || name == "gather_every" =>
                 {
                     true
                 }
@@ -742,6 +753,23 @@ impl<'a> Expressions<'a> {
             );
         }
         Ok(anchored)
+    }
+
+    fn references_list_elements(&self, input: ExprId) -> Result<bool, LineageError> {
+        let mut pending = vec![input];
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            match self.expression(id)? {
+                ExprNode::Element | ExprNode::Len => return Ok(true),
+                // Nested bodies bind their own element, even on a literal receiver.
+                ExprNode::ListAgg { input, .. } => pending.push(*input),
+                _ => pending.extend(self.children(id)?),
+            }
+        }
+        Ok(false)
     }
 
     fn ordered_body_rows(
@@ -771,6 +799,7 @@ impl<'a> Expressions<'a> {
         Ok(WindowBody {
             uses_order: height.order_sensitive || self.uses_row_order(function)?,
             has_known_permutation: self.window_body_has_known_permutation(function)?,
+            row_local: self.window_body_is_row_local(function)?,
             ordered_rows,
             height,
             value: self.get(function),
@@ -884,6 +913,9 @@ impl<'a> Expressions<'a> {
                         height.inherits_input = true;
                         height.order_sensitive = true;
                         if let Some(rows) = self.window_rows.get(&(id, self.nonempty_group)) {
+                            if track_epochs {
+                                height.effects.epochs.extend(rows.epochs.clone());
+                            }
                             height.scopes.push(Rc::clone(rows));
                         } else {
                             height.uses_frame_rows = true;
@@ -973,6 +1005,18 @@ impl<'a> Expressions<'a> {
                     height.has_series_literal |= positional;
                     height.order_sensitive |= *order_sensitive;
                     presence.push(rows.clone());
+                }
+                Function {
+                    name,
+                    args,
+                    options,
+                    ..
+                } if name == "RangeFunction.IntRange"
+                    && self.is_frame_height_range(args, options.as_deref())? =>
+                {
+                    // Positions have a separate alignment even when they match frame height.
+                    height.inherits_input = true;
+                    height.uses_frame_rows = true;
                 }
                 Function {
                     name,
@@ -1238,6 +1282,7 @@ impl<'a> Expressions<'a> {
                 Some(Cast { dtype, .. } | Literal { dtype, .. })
                     if dtype_is_exact(dtype, depth, kind) => {}
                 Some(Len) if depth == 0 => {}
+                Some(Function { name, .. }) if depth == 0 && name == "RangeFunction.IntRange" => {}
                 Some(
                     Alias { expr, .. }
                     | Inferred { expr, .. }
@@ -1398,6 +1443,54 @@ impl<'a> Expressions<'a> {
         Ok(true)
     }
 
+    fn is_frame_height_range(
+        &self,
+        args: &[ExprId],
+        step: Option<&str>,
+    ) -> Result<bool, LineageError> {
+        let [start, end] = *args else {
+            return Ok(false);
+        };
+        if step != Some("1")
+            || !matches!(self.unaliased(start)?, ExprNode::Literal { value, is_series: false, .. } if value == "0")
+        {
+            return Ok(false);
+        }
+        let end = match self.unaliased(end)? {
+            // The visitor exposes the range bound's implicit cast to Int64.
+            ExprNode::Cast { expr, dtype, .. } if dtype == "Int64" => self.unaliased(*expr)?,
+            end => end,
+        };
+        Ok(matches!(end, ExprNode::Len))
+    }
+
+    fn constant_partition(&self, keys: &[ExprId]) -> Result<bool, LineageError> {
+        let mut pending = keys.to_vec();
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let expr = self.expression(id)?;
+            if !Self::is_elementwise(expr)
+                || matches!(
+                    expr,
+                    ExprNode::Column(_)
+                        | ExprNode::Element
+                        | ExprNode::ListAgg { .. }
+                        | ExprNode::Literal {
+                            is_series: true,
+                            ..
+                        }
+                )
+            {
+                return Ok(false);
+            }
+            pending.extend(self.children(id)?);
+        }
+        Ok(true)
+    }
+
     fn list_ignores_element_order(&self, name: &str, args: &[ExprId]) -> bool {
         match list_operation(name) {
             Some("Sum") => args
@@ -1421,6 +1514,39 @@ impl<'a> Expressions<'a> {
             return self.permutation_equivariant(std::iter::once(*expr).chain(by.iter().copied()));
         }
         self.permutation_equivariant([id])
+    }
+
+    fn window_body_is_row_local(&self, id: ExprId) -> Result<bool, LineageError> {
+        let mut pending = vec![id];
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let expr = self.expression(id)?;
+            match expr {
+                ExprNode::Literal {
+                    is_series: true, ..
+                } => return Ok(false),
+                ExprNode::ListAgg { input, .. }
+                    if self.list_aggregations[&(id, self.nonempty_group)]
+                        .broadcast_height
+                        .is_none() =>
+                {
+                    pending.push(*input);
+                }
+                _ if Self::is_elementwise(expr) && !matches!(expr, ExprNode::ListAgg { .. }) => {
+                    pending.extend(self.children(id)?);
+                }
+                _ => {
+                    let height = self.projection_height([id])?;
+                    if !height.is_fixed() || height.has_series_literal {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     pub fn has_positional_operand(&self, id: ExprId) -> Result<bool, LineageError> {
@@ -1701,7 +1827,9 @@ impl<'a> Expressions<'a> {
             unreachable!()
         };
         let mut rows = self.row_sources.as_ref().clone();
-        rows.reverse_domain = ReverseDomain::Expression(self.node, id);
+        if !order_by.is_empty() || !self.constant_partition(partition_by)? {
+            rows.reverse_domain = ReverseDomain::Expression(self.node, id);
+        }
         if !self.has_ordered_window_scope(id)? {
             return Ok(rows);
         }
@@ -2140,6 +2268,10 @@ impl<'a> Expressions<'a> {
                             .clone()
                             .indirect(Filter, "distinct input rows"),
                     );
+                    // Distinct drops the operand's height controls, but an
+                    // independent series remains a series with an alignment.
+                    let positional = height.has_series_literal
+                        || (!height.inherits_input && !height.effects.epochs.is_empty());
                     self.distinct_rows.insert(
                         (id, self.nonempty_group),
                         (
@@ -2155,7 +2287,7 @@ impl<'a> Expressions<'a> {
                             height.order_sensitive
                                 || (!self.frame_order_independent(args)?
                                     && !self.distinct_operand_multiset_is_order_invariant(args)?),
-                            height.has_series_literal,
+                            positional,
                         ),
                     );
                     if matches!(name, "unique" | "unique_stable") {
@@ -2440,6 +2572,7 @@ impl<'a> Expressions<'a> {
                     ordered_rows,
                     uses_order,
                     has_known_permutation,
+                    row_local,
                 } = body.expect("window body evaluated before its mapping");
                 if *rolling {
                     value.outer_non_null = false;
@@ -2487,7 +2620,8 @@ impl<'a> Expressions<'a> {
                 let height = &self.window_heights[&(id, self.nonempty_group)];
                 if !rolling {
                     let keys = self.referenced_rows(partition_by.iter().copied())?;
-                    if *explode_mapping || keys.is_some() {
+                    let scatters_positions = !*join_mapping && !one_row_per_group && !row_local;
+                    if *explode_mapping || scatters_positions || keys.is_some() {
                         let mut rows = self.row_sources.frame_scope();
                         if let Some(keys) = keys {
                             rows.epochs.extend(keys.epochs);
@@ -2545,6 +2679,13 @@ impl<'a> Expressions<'a> {
                                 value.row_order = Some(Rc::new(order.clone()));
                             }
                             rows.epochs.insert(epoch, order);
+                        } else if scatters_positions {
+                            // The body is scattered to the current group positions.
+                            // Reducing it alone need not observe this alignment.
+                            rows.epochs.insert(
+                                OrderEpoch::ExprPermutation(self.node, id, self.nonempty_group),
+                                rows.ordering.clone(),
+                            );
                         }
                         self.window_rows
                             .insert((id, self.nonempty_group), Rc::new(rows));
@@ -2897,6 +3038,38 @@ impl<'a> Expressions<'a> {
                 result.outer_nulls = Some(Rc::new(nulls));
             }
         }
+        Ok(Rc::new(result))
+    }
+
+    fn record_alignment(&mut self, id: ExprId) -> Result<(), LineageError> {
+        let expr = self.expression(id)?;
+        let epoch = OrderEpoch::ExprPermutation(self.node, id, self.nonempty_group);
+        // Generated values start at the current positions. Frame order affects
+        // their pairing with other rows, even when it cannot change the values.
+        if matches!(
+            expr,
+            ExprNode::Literal {
+                is_series: true,
+                ..
+            }
+        ) || matches!(
+            expr,
+            ExprNode::Function {
+                height: FunctionHeight::Generating,
+                ..
+            }
+        ) {
+            let height = self.projection_height([id])?.rows(&self.row_sources);
+            let mut rows = RowSources {
+                presence: height.presence,
+                multiplicity: height.multiplicity,
+                ..self.row_sources.positional_scope()
+            };
+            rows.epochs.insert(epoch, Provenance::default());
+            self.permutation_rows
+                .insert((id, self.nonempty_group), Rc::new(rows));
+            return Ok(());
+        }
         // A positional transform establishes a new alignment even when it
         // preserves height. Keep the input order available for mismatched pairs.
         if matches!(
@@ -2906,15 +3079,29 @@ impl<'a> Expressions<'a> {
                 | ExprNode::Gather { scalar: false, .. }
                 | ExprNode::TopKBy { .. }
                 | ExprNode::Explode { .. }
+                | ExprNode::Opaque { .. }
+                | ExprNode::Window { rolling: true, .. }
         ) || matches!(expr, ExprNode::Function { height, .. }
                 if !matches!(height, FunctionHeight::Elementwise | FunctionHeight::Generating))
+            || matches!(expr, ExprNode::ListAgg { .. })
+                && self.list_aggregations[&(id, self.nonempty_group)]
+                    .broadcast_height
+                    .is_some()
         {
             let height = self.projection_height([id])?;
             if !height.is_fixed() || height.has_series_literal {
                 let mut scope = self
                     .projection_scope(id, true)?
                     .unwrap_or_else(|| height.operand_rows(&self.row_sources));
-                let input_order = if let Some(order) = &result.row_order {
+                if let ExprNode::Function { name, args, .. } = expr {
+                    if has_distinct_height(name) {
+                        if let Some(receiver) = self.referenced_rows(args.iter().copied())? {
+                            scope.epochs.extend(receiver.epochs);
+                        }
+                    }
+                }
+                let value = &self.memo[&(id, self.nonempty_group)];
+                let input_order = if let Some(order) = &value.row_order {
                     order.as_ref().clone()
                 } else {
                     let operands = self.children(id)?;
@@ -2950,14 +3137,13 @@ impl<'a> Expressions<'a> {
                         scope.add_epoch(&OrderEpoch::Reversed(domain, Rc::new(base)), &input_order);
                     }
                 } else {
-                    let epoch = OrderEpoch::ExprPermutation(self.node, id, self.nonempty_group);
                     scope.add_epoch(&epoch, &input_order);
                 }
                 self.permutation_rows
                     .insert((id, self.nonempty_group), Rc::new(scope));
             }
         }
-        Ok(Rc::new(result))
+        Ok(())
     }
 }
 

@@ -829,6 +829,10 @@ fn lossless_option(value: &Object<'_>) -> PyResult<bool> {
 }
 
 fn function_options(name: &str, data: &Object<'_>, expr: &Object<'_>) -> PyResult<Option<String>> {
+    if name == "RangeFunction.IntRange" {
+        // The step determines whether the range preserves the frame's height.
+        return Ok(Some(item::<i64>(data, 1)?.to_string()));
+    }
     // Polars 2.1/2.2 omit row encoding context and dynamic predicate settings.
     // Sampling and callbacks do not establish repeatable equality.
     if matches!(

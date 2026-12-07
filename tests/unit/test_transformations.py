@@ -6523,3 +6523,168 @@ def test_list_aggregation_broadcast_keeps_the_nullable_list_height(validate_even
         assert values.collect().height == 0
         height = values.with_row_index("i").select(out=pl.col("i").max())
         assert _round20_refs(height, validate_event) == {"A.*", "A.x"}
+
+
+@pytest.mark.parametrize(
+    "receiver",
+    [pl.lit(None).cast(pl.List(pl.Int64)), pl.lit([1, 2])],
+    ids=["cast-null-list", "literal-list"],
+)
+def test_nested_literal_list_aggregation_broadcasts(receiver: pl.Expr, validate_event: Any) -> None:
+    body = receiver.list.agg(pl.element().sum())
+    for lists, expected in [([[1, 2], [3]], 2), ([[1, 2, 3], [4, 5, 6]], 5)]:
+        frame = _round20_source("A", x=lists)
+        height = (
+            frame.select(v=pl.col("x").list.agg(body))
+            .with_row_index("i")
+            .select(out=pl.col("i").max())
+        )
+        assert height.collect().item() == expected
+        assert _round20_refs(height, validate_event) == {"A.*", "A.x"}
+
+    for groups, expected in [([0, 0, 0], 8), ([0, 1, 2], 2)]:
+        frame = _round20_source("A", x=[1, 2, 3], g=groups)
+        lists = pl.col("x").over("g", mapping_strategy="join")
+        height = (
+            frame.select(v=lists.list.agg(body)).with_row_index("i").select(out=pl.col("i").max())
+        )
+        assert height.collect().item() == expected
+        # The display fallback for a literal list can also infer an element dependency.
+        assert {"A.*", "A.g"} <= _round20_refs(height, validate_event)
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "slice",
+        "head",
+        "tail",
+        "limit",
+        "reverse",
+        "sort",
+        "unique",
+        "first",
+        "last",
+        "sum",
+        "drop_nulls",
+        "drop_nans",
+        "shift",
+    ],
+)
+def test_literal_list_body_operations_keep_frame_height(method: str, validate_event: Any) -> None:
+    args = {"slice": (0, 1), "head": (1,), "tail": (1,), "limit": (1,)}
+    body = getattr(pl.lit(1), method)(*args.get(method, ()))
+    for lists in ([[1, 2], [3]], [[1, 2, 3], [4, 5, 6]], [[], None]):
+        frame = _round20_source("A", x=pl.Series(lists, dtype=pl.List(pl.Int64)))
+        values = frame.select(v=pl.col("x").list.agg(body))
+        height = values.select(out=pl.len())
+        assert height.collect(optimizations=pl.QueryOptFlags.none()).item() == 2
+        assert _round20_refs(height, validate_event) == {"A.*"}
+
+
+@pytest.mark.parametrize("projected", [False, True], ids=["inline", "projected"])
+@pytest.mark.parametrize(
+    ("operation", "expected", "refs"),
+    [
+        ("window-range", (12, 11), {"A.*", "A.g", "A.w", "A.x"}),
+        ("window-sort", (130, 129), {"A.g", "A.w", "A.x"}),
+        ("window-reverse", (104, 104), {"A.g", "A.w", "A.x"}),
+        ("window-cum-sum", (182, 182), {"A.g", "A.w", "A.x"}),
+        ("range-shift", (25, 4), {"A.*", "A.w", "A.x"}),
+        ("range-cum-count", (60, 35), {"A.*", "A.w", "A.x"}),
+        ("range-unique", (42, 17), {"A.*", "A.w", "A.x"}),
+        ("range-slice", (42, 17), {"A.*", "A.w", "A.x"}),
+        ("sort-unique", (130, 45), {"A.*", "A.w", "A.x"}),
+        ("sort-drop-nulls", (130, 45), {"A.w", "A.x"}),
+        ("sort-head", (130, 45), {"A.w", "A.x"}),
+        ("sort-reverse", (40, 105), {"A.w", "A.x"}),
+        ("window-sum", (234, 234), {"A.g", "A.x"}),
+        ("window-elementwise", (148, 148), {"A.g", "A.x"}),
+    ],
+)
+def test_position_dependent_series_pairing(
+    operation: str,
+    expected: tuple[int, int],
+    refs: set[str],
+    projected: bool,
+    validate_event: Any,
+) -> None:
+    x, idx = pl.col("x"), pl.int_range(pl.len())
+    other = {
+        "window-range": idx.over("g"),
+        "window-sort": x.sort().over("g"),
+        "window-reverse": x.reverse().over("g"),
+        "window-cum-sum": x.cum_sum().over("g"),
+        "range-shift": idx.shift(1),
+        "range-cum-count": idx.cum_count(),
+        "range-unique": idx.unique(maintain_order=True),
+        "range-slice": idx.slice(0, pl.len()),
+        "sort-unique": x.sort().unique(maintain_order=True),
+        "sort-drop-nulls": x.sort().drop_nulls(),
+        "sort-head": x.sort().head(4),
+        "sort-reverse": x.sort().reverse(),
+        "window-sum": x.sum().over("g"),
+        "window-elementwise": (x + 1).over("g"),
+    }[operation]
+    for keys, result in zip(([0, 1, 2, 3], [3, 2, 0, 1]), expected, strict=True):
+        frame = _round20_source("A", x=[1, 2, 5, 10], g=[0, 0, 1, 1], w=keys).sort("w")
+        if projected:
+            frame = frame.with_columns(other=other)
+        query = frame.select(out=(x * (pl.col("other") if projected else other)).sum())
+        assert query.collect().item() == result
+        assert _round20_refs(query, validate_event) == refs
+
+
+def test_standalone_window_sum_ignores_frame_sort(validate_event: Any) -> None:
+    x = pl.col("x")
+    for keys in ([0, 1, 2, 3], [3, 2, 0, 1]):
+        frame = _round20_source("A", x=[1, 2, 5, 10], g=[0, 0, 1, 1], w=keys).sort("w")
+        for body, total, refs in [
+            (x.sort(), 18, {"A.g", "A.x"}),
+            (pl.int_range(pl.len()), 2, {"A.*", "A.g"}),
+        ]:
+            query = frame.select(out=body.over("g").sum())
+            assert query.collect().item() == total
+            assert _round20_refs(query, validate_event) == refs
+
+
+def test_constant_window_partition_keeps_reverse_domain(validate_event: Any) -> None:
+    x = pl.col("x")
+    for keys, reordered in [([0, 1, 2, 3], 130), ([3, 2, 0, 1], 104)]:
+        frame = _round20_source("A", x=[1, 2, 5, 10], g=[0, 0, 1, 1], w=keys)
+        ordered = frame.sort("w").with_columns(rx=x.reverse())
+        product = (pl.col("rx").reverse() * x).sum()
+        for constant in (pl.lit(0), pl.lit(1) + pl.lit(2)):
+            query = ordered.select(out=product.over(constant))
+            assert query.collect()["out"].to_list() == [130] * 4
+            assert _round20_refs(query, validate_event) == {"A.x"}
+        ordered_window = ordered.select(out=product.over(pl.lit(0), order_by="x"))
+        assert ordered_window.collect()["out"].to_list() == [reordered] * 4
+        assert _round20_refs(ordered_window, validate_event) == {"A.w", "A.x"}
+
+
+@pytest.mark.parametrize(
+    "index",
+    [pl.int_range(pl.len()), pl.int_range(0, pl.len()), pl.arange(0, pl.len())],
+    ids=["implicit-start", "explicit-start", "arange"],
+)
+def test_frame_length_range_projection_preserves_other_columns(
+    index: pl.Expr, validate_event: Any
+) -> None:
+    x, rx = pl.col("x"), pl.col("rx").reverse()
+    for keys, weighted in [([0, 1, 2, 3], 42), ([3, 2, 0, 1], 17)]:
+        frame = _round20_source("A", x=[1, 2, 5, 10], w=keys)
+        projected = frame.sort("w").with_columns(rx=x.reverse()).select("x", "rx", idx=index)
+        query = projected.select(out=(rx * x).sum())
+        assert query.collect().item() == 130
+        assert _round20_refs(query, validate_event) == {"A.x"}
+        used = projected.select(out=(rx * pl.col("idx")).sum())
+        assert used.collect().item() == weighted
+        assert _round20_refs(used, validate_event) == {"A.*", "A.w", "A.x"}
+
+
+def test_nonunit_range_step_can_change_frame_height(validate_event: Any) -> None:
+    frame = _round20_source("A", x=[1, 2, 5, 10])
+    query = frame.select(idx=pl.int_range(0, pl.len(), step=2)).select(out=pl.len())
+    assert query.collect(optimizations=pl.QueryOptFlags.none()).item() == 2
+    assert _round20_refs(query, validate_event) == {"A.*"}
