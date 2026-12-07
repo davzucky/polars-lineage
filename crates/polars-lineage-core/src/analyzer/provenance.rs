@@ -23,6 +23,8 @@ struct Path {
 pub(super) struct Provenance {
     paths: BTreeMap<Path, BTreeSet<Transformation>>,
     pub inferred: bool,
+    // A single-file path is constant until a union combines it with another value.
+    pub file_origin: Option<Rc<DatasetId>>,
     pub members: Option<Rc<Columns>>,
     // An opaque choice can contribute to any field, even one introduced later.
     opaque_members: Option<Rc<Self>>,
@@ -67,6 +69,34 @@ impl Provenance {
             paths,
             ..Self::default()
         }
+    }
+
+    pub fn file_paths(datasets: &[DatasetId]) -> Self {
+        let first = &datasets[0];
+        if datasets.iter().all(|id| id == first) {
+            Self {
+                file_origin: Some(Rc::new(first.clone())),
+                outer_non_null: true,
+                ..Self::default()
+            }
+        } else {
+            let mut value = Self::file_path_source(datasets);
+            value.outer_non_null = true;
+            value
+        }
+    }
+
+    pub fn file_path_source<'a>(datasets: impl IntoIterator<Item = &'a DatasetId>) -> Self {
+        Self::source(
+            datasets,
+            "*",
+            Transformation {
+                r#type: Direct,
+                subtype: Some(TransformationSubtype::Transformation),
+                description: "source file path".into(),
+                masking: false,
+            },
+        )
     }
 
     pub fn with_source_members(mut self, children: &[FieldSchema]) -> Self {
@@ -381,9 +411,17 @@ impl Provenance {
         self.with_nullability(control)
     }
 
+    pub fn with_non_null_outer(mut self) -> Self {
+        self.outer_non_null = true;
+        self
+    }
+
     pub fn outer_null_sources(&self) -> Self {
         if self.outer_non_null {
-            return Self::default();
+            return Self {
+                inferred: self.inferred,
+                ..Self::default()
+            };
         }
         let mut value = self
             .outer_nulls
@@ -486,6 +524,7 @@ impl Provenance {
     ) -> Self {
         self.members = None;
         self.opaque_members = None;
+        self.file_origin = None;
         self.list_length = None;
         self.outer_nulls = None;
         self.outer_non_null = false;

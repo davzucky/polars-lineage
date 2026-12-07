@@ -234,7 +234,7 @@ impl<'a> Expressions<'a> {
                 }
                 Function { name, args, .. } if has_distinct_height(name) => {
                     height.order_sensitive |=
-                        !self.permutation_equivariant(args.iter().copied())?;
+                        !self.distinct_operand_multiset_is_order_invariant(args)?;
                     presence.push(self.distinct_rows[&id].clone());
                 }
                 Function {
@@ -345,6 +345,21 @@ impl<'a> Expressions<'a> {
         Ok(true)
     }
 
+    fn distinct_operand_multiset_is_order_invariant(
+        &self,
+        args: &[ExprId],
+    ) -> Result<bool, LineageError> {
+        // A sort at the root only permutes the receiver's values. A sort
+        // inside another expression may misalign its values with other inputs.
+        let [mut id] = *args else {
+            return self.permutation_equivariant(args.iter().copied());
+        };
+        while let ExprNode::Sort { expr } | ExprNode::SortBy { expr, .. } = self.arena[&id] {
+            id = expr;
+        }
+        self.permutation_equivariant([id])
+    }
+
     fn get(&self, id: ExprId) -> Provenance {
         self.memo[&id].as_ref().clone()
     }
@@ -362,12 +377,45 @@ impl<'a> Expressions<'a> {
     ) -> Result<Provenance, LineageError> {
         let height = self.projection_height(operands)?;
         let rows = height.rows(self.row_sources);
+        let outer_nulls = reduction_can_return_null_on_empty(name).then(|| {
+            let null_rows = if matches!(name, "std" | "var" | "skew" | "kurtosis" | "corr" | "cov")
+            {
+                // These statistics can also require more than one input row.
+                rows.all()
+            } else {
+                rows.presence.clone()
+            };
+            Provenance::merge([
+                values.outer_null_sources(),
+                null_rows.indirect(Aggregation, "reduction input row count"),
+            ])
+        });
         let controls = if counts_duplicates {
             rows.all()
         } else {
             rows.presence
         };
-        Ok(Self::with_row_count(values, name, controls))
+        let mut value = Self::with_row_count(values, name, controls);
+        if let Some(nulls) = outer_nulls {
+            value.outer_non_null = false;
+            value.outer_nulls = Some(Rc::new(nulls));
+        } else if matches!(
+            name,
+            "len"
+                | "count"
+                | "n_unique"
+                | "approx_n_unique"
+                | "sum"
+                | "product"
+                | "null_count"
+                | "BooleanFunction.HasNulls"
+                | "BooleanFunction.IsEmpty"
+                | "BooleanFunction.IsSorted"
+                | "entropy"
+        ) {
+            value.outer_non_null = true;
+        }
+        Ok(value)
     }
 
     fn with_row_count(values: Provenance, name: &str, mut controls: Provenance) -> Provenance {
@@ -390,6 +438,7 @@ impl<'a> Expressions<'a> {
     ) -> Provenance {
         let mut value = self.get(expr);
         if subtype == Aggregation || description == "gather" {
+            value.outer_nulls = Some(Rc::new(value.outer_null_sources()));
             value.outer_non_null = false;
         }
         value
@@ -482,12 +531,11 @@ impl<'a> Expressions<'a> {
                 value.outer_non_null = *non_null;
                 value
             }
-            ExprNode::Len => self.row_sources.all(),
+            ExprNode::Len => self.row_sources.all().with_non_null_outer(),
             ExprNode::Alias { expr, .. } => return Ok(Rc::clone(&self.memo[expr])),
             ExprNode::Inferred { expr } => {
                 let mut inferred = self.get(*expr);
                 inferred.inferred = true;
-                inferred.outer_non_null = false;
                 inferred
             }
             ExprNode::BinaryExpr { left, op, right } => {
@@ -595,13 +643,24 @@ impl<'a> Expressions<'a> {
                                 self.many(&args[1..]).indirect(Filter, name),
                             ])
                         });
-                    let values = if length.is_some() {
+                    let nulls = list_transform_preserves_outer_nulls(name).then(|| {
+                        let non_null = args.iter().all(|&arg| self.get(arg).outer_non_null);
+                        let sources = Provenance::merge(
+                            args.iter().map(|&arg| self.get(arg).outer_null_sources()),
+                        );
+                        (non_null, sources)
+                    });
+                    let mut values = if length.is_some() {
                         Provenance::merge([first, self.many(&args[1..])])
                     } else {
                         self.many(args)
                     }
                     .direct(Transformation, name, is_masking(name))
                     .with_list_length(length);
+                    if let Some((non_null, sources)) = nulls {
+                        values.outer_non_null = non_null;
+                        values.outer_nulls = Some(Rc::new(sources));
+                    }
                     let values = if matches!(
                         name.as_str(),
                         "drop_nulls" | "fill_null_with_strategy" | "interpolate" | "interpolate_by"
@@ -640,7 +699,7 @@ impl<'a> Expressions<'a> {
             {
                 let operand = self.get(args[0]);
                 if operand.outer_non_null {
-                    Provenance::default()
+                    Provenance::default().with_non_null_outer()
                 } else {
                     let values =
                         operand
@@ -658,7 +717,9 @@ impl<'a> Expressions<'a> {
                     } else {
                         controls
                     };
-                    Self::with_row_count(values, name, controls)
+                    let mut value = Self::with_row_count(values, name, controls);
+                    value.outer_non_null = true;
+                    value
                 }
             }
             ExprNode::Agg { name, args } => {
@@ -755,18 +816,21 @@ impl<'a> Expressions<'a> {
                 let partition = self.many(partition_by).indirect(Window, "window partition");
                 let ordering = self.many(order_by).indirect(Window, "window ordering");
                 let height = &self.window_heights[&id];
-                let length =
-                    if *join_mapping && (!height.is_fixed() || height.has_series_literal) {
-                        Some(
-                            height
-                                .rows(self.row_sources)
-                                .all()
-                                .indirect(None, "window list length"),
-                        )
-                    } else {
-                        value.list_length.as_deref().cloned()
+                let length = if *join_mapping && (!height.is_fixed() || height.has_series_literal) {
+                    let length = height
+                        .rows(self.row_sources)
+                        .all()
+                        .indirect(None, "window list length");
+                    let mut length = Provenance::merge([length, partition.clone()]);
+                    if height.order_sensitive {
+                        length = length.with_control(&ordering);
                     }
-                    .map(|length| Provenance::merge([length, partition.clone(), ordering.clone()]));
+                    Some(length)
+                } else {
+                    value.list_length.as_deref().map(|length| {
+                        Provenance::merge([length.clone(), partition.clone(), ordering.clone()])
+                    })
+                };
 
                 if value.has_identity() {
                     value = value.transform_values(Transformation, "window function");
@@ -816,11 +880,21 @@ impl<'a> Expressions<'a> {
                 "filter values",
                 self.get(*by).indirect(Filter, "filter predicate"),
             ),
-            ExprNode::Gather { expr, idx, .. } => self.select_positions(
-                *expr,
-                "gather",
-                self.get(*idx).indirect(Filter, "gather indices"),
-            )?,
+            ExprNode::Gather { expr, idx, scalar } => {
+                let mut value = self.select_positions(
+                    *expr,
+                    "gather",
+                    self.get(*idx).indirect(Filter, "gather indices"),
+                )?;
+                if *scalar {
+                    let rows = self.projection_height([*expr])?.rows(self.row_sources);
+                    value.outer_nulls = Some(Rc::new(Provenance::merge([
+                        value.outer_null_sources(),
+                        rows.presence.indirect(Filter, "scalar gather input rows"),
+                    ])));
+                }
+                value
+            }
             ExprNode::Slice {
                 input,
                 offset,
@@ -873,6 +947,50 @@ fn is_masking(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "hash" | "n_unique" | "count" | "len" | "null_count" | "approx_n_unique"
+    )
+}
+
+fn reduction_can_return_null_on_empty(name: &str) -> bool {
+    matches!(
+        name,
+        "first"
+            | "last"
+            | "first_non_null"
+            | "last_non_null"
+            | "item"
+            | "min"
+            | "max"
+            | "nan_min"
+            | "nan_max"
+            | "min_by"
+            | "max_by"
+            | "mean"
+            | "median"
+            | "quantile"
+            | "std"
+            | "var"
+            | "arg_min"
+            | "arg_max"
+            | "index_of"
+            | "skew"
+            | "kurtosis"
+            | "corr"
+            | "cov"
+            | "BitwiseFunction.And"
+            | "BitwiseFunction.Or"
+            | "BitwiseFunction.Xor"
+    )
+}
+
+fn list_transform_preserves_outer_nulls(name: &str) -> bool {
+    matches!(
+        name,
+        "ListFunction.Sort"
+            | "ListFunction.Reverse"
+            | "ListFunction.Unique"
+            | "ListFunction.DropNulls"
+            | "ListFunction.Slice"
+            | "ListFunction.GatherEvery"
     )
 }
 

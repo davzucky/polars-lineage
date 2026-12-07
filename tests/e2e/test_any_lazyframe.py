@@ -123,7 +123,7 @@ def test_parquet_glob_with_generated_scan_columns(event_for, tmp_path):
         {
             "amount": {dep(str(path), "amount", namespace="file") for path in paths},
             "row": set(),
-            "origin": set(),
+            "origin": {dep(str(path), "*", "TRANSFORMATION", namespace="file") for path in paths},
         },
     )
 

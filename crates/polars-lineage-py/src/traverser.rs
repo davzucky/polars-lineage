@@ -333,7 +333,10 @@ impl<'py> Walker<'_, 'py> {
                 let file_options = node.getattr("file_options")?;
                 let row_index: Option<(String, u32)> = opt_attr(&file_options, "row_index")?;
                 PlanNode::Scan {
-                    paths: attr(node, "paths")?,
+                    paths: attr::<Vec<String>>(node, "paths")?
+                        .into_iter()
+                        .map(scan::literal_scan_path)
+                        .collect(),
                     scan_type: item(&node.getattr("scan_type")?, 0)?,
                     predicate: self.optional_expr(node, "predicate", &schema)?,
                     row_index: row_index.map(|(name, _)| name),
@@ -406,6 +409,7 @@ impl<'py> Walker<'_, 'py> {
             },
             "HConcat" => PlanNode::HConcat {
                 inputs: attr(node, "inputs")?,
+                strict: item(&node.getattr("options")?, 1)?,
                 schema,
             },
             "MergeSorted" => {

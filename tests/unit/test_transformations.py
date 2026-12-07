@@ -1641,7 +1641,8 @@ def test_left_join_match_controls_nulls_without_changing_height(
     for name in ("v", "n", "c", "missing"):
         assert fields(name) == keys
     assert fields("x") == {("right", "x")}
-    for name in ("present", "filled", "chosen"):
+    assert fields("present") == keys | {("right", "x"), ("right", "*")}
+    for name in ("filled", "chosen"):
         assert fields(name) == keys | {("right", "x")}
 
 
@@ -2653,3 +2654,169 @@ def test_ordered_window_tracks_cumulative_filter_height(
         "o",
         "x",
     }
+
+
+@pytest.mark.parametrize("mapping", ["explode", "join"])
+@pytest.mark.parametrize(
+    ("order", "inferred_dates"),
+    [([1, 2, 3], 3), ([2, 3, 1], 2)],
+)
+def test_distinct_window_height_uses_order_for_inferred_date_format(
+    mapping: Any, order: list[int], inferred_dates: int, validate_event: Any
+) -> None:
+    frame = pl.LazyFrame({"s": ["2026-12-01", "2026-11-30", "27/12/2026"], "o": order})
+    for fmt, expected in [(None, inferred_dates), ("%Y-%m-%d", 3)]:
+        value = pl.col("s").str.to_date(fmt, strict=False).unique()
+        window = value.over(pl.lit(0), order_by="o", mapping_strategy=mapping)
+        query = (
+            frame.select(window).select(n=pl.len())
+            if mapping == "explode"
+            else frame.select(n=window.list.len())
+        )
+        assert query.collect()["n"].to_list() == [expected] * (1 if mapping == "explode" else 3)
+        fields = {step[0] for step in _steps(_validated_facet(query, validate_event), "n")}
+        assert fields == ({"*", "s", "o"} if fmt is None else {"*", "s"})
+        assert json.loads(query.lineage.to_json())["fields"]["n"]["confidence"] == "exact"
+
+
+@pytest.mark.parametrize("mapping", ["explode", "join"])
+@pytest.mark.parametrize("operation", ["unique", "sort_unique", "sort_by_unique", "rle"])
+def test_ordered_distinct_window_list_lengths(
+    mapping: Any, operation: str, validate_event: Any
+) -> None:
+    frame = pl.LazyFrame({"x": [1, 1, 2], "g": [0, 0, 0], "o": [1, 3, 2]})
+    x = pl.col("x")
+    value = {
+        "unique": x.unique(),
+        "sort_unique": x.sort().unique(),
+        "sort_by_unique": x.sort_by("x").unique(),
+        "rle": x.rle(),
+    }[operation]
+    window = value.over("g", order_by="o", mapping_strategy=mapping)
+    query = (
+        frame.select(window).select(n=pl.len())
+        if mapping == "explode"
+        else frame.select(n=window.list.len())
+    )
+    assert query.collect()["n"].to_list() == [3 if operation == "rle" else 2] * (
+        1 if mapping == "explode" else 3
+    )
+    fields = {step[0] for step in _steps(_validated_facet(query, validate_event), "n")}
+    assert fields == ({"*", "g", "x", "o"} if operation == "rle" else {"*", "g", "x"})
+
+
+@pytest.mark.parametrize("how", ["horizontal", "horizontal_extend"])
+def test_horizontal_concat_struct_nulls_depend_on_padding(how: Any, validate_event: Any) -> None:
+    left = pl.LazyFrame({"a": [1]}).lineage.add_source(name="left")
+    right = pl.LazyFrame({"b": [2]}).lineage.add_source(name="right").select(s=pl.struct("b"))
+    query = pl.concat([left, right], how=how).select(pl.col("s").null_count())
+    assert query.collect().item() == 0
+    facet = _validated_facet(query, validate_event)
+    assert {(dep["name"], dep["field"]) for dep in facet["fields"]["s"]["inputFields"]} == (
+        set() if how == "horizontal" else {("left", "*"), ("right", "*")}
+    )
+
+
+@pytest.mark.parametrize("values, keep", [([], None), ([7], None), ([7], False), ([7], True)])
+def test_scalar_list_selection_nulls_depend_on_input_presence(
+    values: list[int], keep: bool | None, validate_event: Any
+) -> None:
+    frame = pl.LazyFrame(
+        {"x": values, "keep": [keep] * len(values)}, schema={"x": pl.Int64, "keep": pl.Boolean}
+    )
+    if keep is not None:
+        frame = frame.filter("keep")
+    lists = pl.concat_list("x")
+    query = frame.select(
+        first=lists.first().is_null(),
+        last=lists.last().is_null(),
+        get=lists.get(0, null_on_oob=True).is_null(),
+        item=lists.item(allow_empty=True).is_null(),
+        min=pl.col("x").min().is_null(),
+        quantile=pl.col("x").quantile(0.5).is_null(),
+        implode=lists.implode().is_null(),
+        count=lists.count().is_null(),
+        sum=pl.col("x").sum().is_null(),
+    )
+    empty = not values or keep is False
+    assert query.collect().row(0) == (empty,) * 6 + (False,) * 3
+    facet = _validated_facet(query, validate_event)
+    expected = {"*"} if keep is None else {"*", "keep"}
+    for name in ("first", "last", "get", "item"):
+        assert {step[0] for step in _steps(facet, name)} == expected
+    for name in ("min", "quantile"):
+        assert {step[0] for step in _steps(facet, name)} == expected | {"x"}
+    for name in ("implode", "count", "sum"):
+        assert not facet["fields"][name]["inputFields"]
+
+
+@pytest.mark.parametrize(
+    ("op", "confidence"),
+    [
+        pytest.param(lambda e: e.list.sort(), "exact", id="sort"),
+        pytest.param(lambda e: e.list.reverse(), "inferred", id="reverse"),
+        pytest.param(lambda e: e.list.unique(), "inferred", id="unique"),
+        pytest.param(lambda e: e.list.drop_nulls(), "exact", id="drop_nulls"),
+        pytest.param(lambda e: e.list.head(2), "exact", id="head"),
+        pytest.param(lambda e: e.list.tail(2), "exact", id="tail"),
+        pytest.param(lambda e: e.list.slice(0, 2), "exact", id="slice"),
+        pytest.param(lambda e: e.list.gather_every(2), "exact", id="gather_every"),
+    ],
+)
+def test_list_transforms_preserve_outer_nulls(
+    op: Any, confidence: str, validate_event: Any
+) -> None:
+    query = pl.LazyFrame(
+        {"x": [3, None, 4], "items": [[None], [], None]},
+        schema={"x": pl.Int64, "items": pl.List(pl.Int64)},
+    ).select(
+        constructed=op(pl.concat_list("x")).is_null(),
+        nullable=op(pl.col("items")).is_null(),
+    )
+    assert query.collect().rows() == [(False, False), (False, False), (False, True)]
+    facet = _validated_facet(query, validate_event)
+    assert not facet["fields"]["constructed"]["inputFields"]
+    assert {step[0] for step in _steps(facet, "nullable")} == {"items"}
+    assert all(
+        field["confidence"] == confidence
+        for field in json.loads(query.lineage.to_json())["fields"].values()
+    )
+
+
+def test_ipc_footer_enum_columns_do_not_spend_serialization_budget(
+    tmp_path: Path, validate_event: Any
+) -> None:
+    path = tmp_path / "enums.ipc"
+    labels = pl.Series(["label0"], dtype=pl.Enum([f"label{i}" for i in range(6_000)]))
+    pl.DataFrame({name: labels for name in "abcd"}).write_ipc(path)
+    query = pl.scan_ipc(path)
+    event = query.lineage.extract()
+    validate_event(event)
+    assert [(dataset["namespace"], dataset["name"]) for dataset in event["inputs"]] == [
+        ("file", str(path))
+    ]
+    assert json.loads(query.lineage.to_json())["fields"]["a"]["confidence"] == "exact"
+
+
+@pytest.mark.parametrize("items", [[1], [1, 2]])
+def test_std_nullability_tracks_input_multiplicity(items: list[int], validate_event: Any) -> None:
+    frame = pl.LazyFrame({"items": [items]}).explode("items", empty_as_null=True, keep_nulls=True)
+    query = frame.with_columns(x=pl.lit(7)).select(pl.col("x").std().is_null())
+    assert query.collect().item() is (len(items) == 1)
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "x")} == {
+        "*",
+        "items",
+    }
+
+
+def test_list_slice_nulls_depend_on_nullable_bounds(validate_event: Any) -> None:
+    frame = pl.LazyFrame({"x": [1, None], "offset": [0, None]})
+    lists = pl.concat_list("x")
+    query = frame.select(
+        sliced=lists.list.slice(pl.col("offset"), 1).is_null(),
+        first=lists.list.first().is_null(),
+    )
+    assert query.collect().rows() == [(False, False), (True, True)]
+    fields = _validated_facet(query, validate_event)["fields"]
+    assert {dep["field"] for dep in fields["sliced"]["inputFields"]} == {"offset"}
+    assert {dep["field"] for dep in fields["first"]["inputFields"]} == {"x"}

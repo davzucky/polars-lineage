@@ -241,7 +241,6 @@ impl Analyzer<'_> {
         let mut value = match node {
             Scan {
                 paths,
-                scan_type,
                 schema,
                 predicate,
                 row_index,
@@ -263,28 +262,8 @@ impl Analyzer<'_> {
                     .collect::<Vec<_>>();
                 let origin = include_file_paths
                     .as_ref()
-                    .filter(|_| {
-                        scan_type == "ipc"
-                            && datasets
-                                .first()
-                                .is_some_and(|first| datasets.iter().any(|id| id != first))
-                    })
-                    .map(|name| {
-                        // Each row's generated path identifies the file it came from.
-                        (
-                            name.clone(),
-                            Provenance::source(
-                                &datasets,
-                                "*",
-                                Transformation {
-                                    r#type: TransformationType::Direct,
-                                    subtype: Some(Transform),
-                                    description: "source file path".into(),
-                                    masking: false,
-                                },
-                            ),
-                        )
-                    });
+                    .filter(|_| !paths.is_empty())
+                    .map(|name| (name.clone(), Provenance::file_paths(&datasets)));
                 let mut value = self.source(datasets, schema, &generated);
                 value.columns.extend(origin);
                 self.scan_filter(id, &mut value, predicate.as_ref())?;
@@ -361,8 +340,8 @@ impl Analyzer<'_> {
                 value.inherit(&branches);
                 match node {
                     Union { .. } => value.columns = union_columns(schema, &branches),
-                    HConcat { .. } => {
-                        let padding = (inputs.len() > 1).then(|| {
+                    HConcat { strict, .. } => {
+                        let padding = (!strict && inputs.len() > 1).then(|| {
                             Rc::new(value.rows.all().indirect(None, "horizontal concat padding"))
                         });
                         for field in schema {
@@ -830,10 +809,27 @@ fn union_columns(schema: &[FieldSchema], branches: &[Rc<NodeLineage>]) -> Column
     schema
         .iter()
         .map(|field| {
-            let sources = branches
+            let sources: Vec<_> = branches
                 .iter()
-                .map(|branch| branch.columns.get(&field.name).cloned().unwrap_or_default());
-            (field.name.clone(), Provenance::merge_choices(sources))
+                .map(|branch| branch.columns.get(&field.name).cloned().unwrap_or_default())
+                .collect();
+            let constant = sources
+                .first()
+                .and_then(|source| source.file_origin.clone());
+            let same_origin =
+                constant.is_some() && sources.iter().all(|source| source.file_origin == constant);
+            let mut value = Provenance::merge_choices(sources.into_iter().map(|mut source| {
+                if !same_origin {
+                    if let Some(id) = source.file_origin.take() {
+                        source = source.with_control(&Provenance::file_path_source([id.as_ref()]));
+                    }
+                }
+                source
+            }));
+            if same_origin {
+                value.file_origin = constant;
+            }
+            (field.name.clone(), value)
         })
         .collect()
 }

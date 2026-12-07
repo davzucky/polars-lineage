@@ -19,12 +19,19 @@ pub fn parse_dataset_uri(
                 .filter(|(scheme, _)| is_scheme(scheme))
             {
                 // A malformed URI may still contain credentials.
-                Url::parse(uri).map_or_else(
+                let local;
+                let source = if scheme.eq_ignore_ascii_case("file") {
+                    local = escape_file_delimiters(uri);
+                    local.as_ref()
+                } else {
+                    uri
+                };
+                Url::parse(source).map_or_else(
                     |_| (scheme.to_ascii_lowercase(), fallback_name.into()),
                     |url| from_url(&url, uri),
                 )
             } else {
-                match Url::parse(uri) {
+                match Url::parse(&escape_file_delimiters(uri)) {
                     Ok(url) if url.scheme() == "file" => from_url(&url, uri),
                     _ => ("file".into(), uri.into()),
                 }
@@ -39,6 +46,15 @@ pub fn parse_dataset_uri(
         } else {
             name
         },
+    }
+}
+
+fn escape_file_delimiters(uri: &str) -> std::borrow::Cow<'_, str> {
+    // Polars can expose raw filesystem characters inside a file URL.
+    if uri.contains(['#', '?']) {
+        uri.replace('#', "%23").replace('?', "%3F").into()
+    } else {
+        uri.into()
     }
 }
 

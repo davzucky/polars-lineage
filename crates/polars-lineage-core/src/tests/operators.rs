@@ -26,7 +26,7 @@ fn scan_registers_each_unique_path_and_filters_without_sourcing_row_index() {
     assert_eq!(out.inputs[0].schema, schema(&["value"]));
     assert_eq!(refs(deps(&out, "value")), [("a", "value"), ("z", "value")]);
     assert!(deps(&out, "row").is_empty());
-    assert!(deps(&out, "origin").is_empty());
+    assert_eq!(refs(deps(&out, "origin")), [("a", "*"), ("z", "*")]);
     assert_eq!(refs(&out.dataset_lineage), [("a", "value"), ("z", "value")]);
     assert!(has(&out.dataset_lineage[0], Indirect, Filter));
 }
@@ -296,6 +296,7 @@ fn horizontal_concat_maps_columns_and_rejects_ambiguous_names() {
             memory(0, &["a"]),
             memory(1, &["b"]),
             PlanNode::HConcat {
+                strict: false,
                 inputs: vec![1, 0],
                 schema: schema(&["b", "a"]),
             },
@@ -1089,7 +1090,7 @@ fn unpivot_keeps_opaque_struct_fallback_for_later_and_unknown_fields() {
 
 #[test]
 fn horizontal_padding_exposes_height_dependencies_to_null_checks() {
-    let out = analyze(&plan(
+    let mut graph = plan(
         [
             memory(0, &["left"]),
             memory(1, &["keep", "x"]),
@@ -1104,6 +1105,7 @@ fn horizontal_padding_exposes_height_dependencies_to_null_checks() {
                 schema: schema(&["s", "c"]),
             },
             PlanNode::HConcat {
+                strict: false,
                 inputs: vec![0, 3],
                 schema: schema(&["left", "s", "c"]),
             },
@@ -1149,8 +1151,8 @@ fn horizontal_padding_exposes_height_dependencies_to_null_checks() {
                 args: vec![5],
             },
         ],
-    ))
-    .unwrap();
+    );
+    let out = analyze(&graph).unwrap();
     let padding = [
         ("dataframe_0", "*"),
         ("dataframe_1", "*"),
@@ -1162,4 +1164,67 @@ fn horizontal_padding_exposes_height_dependencies_to_null_checks() {
     let mut member = padding.to_vec();
     member.push(("dataframe_1", "x"));
     assert_eq!(refs(deps(&out, "member")), member);
+
+    let PlanNode::HConcat { strict, .. } = graph.nodes.get_mut(&4).unwrap() else {
+        unreachable!()
+    };
+    *strict = true;
+    let out = analyze(&graph).unwrap();
+    for name in ["null", "count", "literal"] {
+        assert!(deps(&out, name).is_empty());
+    }
+    assert_eq!(refs(deps(&out, "member")), member);
+}
+
+#[test]
+fn file_scan_delimiters_and_cached_unions_preserve_file_origins() {
+    let scan = |paths: &[&str]| PlanNode::Scan {
+        paths: paths.iter().map(|path| (*path).into()).collect(),
+        scan_type: "ipc".into(),
+        schema: schema(&["value", "origin"]),
+        predicate: None,
+        row_index: None,
+        include_file_paths: Some("origin".into()),
+    };
+    let paths = ["file:///a/a#1.ipc", "file:///a/a?2.ipc"];
+    let expected = [("/a/a#1.ipc", "*"), ("/a/a?2.ipc", "*")];
+    let out = analyze(&plan([scan(&paths)], [])).unwrap();
+    assert_eq!(refs(deps(&out, "origin")), expected);
+    assert_eq!(
+        refs(deps(&out, "value")),
+        [("/a/a#1.ipc", "value"), ("/a/a?2.ipc", "value")]
+    );
+    let cache = |input| PlanNode::Cache {
+        input,
+        cache_id: input as u128,
+        schema: schema(&["value", "origin"]),
+    };
+    let mut graph = plan(
+        [
+            scan(&paths[..1]),
+            scan(&paths[1..]),
+            cache(0),
+            cache(1),
+            PlanNode::Union {
+                inputs: vec![2, 3],
+                schema: schema(&["value", "origin"]),
+            },
+        ],
+        [],
+    );
+    for inputs in [vec![2, 3], vec![2, 1], vec![2, 0]] {
+        let same_file = inputs[1] == 0;
+        graph.nodes.insert(
+            4,
+            PlanNode::Union {
+                inputs,
+                schema: schema(&["value", "origin"]),
+            },
+        );
+        let out = analyze(&graph).unwrap();
+        assert_eq!(
+            refs(deps(&out, "origin")),
+            if same_file { &[][..] } else { &expected }
+        );
+    }
 }

@@ -198,6 +198,8 @@ pub enum PlanNode {
     },
     HConcat {
         inputs: Vec<NodeId>,
+        #[serde(default)]
+        strict: bool,
         schema: Vec<FieldSchema>,
     },
     MergeSorted {

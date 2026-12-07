@@ -395,6 +395,7 @@ impl Parser {
                         row_index: scan.row_index,
                         include_file_paths: scan.include_file_paths,
                         glob: scan.glob.unwrap_or(true),
+                        expanded: false,
                     });
                 }
             }

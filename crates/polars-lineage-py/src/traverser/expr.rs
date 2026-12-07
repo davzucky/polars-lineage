@@ -504,6 +504,7 @@ fn function_height(name: &str, data: &Object<'_>) -> PyResult<FunctionHeight> {
         | "repeat"
         | "argwhere"
         | "arg_where" => Generating,
+        "StringFunction.Strptime" if data.get_item(1)?.is_none() => Preserving,
         "diff" if item::<String>(data, 1)? == "drop" => Changing,
         "drop_nulls"
         | "drop_nans"
@@ -956,6 +957,27 @@ fn recover_builtin(
                 name: method.into(),
                 args: vec![expr],
             },
+            ("list", "concat", "") => {
+                let ExprNode::Column(name) = &nodes[expr] else {
+                    return None;
+                };
+                let field = scope.iter().find(|field| field.name == *name)?;
+                ExprNode::ConcatList {
+                    args: vec![expr],
+                    length_args: if field.dtype.starts_with("List(") {
+                        vec![expr]
+                    } else {
+                        vec![]
+                    },
+                }
+            }
+            ("list", "eval", "element().unique()" | "element().unique_stable()") => {
+                ExprNode::Function {
+                    name: "ListFunction.Unique".into(),
+                    args: vec![expr],
+                    height: FunctionHeight::Elementwise,
+                }
+            }
             ("list" | "arr" | "array", "eval", "element().reverse()") => ExprNode::Function {
                 name: if namespace == "list" {
                     "ListFunction.Reverse"

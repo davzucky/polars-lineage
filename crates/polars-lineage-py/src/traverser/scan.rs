@@ -1,10 +1,10 @@
 use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 use std::path::Path;
 
+use polars_lineage_core::uri::parse_dataset_uri;
 use pyo3::exceptions::PyNotImplementedError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use url::Url;
 
 use super::{
     plan_json::PlanWriter, unoptimized_ldf, FieldSchema, NodeId, PendingNode, PlanNode, Walker,
@@ -18,6 +18,7 @@ pub(super) struct IpcScan {
     pub row_index: Option<String>,
     pub include_file_paths: Option<String>,
     pub glob: bool,
+    pub expanded: bool,
 }
 
 impl IpcScan {
@@ -28,10 +29,10 @@ impl IpcScan {
     fn has_local_directory(&self) -> bool {
         self.paths.iter().any(|path| match path.split_once("://") {
             None => Path::new(path).is_dir(),
-            Some((scheme, _)) if scheme.eq_ignore_ascii_case("file") => Url::parse(path)
-                .ok()
-                .and_then(|uri| uri.to_file_path().ok())
-                .is_some_and(|path| path.is_dir()),
+            Some((scheme, _)) if scheme.eq_ignore_ascii_case("file") => {
+                let dataset = parse_dataset_uri(Some(path), "", None);
+                dataset.namespace == "file" && Path::new(&dataset.name).is_dir()
+            }
             Some(_) => false,
         })
     }
@@ -40,6 +41,20 @@ impl IpcScan {
 fn is_cloud_uri(path: &str) -> bool {
     path.split_once("://")
         .is_some_and(|(scheme, _)| !scheme.eq_ignore_ascii_case("file"))
+}
+
+pub(super) fn literal_scan_path(path: String) -> String {
+    // Expanded file URLs already contain the literal filename. Preserve a
+    // literal percent through the core's file URL decoding.
+    if path
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
+        && path.contains('%')
+    {
+        path.replace('%', "%25")
+    } else {
+        path
+    }
 }
 
 fn expand_local_paths(py: Python<'_>, scan: &IpcScan) -> PyResult<Vec<String>> {
@@ -168,6 +183,7 @@ impl<'py> Walker<'_, 'py> {
         for scan in &mut serialized {
             if (scan.glob && scan.has_glob_pattern()) || scan.has_local_directory() {
                 scan.paths = expand_local_paths(py, scan)?;
+                scan.expanded = true;
             }
         }
 
@@ -316,8 +332,18 @@ fn align_ipc_scans(
         if first.row_index.as_deref() != description.row_index {
             return None;
         }
-        let mut paths = first.paths;
+        let mut literal_paths = Vec::new();
+        let mut paths = Vec::new();
+        let mut next = &first;
         loop {
+            paths.extend(next.paths.iter().cloned());
+            literal_paths.extend(next.paths.iter().cloned().map(|path| {
+                if next.expanded {
+                    literal_scan_path(path)
+                } else {
+                    path
+                }
+            }));
             if let Some(count) = description.count {
                 if paths.first()?.as_str() != description.display || paths.len() > count {
                     return None;
@@ -334,19 +360,19 @@ fn align_ipc_scans(
                     return None;
                 }
             }
-            let next = serialized.next()?;
+            next = serialized.next()?;
             if next.row_index != first.row_index
                 || next.include_file_paths != first.include_file_paths
             {
                 return None;
             }
-            paths.extend(next.paths.iter().cloned());
         }
         aligned.push(IpcScan {
-            paths,
+            paths: literal_paths,
             row_index: first.row_index,
             include_file_paths: first.include_file_paths,
             glob: first.glob,
+            expanded: false,
         });
     }
     // Only use serialized metadata if the entire sequence agrees with the IR,
@@ -357,6 +383,7 @@ fn align_ipc_scans(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use url::Url;
 
     #[test]
     fn file_uri_directories_are_local_and_object_store_globs_are_cloud() {
@@ -370,6 +397,7 @@ mod tests {
                 row_index: None,
                 include_file_paths: None,
                 glob: true,
+                expanded: false,
             };
             assert!(scan.has_local_directory());
         }

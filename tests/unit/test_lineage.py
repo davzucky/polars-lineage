@@ -416,3 +416,37 @@ def test_partitioned_sink_uses_written_schema(
     if include_key:
         assert schema[-1]["type"] == "Int64"
         assert {field for _, field in _dependencies(sink, "partition")} == {"key"}
+
+
+@pytest.mark.parametrize("file_format", ["ipc", "parquet"])
+def test_file_uri_glob_preserves_literal_path_delimiters(
+    file_format: str, tmp_path: Path, validate_event: Any
+) -> None:
+    paths = [tmp_path / f"{name}.{file_format}" for name in ("a#1", "a#2", "a%233", "a?4")]
+    scan = getattr(pl, f"scan_{file_format}")
+    for i, path in enumerate(paths):
+        getattr(pl.DataFrame({"value": [i]}), f"write_{file_format}")(path)
+    query = scan(tmp_path.as_uri() + f"/*.{file_format}", include_file_paths="origin")
+    assert query.collect()["value"].to_list() == list(range(len(paths)))
+    validate_event(query.lineage.extract())
+    assert _dependencies(query, "value") == {(str(path), "value") for path in paths}
+    assert _dependencies(query, "origin") == {(str(path), "*") for path in paths}
+    assert _dependencies(scan(paths[0]), "value") == {(str(paths[0]), "value")}
+    for path in paths:
+        assert _dependencies(scan(path.as_uri()), "value") == {(str(path), "value")}
+
+
+@pytest.mark.parametrize("cache_right", [False, True])
+def test_ipc_union_tracks_file_origins_through_cache(
+    cache_right: bool, tmp_path: Path, validate_event: Any
+) -> None:
+    paths = [tmp_path / f"{i}.ipc" for i in (1, 2)]
+    for path in paths:
+        pl.DataFrame({"value": [1]}).write_ipc(path)
+    left, right = [pl.scan_ipc(path, include_file_paths="origin") for path in paths]
+    query = pl.concat([left.cache(), right.cache() if cache_right else right])
+    assert query.collect()["origin"].to_list() == [str(path) for path in paths]
+    validate_event(query.lineage.extract())
+    assert _dependencies(query, "origin") == {(str(path), "*") for path in paths}
+    assert json.loads(query.lineage.to_json())["fields"]["origin"]["confidence"] == "exact"
+    assert _dependencies(pl.concat([left.cache(), left]), "origin") == set()

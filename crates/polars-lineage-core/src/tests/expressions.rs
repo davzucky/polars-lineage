@@ -546,3 +546,142 @@ fn concat_list_null_checks_ignore_length_and_explode_retains_it() {
         );
     }
 }
+
+#[test]
+fn ordered_distinct_window_height_depends_on_the_operand_multiset() {
+    for (operand, needs_order) in [
+        (ExprNode::Sort { expr: 0 }, false),
+        (
+            ExprNode::SortBy {
+                expr: 0,
+                by: vec![0],
+            },
+            false,
+        ),
+        (
+            ExprNode::Function {
+                name: "StringFunction.Strptime".into(),
+                args: vec![0],
+                height: FunctionHeight::Preserving,
+            },
+            true,
+        ),
+    ] {
+        for join in [false, true] {
+            let out = analyze(&plan(
+                [
+                    memory(0, &["x", "g", "o"]),
+                    PlanNode::Select {
+                        input: 0,
+                        exprs: vec![named("window", 5)],
+                        schema: schema(&["window"]),
+                    },
+                    PlanNode::Select {
+                        input: 1,
+                        exprs: vec![named("length", 7)],
+                        schema: schema(&["length"]),
+                    },
+                ],
+                [
+                    col("x"),
+                    col("g"),
+                    col("o"),
+                    operand.clone(),
+                    ExprNode::Function {
+                        name: "unique".into(),
+                        args: vec![3],
+                        height: FunctionHeight::Changing,
+                    },
+                    ExprNode::Window {
+                        function: 4,
+                        partition_by: vec![1],
+                        order_by: vec![2],
+                        explode_mapping: !join,
+                        join_mapping: join,
+                    },
+                    col("window"),
+                    if join {
+                        ExprNode::Function {
+                            name: "ListFunction.Length".into(),
+                            args: vec![6],
+                            height: FunctionHeight::Elementwise,
+                        }
+                    } else {
+                        ExprNode::Len
+                    },
+                ],
+            ))
+            .unwrap();
+            let fields = if needs_order {
+                &["*", "g", "o", "x"][..]
+            } else {
+                &["*", "g", "x"]
+            };
+            assert_eq!(
+                deps(&out, "length")
+                    .iter()
+                    .map(|dep| dep.field.as_str())
+                    .collect::<Vec<_>>(),
+                fields,
+            );
+        }
+    }
+}
+
+#[test]
+fn list_null_checks_use_list_nullability_and_scalar_input_presence() {
+    let func = |name: &str, arg| ExprNode::Function {
+        name: name.into(),
+        args: vec![arg],
+        height: FunctionHeight::Elementwise,
+    };
+    let agg = |name: &str, arg| ExprNode::Agg {
+        name: name.into(),
+        args: vec![arg],
+    };
+    let out = analyze(&plan(
+        [
+            memory(0, &["x", "items", "keep"]),
+            PlanNode::Filter {
+                input: 0,
+                predicate: named("keep", 2),
+                schema: schema(&["x", "items", "keep"]),
+            },
+            PlanNode::Select {
+                input: 1,
+                exprs: vec![
+                    named("sorted", 6),
+                    named("nullable", 7),
+                    named("first", 9),
+                    named("count", 11),
+                ],
+                schema: schema(&["sorted", "nullable", "first", "count"]),
+            },
+        ],
+        [
+            col("x"),
+            col("items"),
+            col("keep"),
+            ExprNode::ConcatList {
+                args: vec![0],
+                length_args: vec![],
+            },
+            func("ListFunction.Sort", 3),
+            func("ListFunction.Sort", 1),
+            func("BooleanFunction.IsNull", 4),
+            func("BooleanFunction.IsNull", 5),
+            agg("first", 3),
+            func("BooleanFunction.IsNull", 8),
+            agg("count", 3),
+            func("BooleanFunction.IsNull", 10),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        refs(deps(&out, "first")),
+        [("dataframe_0", "*"), ("dataframe_0", "keep")]
+    );
+    assert!(deps(&out, "count").is_empty());
+    assert!(deps(&out, "sorted").is_empty());
+    assert_eq!(refs(deps(&out, "nullable")), [("dataframe_0", "items")]);
+}

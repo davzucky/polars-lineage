@@ -141,12 +141,8 @@ impl Walker<'_, '_> {
                     if error.value(self.nt.py()).str()?.to_str()? != "ipc scan" {
                         return Ok(false);
                     }
-                    // IPC's scan options are opaque, including hive overrides.
-                    let schema = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
-                    if !charge_enum_dictionaries(schema.iter().map(|(_, dtype)| dtype), &mut bytes)?
-                    {
-                        return Ok(false);
-                    }
+                    // The IPC visitor hides scan options. Its output schema
+                    // contains footer dictionaries that the DSL does not serialize.
                 }
                 Err(_) => {}
             }
