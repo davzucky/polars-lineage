@@ -307,9 +307,21 @@ impl<'a> Expressions<'a> {
             rows.branch_order = position.branch_order;
             return Ok(Some(rows));
         }
-        Ok(height.scoped_rows().or_else(|| {
+        let mut rows = height.scoped_rows().or_else(|| {
             (include_frame && height.inherits_input).then(|| height.rows(self.row_sources))
-        }))
+        });
+        if let Some(scope) = &mut rows {
+            if !scope.cartesian_sides.is_empty()
+                && (height.has_series_literal || !self.permutation_equivariant([id])?)
+            {
+                // Positional values are computed over the joined rows.
+                scope.clear_cartesian_sides();
+                scope
+                    .epochs
+                    .extend(self.row_sources.position_epochs.clone());
+            }
+        }
+        Ok(rows)
     }
 
     fn struct_rows(&self, id: ExprId, fields: &[NamedExpr]) -> Result<StructRows, LineageError> {
@@ -765,31 +777,18 @@ impl<'a> Expressions<'a> {
         let mut binding = None;
         let children: Vec<&mut ExprId> = match &mut node {
             Column(name) => {
-                binding = Some(
-                    self.sort_domain
-                        .bindings
-                        .get(name)
-                        .copied()
-                        .unwrap_or(self.sort_domain.base),
-                );
+                let (node, original_name) = self.sort_domain.binding(name);
+                binding = Some(node);
+                *name = original_name;
                 vec![]
             }
             Literal {
                 is_series: false, ..
             } => vec![],
             Alias { expr, .. } => return Ok(self.canonical_keys[expr]),
-            Cast { expr, .. } | StructField { expr, .. } => vec![expr],
+            Cast { expr, dtype, .. } if !dtype.is_empty() => vec![expr],
             BinaryExpr { left, right, .. } => vec![left, right],
-            Ternary {
-                predicate,
-                truthy,
-                falsy,
-            } => vec![predicate, truthy, falsy],
-            Function {
-                args,
-                height: FunctionHeight::Elementwise,
-                ..
-            } => args.iter_mut().collect(),
+            // Generic visitor functions may omit parameters even when options are present.
             _ => return Ok(None),
         };
         for child in children {
@@ -834,7 +833,7 @@ impl<'a> Expressions<'a> {
         ))
     }
 
-    fn paired_control(
+    pub(super) fn paired_control(
         &self,
         operands: impl IntoIterator<Item = ExprId>,
         include_aggregates: bool,
@@ -890,7 +889,9 @@ impl<'a> Expressions<'a> {
     }
 
     fn window_partitions(&self, keys: &[ExprId]) -> Result<Provenance, LineageError> {
-        let mut deps = self.many(keys);
+        let mut deps = self
+            .many(keys)
+            .with_control(&self.paired_control(keys.iter().copied(), false)?);
         if let Some(rows) = self.referenced_rows(keys.iter().copied())? {
             let controls = rows.all().without_covered_row_counts(&deps);
             deps = deps.with_control(&controls);
@@ -1011,7 +1012,7 @@ impl<'a> Expressions<'a> {
         control: Provenance,
     ) -> Provenance {
         let mut value = self.get(expr);
-        if subtype == Aggregation || description == "gather" {
+        if subtype == Aggregation || matches!(description, "gather" | "slice" | "gather_every") {
             value.outer_nulls = Some(Rc::new(value.outer_null_sources().direct(
                 subtype.clone(),
                 description,
@@ -1064,6 +1065,15 @@ impl<'a> Expressions<'a> {
         self.arena
             .get(&id)
             .ok_or(LineageError::MissingExpression(id))
+    }
+
+    pub(super) fn unaliased(&self, mut id: ExprId) -> Result<&'a ExprNode, LineageError> {
+        loop {
+            match self.expression(id)? {
+                ExprNode::Alias { expr, .. } => id = *expr,
+                node => return Ok(node),
+            }
+        }
     }
 
     fn children(&self, id: ExprId) -> Result<Vec<ExprId>, LineageError> {
@@ -1130,12 +1140,12 @@ impl<'a> Expressions<'a> {
                 let mut value = self.get(*expr);
                 if let Some(inputs) = null_inputs {
                     // Polars also exposes built-ins such as list.reverse as list.eval.
-                    // Keep a proof of non-nullability for recognized null-preserving operations.
+                    // Recovered null-preserving operations already carry their operand's mask.
                     let preserves_nulls = matches!(
                         self.expression(*expr)?,
                         ExprNode::Function { name, .. } if list_transform_preserves_outer_nulls(name)
                     );
-                    if !value.outer_non_null || !preserves_nulls {
+                    if !preserves_nulls {
                         value.outer_non_null = false;
                         value.outer_nulls = Some(Rc::new(self.opaque_inputs(inputs)?));
                     }
@@ -1261,17 +1271,24 @@ impl<'a> Expressions<'a> {
                     let mut first = args.first().map(|&id| self.get(id)).unwrap_or_default();
                     let list_order = if first.list_order.is_empty() {
                         Vec::new()
-                    } else if list_ignores_element_order(name) {
-                        first.list_order.remove(0);
-                        let nested =
-                            if matches!(name.as_str(), "ListFunction.Sort" | "ListFunction.Unique")
-                            {
-                                std::iter::once(Rc::new(Provenance::default()))
-                                    .chain(first.list_order.iter().cloned())
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
+                    } else if list_ignores_element_order(name)
+                        || name == "ListFunction.Unique(stable)"
+                    {
+                        // Comparison observes inner lists in order. The outer
+                        // order affects stable unique's output sequence only.
+                        let outer = first.list_order.remove(0);
+                        let outer = match name.as_str() {
+                            "ListFunction.Unique(stable)" => Some(outer),
+                            "ListFunction.Sort" | "ListFunction.Unique" => {
+                                Some(Rc::new(Provenance::default()))
+                            }
+                            _ => None,
+                        };
+                        let nested = outer.map_or_else(Vec::new, |outer| {
+                            std::iter::once(outer)
+                                .chain(first.list_order.iter().cloned())
+                                .collect()
+                        });
                         first = first.observe_list_order();
                         nested
                     } else if list_preserves_element_order_dependency(name) {
@@ -1316,7 +1333,18 @@ impl<'a> Expressions<'a> {
                         Provenance::merge([first, self.many(&args[1..])])
                     } else {
                         let rest = args.get(1..).unwrap_or_default();
-                        Provenance::merge([first.into_list_value(), self.many(rest)])
+                        let rest = if name == "ListFunction.SetOperation" {
+                            Provenance::merge(rest.iter().map(|&arg| {
+                                let mut value = self.get(arg);
+                                if !value.list_order.is_empty() {
+                                    value.list_order.remove(0);
+                                }
+                                value.into_list_value()
+                            }))
+                        } else {
+                            self.many(rest)
+                        };
+                        Provenance::merge([first.into_list_value(), rest])
                     }
                     .direct(Transformation, name, is_masking(name))
                     .with_list_length(length);
@@ -1652,6 +1680,12 @@ impl<'a> Expressions<'a> {
                 let mut rows = None;
                 if !height.is_fixed() || height.has_series_literal {
                     let mut scope = height.operand_rows(self.row_sources);
+                    if !scope.cartesian_sides.is_empty() {
+                        scope.clear_cartesian_sides();
+                        scope
+                            .epochs
+                            .extend(self.row_sources.position_epochs.clone());
+                    }
                     let order = if by.is_empty() {
                         // Sorting by value can change alignment even without an explicit key.
                         self.get(*expr).into_list_value().indirect(Sort, name)
@@ -1766,7 +1800,12 @@ impl<'a> Expressions<'a> {
             if matches!(expr, ExprNode::Agg { name, .. } if name == "implode") {
                 Rc::make_mut(&mut result.list_order[0]).with_value_control(rows.ordering.clone());
             } else {
-                result = result.observe_row_order().with_control(&rows.ordering);
+                let order = Provenance::merge(
+                    std::iter::once(rows.ordering.clone())
+                        .chain(result.row_order.as_deref().cloned()),
+                );
+                result.row_order = None;
+                result = result.with_control(&order);
             }
         }
         if let ExprNode::Agg { name, .. } = expr {
@@ -1893,6 +1932,8 @@ fn list_ignores_element_order(name: &str) -> bool {
             | "ListFunction.Var"
             | "ListFunction.NUnique"
             | "ListFunction.CountMatches"
+            | "ListFunction.Contains"
+            | "ListFunction.SetOperation"
             | "ListFunction.Any"
             | "ListFunction.All"
             | "ListFunction.NullCount"
@@ -1902,10 +1943,7 @@ fn list_ignores_element_order(name: &str) -> bool {
 }
 
 fn list_preserves_element_order_dependency(name: &str) -> bool {
-    matches!(
-        name,
-        "ListFunction.Reverse" | "ListFunction.Unique(stable)" | "ListFunction.DropNulls"
-    )
+    matches!(name, "ListFunction.Reverse" | "ListFunction.DropNulls")
 }
 
 fn list_transform_preserves_outer_nulls(name: &str) -> bool {
@@ -1969,7 +2007,6 @@ fn list_length_uses_only_shape(name: &str) -> bool {
             | "shift"
             | "shift_and_fill"
             | "shuffle"
-            | "set_sorted"
             | "rechunk"
     )
 }

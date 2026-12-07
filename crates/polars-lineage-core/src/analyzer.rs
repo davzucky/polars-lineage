@@ -39,7 +39,16 @@ struct NodeLineage {
 struct SortDomain {
     base: NodeId,
     // Height-preserving projections keep the base but can replace a sort key.
-    bindings: BTreeMap<String, NodeId>,
+    bindings: BTreeMap<String, (NodeId, String)>,
+}
+
+impl SortDomain {
+    fn binding(&self, name: &str) -> (NodeId, String) {
+        self.bindings
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| (self.base, name.to_owned()))
+    }
 }
 
 // A transition is shared by columns that cross the same permutation. A union
@@ -296,6 +305,7 @@ impl RowSources {
 
     fn combine_scopes<'a>(rows: impl IntoIterator<Item = &'a Self>) -> Option<Self> {
         let rows: Vec<_> = rows.into_iter().collect();
+        let first = rows.first()?;
         let mut branch_order = BTreeMap::<_, Provenance>::new();
         for (&branch, order) in rows.iter().flat_map(|rows| &rows.branch_order) {
             branch_order
@@ -303,7 +313,7 @@ impl RowSources {
                 .and_modify(|existing| existing.with_value_control(order.clone()))
                 .or_insert_with(|| order.clone());
         }
-        (!rows.is_empty()).then(|| Self {
+        Some(Self {
             presence: Provenance::merge(rows.iter().map(|rows| rows.presence.clone())),
             multiplicity: Provenance::merge(rows.iter().map(|rows| rows.multiplicity.clone())),
             ordering: Provenance::merge(rows.iter().map(|rows| rows.ordering.clone())),
@@ -312,9 +322,16 @@ impl RowSources {
                 .iter()
                 .flat_map(|rows| rows.position_epochs.clone())
                 .collect(),
-            cartesian_sides: rows
+            // Every operand must still be independent of the opposite factor.
+            cartesian_sides: first
+                .cartesian_sides
                 .iter()
-                .flat_map(|rows| rows.cartesian_sides.iter().copied())
+                .copied()
+                .filter(|side| {
+                    rows[1..]
+                        .iter()
+                        .all(|rows| rows.cartesian_sides.contains(side))
+                })
                 .collect(),
             branch_order,
             ..Self::default()
@@ -832,12 +849,21 @@ impl Analyzer<'_> {
                 }
                 if !matches!(node, Reduce { .. }) {
                     for expr in exprs {
-                        if !matches!(self.plan.exprs.get(&expr.expr), Some(ExprNode::Column(name)) if name == &expr.output_name)
-                        {
+                        let binding = match expressions.unaliased(expr.expr)? {
+                            ExprNode::Column(name)
+                                if value.sort_domain.base == upstream.sort_domain.base =>
+                            {
+                                upstream.sort_domain.binding(name)
+                            }
+                            _ => (id, expr.output_name.clone()),
+                        };
+                        if binding.0 == value.sort_domain.base && binding.1 == expr.output_name {
+                            value.sort_domain.bindings.remove(&expr.output_name);
+                        } else {
                             value
                                 .sort_domain
                                 .bindings
-                                .insert(expr.output_name.clone(), id);
+                                .insert(expr.output_name.clone(), binding);
                         }
                         if let Some(rows) = expressions.projected_rows(expr.expr)? {
                             value
@@ -907,9 +933,15 @@ impl Analyzer<'_> {
                 let mut expressions = self.expressions(id, &upstream);
                 let key_values = expressions.named(keys)?;
                 let key_rows = expressions.referenced_rows(keys.iter().map(|key| key.expr))?;
+                let key_alignment = expressions
+                    .paired_control(keys.iter().map(|key| key.expr), false)?
+                    .indirect(GroupEffect, "group by key alignment");
                 let drop_multiplicity = expressions.evaluated_elementwise()?;
                 let mut rows = upstream.rows.clone();
                 rows.activate(key_rows, &upstream.columns);
+                if !key_alignment.is_empty() {
+                    rows.add_presence(key_alignment.clone());
+                }
                 let mut expressions = Expressions::new(
                     &self.plan.exprs,
                     &upstream.columns,
@@ -931,6 +963,7 @@ impl Analyzer<'_> {
                     rows,
                     ..NodeLineage::default()
                 };
+                value.dataset_lineage.extend(key_alignment.dependencies());
                 value.rows.column_rows.clear();
                 if *kind == GroupKind::Rolling {
                     value.add_dataset_lineage(key_deps, GroupEffect, "group by");
@@ -1010,7 +1043,11 @@ impl Analyzer<'_> {
                     columns,
                     dataset_lineage: upstream.dataset_lineage.clone(),
                     rows,
-                    ..NodeLineage::default()
+                    sort_domain: if matches!(function, MapFunctionKind::Hint) {
+                        upstream.sort_domain.clone()
+                    } else {
+                        SortDomain::default()
+                    },
                 };
                 if let MapFunctionKind::Explode {
                     columns,
@@ -1113,10 +1150,16 @@ impl Analyzer<'_> {
             // are no longer guaranteed to be the complete Cartesian product.
             _ => value.rows.clear_cartesian_sides(),
         }
-        if !matches!(
-            node,
-            HStack { .. } | Select { .. } | SimpleProjection { .. }
-        ) {
+        let preserves_sort_domain = match node {
+            HStack { .. } | Select { .. } | SimpleProjection { .. } => true,
+            Cache { cache_id, .. } => !self.plan.source_tags.contains_key(cache_id),
+            MapFunction {
+                function: MapFunctionKind::Hint,
+                ..
+            } => true,
+            _ => false,
+        };
+        if !preserves_sort_domain {
             value.sort_domain = SortDomain {
                 base: id,
                 ..SortDomain::default()
@@ -1152,19 +1195,39 @@ impl Analyzer<'_> {
         predicate: Option<&NamedExpr>,
     ) -> Result<(), LineageError> {
         if let Some(predicate) = predicate {
-            let mut expressions = self.expressions(id, value);
-            let deps = expressions.value(predicate.expr)?;
-            let predicate_rows = if value.rows.column_rows.is_empty() {
-                expressions.projected_rows(predicate.expr)?
-            } else {
-                expressions.alignment_scope(predicate.expr)?
-            };
-            if !expressions.evaluated_elementwise()? {
-                value.rows.include_multiplicity_in_presence();
-            }
-            value.rows.activate(predicate_rows, &value.columns);
-            value.add_row_dependencies(deps, FilterEffect, "filter predicate");
+            self.filter_rows(id, value, predicate, FilterEffect, "filter predicate")?;
         }
+        Ok(())
+    }
+
+    fn filter_rows(
+        &self,
+        id: NodeId,
+        value: &mut NodeLineage,
+        predicate: &NamedExpr,
+        subtype: TransformationSubtype,
+        description: &str,
+    ) -> Result<(), LineageError> {
+        let mut expressions = self.expressions(id, value);
+        let deps = expressions.value(predicate.expr)?;
+        let predicate_rows = if value.rows.column_rows.is_empty() {
+            expressions.projected_rows(predicate.expr)?
+        } else {
+            expressions.alignment_scope(predicate.expr)?
+        };
+        if !expressions.evaluated_elementwise()? {
+            value.rows.include_multiplicity_in_presence();
+        }
+        value.rows.activate(predicate_rows, &value.columns);
+        if value
+            .rows
+            .column_rows
+            .values()
+            .any(|rows| !rows.cartesian_sides.is_empty())
+        {
+            value.rows.add_ordering(value.rows.ordering.clone());
+        }
+        value.add_row_dependencies(deps, subtype, description);
         Ok(())
     }
 

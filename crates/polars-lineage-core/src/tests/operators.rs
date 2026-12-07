@@ -2842,3 +2842,84 @@ fn nested_list_positions_and_window_order_use_their_sort_keys() {
         );
     }
 }
+
+#[test]
+fn composite_group_counts_track_alignment_between_branches() {
+    let fields = &["g", "h", "s"];
+    let mut graph = plan(
+        [
+            memory(0, &["g"]),
+            memory(1, &["h", "s"]),
+            PlanNode::Sort {
+                input: 1,
+                by: vec![named("s", 2)],
+                schema: schema(&["h", "s"]),
+            },
+            PlanNode::HConcat {
+                inputs: vec![0, 2],
+                strict: true,
+                schema: schema(fields),
+            },
+            PlanNode::Select {
+                input: 3,
+                exprs: vec![named("n", 4)],
+                schema: schema(&["n"]),
+            },
+            PlanNode::Select {
+                input: 4,
+                exprs: vec![named("out", 3)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [col("g"), col("h"), col("s"), ExprNode::Len],
+    );
+    for composite in [true, false] {
+        let (names, exprs) = if composite {
+            (vec!["g", "h"], vec![0, 1])
+        } else {
+            (vec!["g"], vec![0])
+        };
+        graph.exprs.insert(
+            4,
+            ExprNode::Window {
+                function: 3,
+                partition_by: exprs.clone(),
+                order_by: vec![0],
+                explode_mapping: true,
+                join_mapping: false,
+                rolling: false,
+            },
+        );
+        for node in [
+            PlanNode::Select {
+                input: 3,
+                exprs: vec![named("n", 4)],
+                schema: schema(&["n"]),
+            },
+            PlanNode::GroupBy {
+                input: 3,
+                kind: GroupKind::default(),
+                keys: names
+                    .iter()
+                    .zip(exprs)
+                    .map(|(name, id)| named(name, id))
+                    .collect(),
+                aggs: vec![],
+                schema: schema(&names),
+            },
+            PlanNode::Distinct {
+                input: 3,
+                subset: Some(names.iter().map(|name| (*name).into()).collect()),
+                keep: None,
+                schema: schema(fields),
+            },
+        ] {
+            graph.nodes.insert(4, node);
+            let result = analyze(&graph).unwrap();
+            let fields = refs(deps(&result, "out"));
+            assert!(fields.contains(&("dataframe_0", "g")));
+            assert_eq!(fields.contains(&("dataframe_1", "h")), composite);
+            assert_eq!(fields.contains(&("dataframe_1", "s")), composite);
+        }
+    }
+}

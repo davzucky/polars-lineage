@@ -1519,8 +1519,23 @@ fn nested_list_comparisons_observe_only_inner_order() {
                     named("nested_count", 11),
                     named("sort", 13),
                     named("count", 14),
+                    named("unique_length", 17),
+                    named("stable_unique_length", 18),
+                    named("contains", 19),
+                    named("set_length", 21),
+                    named("n_unique", 22),
                 ],
-                schema: schema(&["nested_sort", "nested_count", "sort", "count"]),
+                schema: schema(&[
+                    "nested_sort",
+                    "nested_count",
+                    "sort",
+                    "count",
+                    "unique_length",
+                    "stable_unique_length",
+                    "contains",
+                    "set_length",
+                    "n_unique",
+                ]),
             },
         ],
         [
@@ -1544,6 +1559,14 @@ fn nested_list_comparisons_observe_only_inner_order() {
             function("ListFunction.Sort", vec![4]),
             function("ListFunction.Get", vec![12, 6]),
             function("ListFunction.CountMatches", vec![4, 6]),
+            function("ListFunction.Unique", vec![5]),
+            function("ListFunction.Unique(stable)", vec![5]),
+            function("ListFunction.Length", vec![15]),
+            function("ListFunction.Length", vec![16]),
+            function("ListFunction.Contains", vec![5, 9]),
+            function("ListFunction.SetOperation", vec![5, 5]),
+            function("ListFunction.Length", vec![20]),
+            function("ListFunction.NUnique", vec![5]),
         ],
     ))
     .unwrap();
@@ -1552,6 +1575,11 @@ fn nested_list_comparisons_observe_only_inner_order() {
         ("nested_count", true),
         ("sort", false),
         ("count", false),
+        ("unique_length", true),
+        ("stable_unique_length", true),
+        ("contains", true),
+        ("set_length", true),
+        ("n_unique", true),
     ] {
         assert_eq!(
             refs(deps(&result, output)).contains(&("dataframe_0", "k")),
@@ -1608,4 +1636,206 @@ fn exploded_window_order_key_carries_horizontal_branch_order() {
             ("dataframe_1", "w")
         ]
     );
+}
+
+#[test]
+fn stable_sort_keys_keep_identity_only_when_the_ir_captures_it() {
+    let sort = |expr, by| ExprNode::SortBy {
+        expr,
+        by: vec![by],
+        stable: Some(StableSortOptions {
+            descending: vec![false],
+            nulls_last: vec![false],
+        }),
+    };
+    let generic = || ExprNode::Function {
+        name: "StringFunction.ToInteger".into(),
+        args: vec![2],
+        height: FunctionHeight::Elementwise,
+        options: None,
+    };
+    let fields = &["x", "y", "k", "a"];
+    let mut graph = plan(
+        [
+            memory(0, &["x", "y", "k"]),
+            PlanNode::HStack {
+                input: 0,
+                exprs: vec![named("a", 5)],
+                schema: schema(fields),
+            },
+            PlanNode::Cache {
+                input: 1,
+                cache_id: 42,
+                schema: schema(fields),
+            },
+            PlanNode::MapFunction {
+                input: 2,
+                function: MapFunctionKind::Hint,
+                schema: schema(fields),
+            },
+            PlanNode::HStack {
+                input: 3,
+                exprs: vec![named("kk", 2), named("b", 6)],
+                schema: schema(&["x", "y", "k", "a", "kk", "b"]),
+            },
+            PlanNode::Select {
+                input: 4,
+                exprs: vec![named("out", 10)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("k"),
+            generic(),
+            generic(),
+            sort(0, 3),
+            sort(1, 4),
+            col("a"),
+            col("b"),
+            ExprNode::BinaryExpr {
+                left: 7,
+                right: 8,
+                op: "Multiply".into(),
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![9],
+            },
+        ],
+    );
+    if let PlanNode::HStack { input, .. } = graph.nodes.get_mut(&4).unwrap() {
+        *input = 1;
+    }
+    let result = analyze(&graph).unwrap();
+    assert_eq!(
+        refs(deps(&result, "out")),
+        [
+            ("dataframe_0", "k"),
+            ("dataframe_0", "x"),
+            ("dataframe_0", "y")
+        ]
+    );
+
+    graph.exprs.insert(5, sort(0, 2));
+    graph.exprs.insert(6, sort(1, 4));
+    graph.exprs.insert(
+        4,
+        ExprNode::Alias {
+            expr: 2,
+            name: "renamed".into(),
+        },
+    );
+    let with_alias = PlanNode::HStack {
+        input: 3,
+        exprs: vec![named("kk", 2)],
+        schema: schema(&["x", "y", "k", "a", "kk"]),
+    };
+    graph.nodes.insert(6, with_alias);
+    for input in [2, 3, 6] {
+        graph.nodes.insert(
+            4,
+            PlanNode::HStack {
+                input,
+                exprs: vec![named("b", 6)],
+                schema: schema(&["x", "y", "k", "a", "b"]),
+            },
+        );
+        if input == 6 {
+            graph.exprs.insert(4, col("kk"));
+        }
+        let result = analyze(&graph).unwrap();
+        assert_eq!(
+            refs(deps(&result, "out")),
+            [("dataframe_0", "x"), ("dataframe_0", "y")]
+        );
+    }
+}
+
+#[test]
+fn recovered_list_reverse_keeps_selected_outer_null_dependencies() {
+    let function = |name: &str, arg| ExprNode::Function {
+        name: name.into(),
+        args: vec![arg],
+        height: FunctionHeight::Elementwise,
+        options: None,
+    };
+    let recovered = |expr, inputs: &[&str]| ExprNode::Inferred {
+        expr,
+        null_inputs: Some(inputs.iter().map(|name| (*name).into()).collect()),
+    };
+    let graph = plan(
+        [
+            memory(0, &["xs", "k", "g"]),
+            memory(1, &["w", "s"]),
+            PlanNode::Sort {
+                input: 0,
+                by: vec![named("k", 1)],
+                schema: schema(&["xs", "k", "g"]),
+            },
+            PlanNode::Sort {
+                input: 1,
+                by: vec![named("s", 3)],
+                schema: schema(&["w", "s"]),
+            },
+            PlanNode::HConcat {
+                inputs: vec![0, 3],
+                strict: true,
+                schema: schema(&["xs", "k", "g", "w", "s"]),
+            },
+            PlanNode::Select {
+                input: 2,
+                exprs: vec![named("out", 7)],
+                schema: schema(&["out"]),
+            },
+            PlanNode::Select {
+                input: 4,
+                exprs: vec![named("rev", 11)],
+                schema: schema(&["rev"]),
+            },
+            PlanNode::Select {
+                input: 6,
+                exprs: vec![named("out", 13)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("xs"),
+            col("k"),
+            col("g"),
+            col("s"),
+            ExprNode::Agg {
+                name: "first".into(),
+                args: vec![0],
+            },
+            function("ListFunction.Reverse", 4),
+            recovered(5, &["xs"]),
+            function("BooleanFunction.IsNull", 6),
+            col("w"),
+            ExprNode::Window {
+                function: 4,
+                partition_by: vec![2],
+                order_by: vec![8],
+                explode_mapping: false,
+                join_mapping: false,
+                rolling: false,
+            },
+            function("ListFunction.Reverse", 9),
+            recovered(10, &["xs", "g", "w"]),
+            col("rev"),
+            ExprNode::Agg {
+                name: "null_count".into(),
+                args: vec![12],
+            },
+        ],
+    );
+    for (root, sort) in [(5, ("dataframe_0", "k")), (7, ("dataframe_1", "s"))] {
+        let mut graph = graph.clone();
+        graph.root = root;
+        let result = analyze(&graph).unwrap();
+        let fields = refs(deps(&result, "out"));
+        assert!(fields.contains(&("dataframe_0", "xs")));
+        assert!(fields.contains(&sort));
+    }
 }

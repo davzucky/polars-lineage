@@ -391,6 +391,10 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
             let name = string(&head)?;
             let args: Vec<ExprId> = attr(expr, "input")?;
             match (name.as_str(), args.as_slice()) {
+                ("set_sorted", [expr]) => ExprNode::Alias {
+                    expr: *expr,
+                    name: String::new(),
+                },
                 ("StructFunction.FieldByName", [expr]) => ExprNode::StructField {
                     expr: *expr,
                     name: item(&data, 1)?,
@@ -465,7 +469,6 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                     _,
                 ) => ExprNode::Agg { name, args },
                 _ => {
-                    // The structural sort key also needs parameters like rounding precision.
                     let options = if data.is_instance_of::<PyTuple>() && data.len()? > 1 {
                         Some(data.repr()?.extract()?)
                     } else {
@@ -980,6 +983,16 @@ fn recover_builtin(
                 (receiver, namespace)
             });
         let expr = recover_builtin(receiver, scope, nodes, depth + 1, namespace == "list")?;
+        let mut positional_arg = |display: &str| {
+            recover_builtin(display, scope, nodes, depth + 1, false).unwrap_or_else(|| {
+                let id = nodes.len();
+                nodes.push(ExprNode::Opaque {
+                    description: "unrecognized positional argument".into(),
+                    referenced_columns: named_columns(display),
+                });
+                id
+            })
+        };
 
         match (namespace, method, arguments) {
             ("", "cast" | "strict_cast", dtype) => ExprNode::Cast {
@@ -998,6 +1011,42 @@ fn recover_builtin(
             ) => ExprNode::Agg {
                 name: method.into(),
                 args: vec![expr],
+            },
+            ("", "get" | "gather", index) => ExprNode::Gather {
+                expr,
+                idx: positional_arg(index),
+                scalar: method == "get",
+            },
+            ("", "slice", arguments) => {
+                let (parts, _) = split_expressions(arguments);
+                let [offset, length] = parts.as_slice() else {
+                    return None;
+                };
+                ExprNode::Slice {
+                    input: expr,
+                    offset: positional_arg(offset.strip_prefix("offset=")?),
+                    length: positional_arg(length.strip_prefix("length=")?),
+                }
+            }
+            ("", "shift" | "shift_and_fill", arguments) => {
+                let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                if !rest.is_empty() || parts.len() != if method == "shift" { 1 } else { 2 } {
+                    return None;
+                }
+                ExprNode::Function {
+                    name: method.into(),
+                    args: std::iter::once(expr)
+                        .chain(parts.into_iter().map(positional_arg))
+                        .collect(),
+                    height: FunctionHeight::Preserving,
+                    options: None,
+                }
+            }
+            ("", "gather_every", "") => ExprNode::Function {
+                name: method.into(),
+                args: vec![expr],
+                height: FunctionHeight::Changing,
+                options: None,
             },
             ("list", "concat", "") => {
                 let ExprNode::Column(name) = &nodes[expr] else {

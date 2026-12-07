@@ -37,7 +37,7 @@ impl Analyzer<'_> {
         let mut left_exprs = self.expressions(id, &left);
         let mut right_exprs = self.expressions(id, &right);
         let left_only = matches!(join_type, JoinKind::Semi | JoinKind::Anti);
-        let cartesian = *join_type == JoinKind::Cross && predicate.is_none();
+        let cartesian = *join_type == JoinKind::Cross;
         let key_deps = Provenance::merge(
             left_exprs
                 .named(left_on)?
@@ -225,7 +225,7 @@ impl Analyzer<'_> {
             key_deps.indirect(Join, "join key"),
             key_input_rows.indirect(Join, "join key input rows"),
         ];
-        if let Some(predicate) = predicate {
+        if let Some(predicate) = predicate.as_ref().filter(|_| !cartesian) {
             // Predicates refer to names in the joined scope, including right-side suffixes.
             // Pre-coalescing keys and keys from a semi/anti join can also be referenced.
             let mut columns = value.columns.clone();
@@ -256,11 +256,11 @@ impl Analyzer<'_> {
             value.add_row_dependencies(deps.clone(), Join, "join predicate");
             match_controls.push(deps.indirect(Join, "join predicate"));
         }
+        let matches = Provenance::merge(match_controls);
         if matches!(
             join_type,
             JoinKind::Left | JoinKind::Right | JoinKind::Full | JoinKind::AsOf
         ) {
-            let matches = Provenance::merge(match_controls);
             let controls = |rows: &RowSources| {
                 Rc::new(Provenance::merge([
                     matches.clone(),
@@ -313,6 +313,21 @@ impl Analyzer<'_> {
                 }
                 JoinOrder::None => unreachable!(),
             };
+            let order_uses_matches = match maintain_order {
+                JoinOrder::Right | JoinOrder::RightLeft => {
+                    !preserved_rows.is_some_and(|rows| std::ptr::eq(rows, &right.rows))
+                }
+                JoinOrder::LeftRight => {
+                    !preserved_rows.is_some_and(|rows| std::ptr::eq(rows, &left.rows))
+                }
+                JoinOrder::Left | JoinOrder::None => false,
+            };
+            if order_uses_matches {
+                value.rows.add_ordering(Provenance::merge([
+                    value.rows.ordering.clone(),
+                    matches.indirect(Join, "join order keys"),
+                ]));
+            }
             value.rows.position_epochs.clear();
             if !value.rows.ordering.is_empty() {
                 value
@@ -375,6 +390,12 @@ impl Analyzer<'_> {
             {
                 carry(&right, r, l, true);
             }
+        }
+        if let Some(predicate) = predicate.as_ref().filter(|_| cartesian) {
+            // Polars can fold a filter into a cross join. Evaluate it after
+            // carrying both sides' epochs, then discard Cartesian isolation.
+            self.filter_rows(id, &mut value, predicate, Join, "join predicate")?;
+            value.rows.clear_cartesian_sides();
         }
         Ok(value)
     }
@@ -441,12 +462,18 @@ impl RowSources {
                 .clone()
                 .without_covered_row_counts(&input.multiplicity),
         ]);
-        scope.ordering = Provenance::merge([
-            scope.ordering,
-            self.ordering
-                .clone()
-                .without_covered_row_counts(&input.ordering),
-        ]);
+        scope.ordering = if cartesian {
+            // The other factor can make this sequence longer, but its own
+            // permutation cannot change the sequence of this factor's values.
+            self.ordering.clone()
+        } else {
+            Provenance::merge([
+                scope.ordering,
+                self.ordering
+                    .clone()
+                    .without_covered_row_counts(&input.ordering),
+            ])
+        };
         scope.branch_order = self.branch_order.clone();
         scope.column_rows = self
             .column_rows

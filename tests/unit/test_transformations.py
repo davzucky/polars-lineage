@@ -3881,7 +3881,7 @@ def test_round19_stable_sort_alignment(reverse: bool, validate_event: Any) -> No
                 ).sum()
             ),
             11,
-            {"R.x", "R.y"},
+            {"R.k", "R.x", "R.y"},
         ),
         (
             frame.select(
@@ -3949,7 +3949,7 @@ def test_cartesian_join_keeps_side_specific_alignment(reverse: bool, validate_ev
                 frame.sort("k"), on="x", how="left", validate="m:1", maintain_order="right"
             ).select(out=x.first()),
             2 if reverse else 1,
-            {"P.x", "R.k"},
+            {"P.x", "R.k", "R.x"},
         ),
     ]
     for query, result, expected in cases:
@@ -4026,3 +4026,181 @@ def test_window_order_key_follows_horizontal_branch(reverse: bool, validate_even
     assert count.collect().item() == 2
     deps = _validated_facet(count, validate_event)["fields"]["out"]["inputFields"]
     assert {"B.s", "B.w"}.isdisjoint(f"{d['name']}.{d['field']}" for d in deps)
+
+
+def _round20_source(name: str, **columns: Any) -> pl.LazyFrame:
+    return pl.LazyFrame(columns).lineage.add_source(name=name)
+
+
+def _round20_refs(query: pl.LazyFrame, validate_event: Any) -> set[str]:
+    deps = _validated_facet(query, validate_event)["fields"]["out"]["inputFields"]
+    return {f"{dep['name']}.{dep['field']}" for dep in deps}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_stable_sort_keys_require_complete_identity(reverse: bool, validate_event: Any) -> None:
+    x, y, k, a, b = map(pl.col, ("x", "y", "k", "a", "b"))
+    frame = _round20_source("R", x=[1, 2], y=[3, 4], k=["128" if reverse else "2", "1"])
+    small = k.str.to_integer(dtype=pl.Int8, strict=False)
+    large = k.str.to_integer(dtype=pl.Int64, strict=False)
+    query = frame.select(
+        a=x.sort_by(small, maintain_order=True), b=y.sort_by(large, maintain_order=True)
+    ).select(out=(a * b).sum())
+    assert query.collect().item() == (10 if reverse else 11)
+    assert _round20_refs(query, validate_event) == {"R.x", "R.y", "R.k"}
+
+    keys = [2, 1] if reverse else [1, 2]
+    frame = _round20_source("R", x=[1, 2], y=[3, 4], k=keys, g=[0, 0])
+    first = frame.with_columns(a=x.sort_by(k, maintain_order=True))
+    for boundary, key in [
+        (first.cache(), k),
+        (first.set_sorted("g"), k),
+        (first.with_columns(k.set_sorted()), k),
+        (first.with_columns(kk=k), pl.col("kk")),
+        (first, k.alias("kk")),
+    ]:
+        query = boundary.with_columns(b=y.sort_by(key, maintain_order=True)).select(
+            out=(a * b).sum()
+        )
+        assert query.collect().item() == 11
+        assert _round20_refs(query, validate_event) == {"R.x", "R.y"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cross_join_positions_and_pair_filters(reverse: bool, validate_event: Any) -> None:
+    keys = [2, 1] if reverse else [1, 2]
+    left = _round20_source("L", x=[1, 2], y=[3, 4], k=keys)
+    left = left.with_columns(a=pl.col("x").sort_by("k", maintain_order=True))
+    crossed = left.join(_round20_source("R", z=[1, 3]), how="cross", maintain_order="left_right")
+    a, w, y, z = map(pl.col, ("a", "w", "y", "z"))
+    for weight, result in [(z.cum_sum(), 23 if reverse else 31), (z.shift(1), 6 if reverse else 9)]:
+        query = crossed.with_columns(w=weight).select(out=(a * w).sum())
+        assert query.collect().item() == result
+        assert _round20_refs(query, validate_event) == {"L.*", "L.x", "L.k", "R.z"}
+
+    query = (
+        crossed.with_columns(w=z.cum_sum())
+        .with_columns(v=w + z)
+        .select(out=(a * pl.col("v")).sum())
+    )
+    assert query.collect().item() == (35 if reverse else 43)
+    assert _round20_refs(query, validate_event) == {"L.*", "L.x", "L.k", "R.z"}
+
+    left = _round20_source("L", x=[1, 2], k=keys).sort("k")
+    ordered_cross = left.join(
+        _round20_source("R", z=[1, 3]), how="cross", maintain_order="left_right"
+    )
+    query = ordered_cross.select(out=(pl.col("x") * z.cum_sum()).sum())
+    assert query.collect().item() == (23 if reverse else 31)
+    assert _round20_refs(query, validate_event) == {"L.*", "L.x", "L.k", "R.z"}
+
+    query = crossed.filter(a == z).select(out=y.sum())
+    assert query.collect().item() == (4 if reverse else 3)
+    assert _round20_refs(query, validate_event) == {"L.x", "L.y", "L.k", "R.*", "R.z"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_join_first_follows_match_keys_and_own_cartesian_side(
+    reverse: bool, validate_event: Any
+) -> None:
+    keys = [2, 1] if reverse else [1, 2]
+    left = _round20_source("L", x=[1, 2], y=[10, 20])
+    right = _round20_source("R", x=keys)
+    for order in ("right", "right_left", "left_right"):
+        joined = left.join(right, on="x", how="left", validate="m:1", maintain_order=order)
+        query = joined.select(out=pl.col("y").first())
+        assert query.collect().item() == (20 if reverse and order != "left_right" else 10)
+        expected = {"L.y"} if order == "left_right" else {"L.x", "L.y", "R.x"}
+        assert _round20_refs(query, validate_event) == expected
+
+    left = _round20_source("L", x=[1, 2], s=[1, 2]).sort("s")
+    right = _round20_source("R", y=[7, 8], k=keys).sort("k")
+    query = left.join(right, how="cross", maintain_order="left_right").select(
+        out=pl.col("x").first()
+    )
+    assert query.collect().item() == 1
+    assert _round20_refs(query, validate_event) == {"L.s", "L.x", "R.*"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_nested_list_unique_lengths_observe_inner_order(reverse: bool, validate_event: Any) -> None:
+    keys = [1, 2, 2, 1] if reverse else [1, 2, 1, 2]
+    frame = _round20_source("R", x=[1, 2, 1, 2], g=[0, 0, 1, 1], k=keys)
+    nested = frame.with_columns(
+        w=pl.col("x").over("g", order_by="k", mapping_strategy="join")
+    ).select(bags=pl.col("w").implode())
+    bags = pl.col("bags")
+    for expr in [bags.list.unique().list.len(), bags.list.unique(maintain_order=True).list.len()]:
+        query = nested.select(out=expr)
+        assert query.collect().item() == (2 if reverse else 1)
+        assert _round20_refs(query, validate_event) == {"R.*", "R.g", "R.x", "R.k"}
+
+    query = nested.select(out=bags.list.n_unique())
+    assert query.collect().item() == (2 if reverse else 1)
+    assert _round20_refs(query, validate_event) == {"R.*", "R.g", "R.x", "R.k"}
+
+    query = nested.select(out=bags.list.count_matches(pl.lit([1, 2])))
+    assert query.collect().item() == (2 if reverse else 4)
+    assert _round20_refs(query, validate_event) == {"R.*", "R.g", "R.x", "R.k"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_list_reverse_preserves_selected_outer_nulls(reverse: bool, validate_event: Any) -> None:
+    keys = [2, 1] if reverse else [1, 2]
+    frame = _round20_source("R", xs=[None, [7]], k=keys).sort("k")
+    xs = pl.col("xs")
+    for selection, result, counts_rows in [
+        (xs.first(), [not reverse], True),
+        (xs.last(), [reverse], True),
+        (xs.get(0), [not reverse], True),
+        (xs.gather(0), [not reverse], False),
+        (xs.shift(1), [True, not reverse], False),
+        (xs.slice(0, 1), [not reverse], False),
+        (xs.gather_every(2), [not reverse], False),
+    ]:
+        query = frame.select(out=selection.list.reverse().is_null())
+        assert query.collect()["out"].to_list() == result
+        assert _round20_refs(query, validate_event) == {"R.xs", "R.k"} | (
+            {"R.*"} if counts_rows else set()
+        )
+
+    frame = pl.concat(
+        [
+            _round20_source("A", xs=[None, [9]], g=[0, 0]),
+            _round20_source("B", w=[1, 2], s=keys).sort("s"),
+        ],
+        how="horizontal",
+    )
+    first = pl.col("xs").first().over("g", order_by="w")
+    query = frame.select(v=first.list.reverse()).select(out=pl.col("v").null_count())
+    assert query.collect().item() == (0 if reverse else 2)
+    assert _round20_refs(query, validate_event) == {"A.g", "A.xs", "B.*", "B.w", "B.s"}
+
+    get = pl.col("xs").get(0).over("g", order_by="w")
+    query = frame.select(v=get.list.reverse()).select(out=pl.col("v").null_count())
+    assert query.collect().item() == (0 if reverse else 2)
+    assert {"A.g", "A.xs", "B.w", "B.s"} <= _round20_refs(query, validate_event)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("operation", ["window", "group_by", "distinct"])
+def test_composite_key_cardinality_tracks_horizontal_alignment(
+    reverse: bool, operation: str, validate_event: Any
+) -> None:
+    keys = [0, 2, 1, 3] if reverse else [0, 1, 2, 3]
+    left = _round20_source("A", g=[0, 0, 1, 1])
+    right = _round20_source("B", h=[0, 0, 1, 1], s=keys).sort("s")
+    frame = pl.concat([left, right], how="horizontal")
+    for columns in [["g"], ["g", "h"]]:
+        if operation == "window":
+            groups = frame.select(pl.len().over(columns, order_by="g", mapping_strategy="explode"))
+        elif operation == "group_by":
+            groups = frame.group_by(columns).agg(pl.len())
+        else:
+            groups = frame.unique(subset=columns)
+        query = groups.select(out=pl.len())
+        assert query.collect().item() == (4 if reverse and len(columns) == 2 else 2)
+        refs = _round20_refs(query, validate_event)
+        assert "A.g" in refs
+        assert ("B.h" in refs) == (len(columns) == 2)
+        assert ("B.s" in refs) == (len(columns) == 2)

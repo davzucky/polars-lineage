@@ -736,6 +736,121 @@ fn ordered_join_drives_positions_on_cross_and_validated_joins() {
     .unwrap();
     assert_eq!(
         refs(deps(&result, "out")),
-        [("dataframe_0", "x"), ("dataframe_1", "k")]
+        [
+            ("dataframe_0", "x"),
+            ("dataframe_1", "k"),
+            ("dataframe_1", "x")
+        ]
     );
+}
+
+#[test]
+fn cartesian_positions_and_pair_filters_can_observe_another_columns_permutation() {
+    let mut cross = join(JoinKind::Cross, None, &["x", "y", "k", "a", "z"]);
+    let PlanNode::Join {
+        input_left,
+        maintain_order,
+        ..
+    } = &mut cross
+    else {
+        unreachable!()
+    };
+    *input_left = 2;
+    *maintain_order = JoinOrder::LeftRight;
+    let sum = |expr| ExprNode::Agg {
+        name: "sum".into(),
+        args: vec![expr],
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "y", "k"]),
+            memory(1, &["z"]),
+            PlanNode::HStack {
+                input: 0,
+                exprs: vec![named("a", 5)],
+                schema: schema(&["x", "y", "k", "a"]),
+            },
+            cross,
+            PlanNode::HStack {
+                input: 3,
+                exprs: vec![named("w", 6)],
+                schema: schema(&["x", "y", "k", "a", "z", "w"]),
+            },
+            PlanNode::Select {
+                input: 4,
+                exprs: vec![named("out", 9)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("k"),
+            col("a"),
+            col("z"),
+            ExprNode::SortBy {
+                expr: 0,
+                by: vec![2],
+                stable: None,
+            },
+            ExprNode::Function {
+                name: "cum_sum".into(),
+                args: vec![4],
+                height: FunctionHeight::Preserving,
+                options: None,
+            },
+            col("w"),
+            ExprNode::BinaryExpr {
+                left: 3,
+                right: 7,
+                op: "Multiply".into(),
+            },
+            sum(8),
+            ExprNode::BinaryExpr {
+                left: 3,
+                right: 4,
+                op: "Eq".into(),
+            },
+            sum(1),
+        ],
+    );
+    let out = analyze(&graph).unwrap();
+    assert_eq!(
+        refs(deps(&out, "out")),
+        [
+            ("dataframe_0", "*"),
+            ("dataframe_0", "k"),
+            ("dataframe_0", "x"),
+            ("dataframe_1", "z")
+        ]
+    );
+
+    graph.nodes.insert(
+        4,
+        PlanNode::Filter {
+            input: 3,
+            predicate: named("keep", 10),
+            schema: schema(&["x", "y", "k", "a", "z"]),
+        },
+    );
+    let PlanNode::Select { exprs, .. } = graph.nodes.get_mut(&5).unwrap() else {
+        unreachable!()
+    };
+    exprs[0].expr = 11;
+    let expected = [
+        ("dataframe_0", "k"),
+        ("dataframe_0", "x"),
+        ("dataframe_0", "y"),
+        ("dataframe_1", "*"),
+        ("dataframe_1", "z"),
+    ];
+    assert_eq!(refs(deps(&analyze(&graph).unwrap(), "out")), expected);
+
+    let mut filtered_join = graph.nodes[&3].clone();
+    let PlanNode::Join { predicate, .. } = &mut filtered_join else {
+        unreachable!()
+    };
+    *predicate = Some(named("keep", 10));
+    graph.nodes.insert(4, filtered_join);
+    assert_eq!(refs(deps(&analyze(&graph).unwrap(), "out")), expected);
 }
