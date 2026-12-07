@@ -47,7 +47,8 @@ pub(super) struct Provenance {
     pub list_length: Option<Rc<Self>>,
     // Permutations change positions without changing the multiset.
     pub row_order: Option<Rc<Self>>,
-    pub list_order: Option<Rc<Self>>,
+    // One entry per list level, outermost first.
+    pub list_order: Vec<Rc<Self>>,
     // Some(empty) means the value itself cannot nullify the outer container.
     pub outer_nulls: Option<Rc<Self>>,
     // Outer joins can replace these values with nulls. Keep match controls
@@ -193,7 +194,7 @@ impl Provenance {
     }
 
     pub fn observe_list_order(mut self) -> Self {
-        if let Some(order) = self.list_order.take() {
+        for order in std::mem::take(&mut self.list_order) {
             self.with_value_control(order.as_ref().clone());
         }
         self
@@ -210,7 +211,7 @@ impl Provenance {
         while let Some(field) = fields.pop() {
             if !std::ptr::eq(field, &self) {
                 lengths.extend(field.row_order.as_deref().cloned());
-                lengths.extend(field.list_order.as_deref().cloned());
+                lengths.extend(field.list_order.iter().map(|order| order.as_ref().clone()));
                 member_nulls.extend(field.nullability.as_deref().cloned());
                 member_nulls.extend(field.exposed_nullability.as_deref().cloned());
             }
@@ -330,7 +331,18 @@ impl Provenance {
                 result.opaque_members = None;
             }
             Self::merge_nullability(&mut result.row_order, part.row_order);
-            Self::merge_nullability(&mut result.list_order, part.list_order);
+            for (level, order) in part.list_order.into_iter().enumerate() {
+                if let Some(existing) = result.list_order.get_mut(level) {
+                    if !Rc::ptr_eq(existing, &order) {
+                        *existing = Rc::new(Self::merge([
+                            existing.as_ref().clone(),
+                            order.as_ref().clone(),
+                        ]));
+                    }
+                } else {
+                    result.list_order.push(order);
+                }
+            }
             Self::merge_nullability(&mut result.nullability, part.nullability);
             Self::merge_nullability(&mut result.exposed_nullability, part.exposed_nullability);
             for (path, steps) in part.paths {
@@ -414,7 +426,7 @@ impl Provenance {
             length
         } else {
             let mut value = self.clone();
-            value.list_order = None;
+            value.list_order.clear();
             value
         }
     }
@@ -422,6 +434,13 @@ impl Provenance {
     pub fn with_list_length(mut self, length: Option<Self>) -> Self {
         self.list_length = length.map(Rc::new);
         self
+    }
+
+    pub fn into_list_value_with_deferred_order(mut self) -> Self {
+        let order = std::mem::take(&mut self.list_order);
+        let mut value = self.into_list_value();
+        value.list_order = order;
+        value
     }
 
     pub fn into_list_value(mut self) -> Self {

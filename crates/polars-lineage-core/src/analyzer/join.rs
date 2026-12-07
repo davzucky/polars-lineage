@@ -7,7 +7,7 @@ use crate::model::TransformationSubtype::Join;
 use crate::LineageError;
 
 use super::provenance::{Columns, Provenance};
-use super::{Analyzer, NodeLineage, RowSources};
+use super::{Analyzer, NodeLineage, OrderEpoch, RowSources};
 
 impl Analyzer<'_> {
     pub(super) fn join(
@@ -46,6 +46,16 @@ impl Analyzer<'_> {
             left_exprs.referenced_rows(left_on.iter().map(|key| key.expr))?,
             right_exprs.referenced_rows(right_on.iter().map(|key| key.expr))?,
         ];
+        let left_only = matches!(join_type, JoinKind::Semi | JoinKind::Anti);
+        let right_key_order = if left_only {
+            let scopes = right_on
+                .iter()
+                .map(|key| right_exprs.alignment_scope(key.expr))
+                .collect::<Result<Vec<_>, _>>()?;
+            RowSources::paired_order(scopes.iter().flatten())
+        } else {
+            None
+        };
         let key_input_rows = Provenance::merge(
             [left.as_ref(), right.as_ref()]
                 .into_iter()
@@ -53,7 +63,7 @@ impl Analyzer<'_> {
                 .enumerate()
                 .filter_map(|(index, (input, rows))| {
                     let rows = rows.as_ref()?;
-                    if index == 1 && matches!(join_type, JoinKind::Semi | JoinKind::Anti) {
+                    if index == 1 && left_only {
                         return Some(rows.presence.clone());
                     }
                     let order = rows.branch_order.values().cloned().chain(
@@ -68,7 +78,8 @@ impl Analyzer<'_> {
                             .filter_map(|other| RowSources::paired_order([rows, &other])),
                     );
                     Some(Provenance::merge(std::iter::once(rows.all()).chain(order)))
-                }),
+                })
+                .chain(right_key_order),
         );
 
         let keys: Vec<_> = left_on
@@ -76,7 +87,6 @@ impl Analyzer<'_> {
             .zip(right_on)
             .map(|(l, r)| Ok(self.join_column(l.expr)?.zip(self.join_column(r.expr)?)))
             .collect::<Result<_, LineageError>>()?;
-        let left_only = matches!(join_type, JoinKind::Semi | JoinKind::Anti);
 
         let mut value = NodeLineage {
             columns: left.columns.clone(),
@@ -272,6 +282,69 @@ impl Analyzer<'_> {
                 }
             }
         }
+        // A join changes which rows survive or repeat. Keep the input alignment
+        // of each carried column while using the joined rows for its height.
+        if preserved_rows.is_some_and(|rows| std::ptr::eq(rows, &right.rows)) {
+            let epochs = |epochs: &mut super::OrderEpochs| {
+                *epochs = std::mem::take(epochs)
+                    .into_iter()
+                    .map(|(epoch, order)| (OrderEpoch::JoinRight(id, Box::new(epoch)), order))
+                    .collect();
+            };
+            epochs(&mut value.rows.epochs);
+            epochs(&mut value.rows.position_epochs);
+        }
+        let frame = value.rows.frame_scope();
+        let preserved_columns = std::mem::take(&mut value.rows.column_rows);
+        let mut carry = |input: &NodeLineage, name: &str, output: &str, is_right: bool| {
+            let input_scope = input
+                .rows
+                .column_rows
+                .get(name)
+                .map_or(&input.rows, Rc::as_ref);
+            let preserved_scope = preserved_rows
+                .filter(|rows| std::ptr::eq(*rows, &input.rows))
+                .and_then(|_| preserved_columns.get(name))
+                .map_or(&frame, Rc::as_ref);
+            let rows = input_scope.join_scope(id, is_right, preserved_scope);
+            if let Some(previous) = value.rows.column_rows.get_mut(output) {
+                let scopes = [(previous.as_ref(), true), (&rows, true)];
+                *previous = Rc::new(RowSources::union_scopes(id, &scopes).expect("join scopes"));
+            } else if !rows.epochs.is_empty()
+                || !rows.branch_order.is_empty()
+                || !rows.column_rows.is_empty()
+                || !frame.epochs.is_empty()
+                || !frame.branch_order.is_empty()
+                || !std::ptr::eq(preserved_scope, &frame)
+                || coalesced_full_keys.contains(output)
+            {
+                value.rows.column_rows.insert(output.into(), Rc::new(rows));
+            }
+        };
+        for name in left
+            .columns
+            .keys()
+            .filter(|name| !dropped_left.contains(name.as_str()))
+        {
+            carry(&left, name, name, false);
+        }
+        if !left_only {
+            for name in right
+                .columns
+                .keys()
+                .filter(|name| !dropped_right.contains(name.as_str()))
+            {
+                let output = right_output_name(name, suffix, &left.columns, &dropped_left);
+                carry(&right, name, &output, true);
+            }
+            for &(l, r) in keys
+                .iter()
+                .flatten()
+                .filter(|(l, _)| coalesced_full_keys.contains(l))
+            {
+                carry(&right, r, l, true);
+            }
+        }
         Ok(value)
     }
 
@@ -292,6 +365,39 @@ impl Analyzer<'_> {
                 _ => return Ok(None),
             }
         }
+    }
+}
+
+impl RowSources {
+    fn join_scope(&self, node: NodeId, is_right: bool, output: &Self) -> Self {
+        let mut scope = output.frame_scope();
+        // Left IDs can stay intact. A shared input might also occur on the right
+        // of the join and be matched to different rows there.
+        scope.epochs = self
+            .epochs
+            .iter()
+            .map(|(epoch, order)| {
+                let epoch = if is_right {
+                    OrderEpoch::JoinRight(node, Box::new(epoch.clone()))
+                } else {
+                    epoch.clone()
+                };
+                (epoch, order.clone())
+            })
+            .collect();
+        scope.branch_order = self.branch_order.clone();
+        scope.column_rows = self
+            .column_rows
+            .iter()
+            .map(|(name, rows)| {
+                let output = output.column_rows.get(name).map_or(output, Rc::as_ref);
+                (
+                    name.clone(),
+                    Rc::new(rows.join_scope(node, is_right, output)),
+                )
+            })
+            .collect();
+        scope
     }
 }
 

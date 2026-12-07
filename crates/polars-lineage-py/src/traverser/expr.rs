@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use polars_lineage_core::ir::StableSortOptions;
 use pyo3::types::{PyDict, PyTuple};
 
 use super::{
@@ -269,7 +270,7 @@ impl<'py> Walker<'_, 'py> {
             };
             if let Some(display) = display {
                 let mut nodes = Vec::new();
-                if let Some(root) = recover_builtin(&display, scope, &mut nodes, 0) {
+                if let Some(root) = recover_builtin(&display, scope, &mut nodes, 0, false) {
                     let offset = *next;
                     *next += nodes.len();
                     for (index, mut node) in nodes.into_iter().enumerate() {
@@ -467,10 +468,26 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
         "Sort" => ExprNode::Sort {
             expr: attr(expr, "expr")?,
         },
-        "SortBy" => ExprNode::SortBy {
-            expr: attr(expr, "expr")?,
-            by: attr(expr, "by")?,
-        },
+        "SortBy" => {
+            let (maintain_order, mut nulls_last, mut descending) =
+                attr::<(bool, Vec<bool>, Vec<bool>)>(expr, "sort_options")?;
+            let by: Vec<ExprId> = attr(expr, "by")?;
+            if maintain_order {
+                for flags in [&mut nulls_last, &mut descending] {
+                    if flags.len() == 1 {
+                        flags.resize(by.len(), flags[0]);
+                    }
+                }
+            }
+            ExprNode::SortBy {
+                expr: attr(expr, "expr")?,
+                by,
+                stable: maintain_order.then_some(StableSortOptions {
+                    descending,
+                    nulls_last,
+                }),
+            }
+        }
         "Filter" => ExprNode::Filter {
             input: attr(expr, "input")?,
             by: attr(expr, "by")?,
@@ -626,7 +643,7 @@ pub(super) fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut Exp
             visit(function);
             partition_by.iter_mut().chain(order_by).for_each(visit);
         }
-        SortBy { expr, by } => {
+        SortBy { expr, by, .. } => {
             visit(expr);
             by.iter_mut().for_each(visit);
         }
@@ -899,6 +916,7 @@ fn recover_builtin(
     scope: &[FieldSchema],
     nodes: &mut Vec<ExprNode>,
     depth: usize,
+    requires_list: bool,
 ) -> Option<ExprId> {
     if depth == 64 {
         return None;
@@ -946,7 +964,7 @@ fn recover_builtin(
             .map_or((receiver, ""), |(receiver, namespace)| {
                 (receiver, namespace)
             });
-        let expr = recover_builtin(receiver, scope, nodes, depth + 1)?;
+        let expr = recover_builtin(receiver, scope, nodes, depth + 1, namespace == "list")?;
 
         match (namespace, method, arguments) {
             ("", "cast" | "strict_cast", dtype) => ExprNode::Cast {
@@ -980,8 +998,14 @@ fn recover_builtin(
                 }
             }
             ("", "over", arguments) => {
-                // List evaluation requires a list receiver. Recover the window's
-                // partition and ordering from the display when the visitor omits it.
+                // The display omits mapping. A list operation on a windowed
+                // scalar column must use Join. Otherwise keep the effects of
+                // all possible mappings under the surrounding Inferred node.
+                let must_join = requires_list
+                    && matches!(&nodes[expr], ExprNode::Column(name) if scope.iter().any(|field| {
+                        field.name == *name && !field.dtype.starts_with("List(")
+                            && !matches!(field.dtype.as_str(), "Unknown" | "Object")
+                    }));
                 let (partitions, tail) = split_expressions(
                     arguments
                         .strip_prefix("partition_by: ")
@@ -990,7 +1014,7 @@ fn recover_builtin(
                 );
                 let partition_by = partitions
                     .into_iter()
-                    .map(|arg| recover_builtin(arg, scope, nodes, depth + 1))
+                    .map(|arg| recover_builtin(arg, scope, nodes, depth + 1, false))
                     .collect::<Option<_>>()?;
                 let order_by = if tail.is_empty() {
                     Vec::new()
@@ -1000,6 +1024,7 @@ fn recover_builtin(
                         scope,
                         nodes,
                         depth + 1,
+                        false,
                     )?]
                 };
                 ExprNode::Window {
@@ -1007,7 +1032,7 @@ fn recover_builtin(
                     partition_by,
                     order_by,
                     join_mapping: true,
-                    explode_mapping: false,
+                    explode_mapping: !must_join,
                     rolling: false,
                 }
             }
@@ -1039,7 +1064,7 @@ fn recover_builtin(
                         return None;
                     }
                     for arg in parts {
-                        args.push(recover_builtin(arg, scope, nodes, depth + 1)?);
+                        args.push(recover_builtin(arg, scope, nodes, depth + 1, false)?);
                     }
                 }
                 ExprNode::Function {

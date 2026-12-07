@@ -38,7 +38,8 @@ struct NodeLineage {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum OrderEpoch {
     FrameSort(NodeId),
-    ExprSort(NodeId, ExprId),
+    ExprSort(NodeId, ExprId, bool),
+    JoinRight(NodeId, Box<Self>),
     UnionArms(NodeId, Vec<usize>, Box<Self>),
 }
 
@@ -93,6 +94,19 @@ impl RowSources {
             Rc::make_mut(rows).add_ordering(sources.clone());
         }
         self.ordering = Provenance::merge([std::mem::take(&mut self.ordering), sources]);
+    }
+
+    fn sort_order(&mut self, order: &Provenance, keys: &[Self]) {
+        // A key from a different epoch selects different rows of this column.
+        let alignment = Self::paired_order(std::iter::once(&*self).chain(keys));
+        self.ordering = Provenance::merge(
+            [std::mem::take(&mut self.ordering), order.clone()]
+                .into_iter()
+                .chain(alignment),
+        );
+        for rows in self.column_rows.values_mut() {
+            Rc::make_mut(rows).sort_order(order, keys);
+        }
     }
 
     fn record_branch_order(&mut self, branch: (NodeId, Option<usize>)) {
@@ -780,6 +794,11 @@ impl Analyzer<'_> {
                 let mut expressions = self.expressions(id, &value);
                 let deps = expressions.named(by)?;
                 let key_rows = expressions.referenced_rows(by.iter().map(|key| key.expr))?;
+                let key_scopes = by
+                    .iter()
+                    .map(|key| expressions.alignment_scope(key.expr))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let key_scopes: Vec<_> = key_scopes.into_iter().flatten().collect();
                 let deps =
                     Provenance::merge(deps.into_iter().map(|(_, dep)| dep.into_list_value()));
                 value.add_dataset_lineage(deps.clone(), SortEffect, "sort");
@@ -791,11 +810,14 @@ impl Analyzer<'_> {
                     ),
                 )
                 .indirect(SortEffect, "sort");
+                // The new positions are reached by sorting the prior sequence.
+                let position_order =
+                    Provenance::merge([value.rows.ordering.clone(), order.clone()]);
                 value
                     .rows
                     .position_epochs
-                    .insert(OrderEpoch::FrameSort(id), order.clone());
-                value.rows.add_ordering(order);
+                    .insert(OrderEpoch::FrameSort(id), position_order);
+                value.rows.sort_order(&order, &key_scopes);
                 value
             }
             PlanNode::GroupBy {

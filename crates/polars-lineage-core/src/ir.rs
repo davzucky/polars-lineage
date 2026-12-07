@@ -54,7 +54,7 @@ pub struct JobSpec {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NamedExpr {
     pub output_name: String,
     pub expr: ExprId,
@@ -283,7 +283,7 @@ impl PlanNode {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum FunctionHeight {
     Elementwise,
     Preserving,
@@ -293,7 +293,13 @@ pub enum FunctionHeight {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct StableSortOptions {
+    pub descending: Vec<bool>,
+    pub nulls_last: Vec<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ExprNode {
     Column(String),
     Literal {
@@ -335,6 +341,7 @@ pub enum ExprNode {
         function: ExprId,
         partition_by: Vec<ExprId>,
         order_by: Vec<ExprId>,
+        // Both mapping flags are set when recovery cannot disambiguate the display.
         #[serde(default)]
         explode_mapping: bool,
         #[serde(default)]
@@ -365,6 +372,8 @@ pub enum ExprNode {
     SortBy {
         expr: ExprId,
         by: Vec<ExprId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stable: Option<StableSortOptions>,
     },
     TopKBy {
         expr: ExprId,

@@ -277,6 +277,7 @@ fn sort_sortby_gather_slice_and_explode_separate_values_from_controls() {
             ExprNode::SortBy {
                 expr: 0,
                 by: vec![1],
+                stable: None,
             },
             "sort by",
             Some(Sort),
@@ -558,6 +559,7 @@ fn ordered_distinct_window_height_depends_on_the_operand_multiset() {
             ExprNode::SortBy {
                 expr: 0,
                 by: vec![8],
+                stable: None,
             },
             false,
         ),
@@ -904,6 +906,7 @@ fn distinct_counts_use_sort_key_height_without_sort_key_values() {
                 ExprNode::SortBy {
                     expr: 0,
                     by: vec![key],
+                    stable: None,
                 },
                 ExprNode::Function {
                     name: "unique".into(),
@@ -1147,6 +1150,7 @@ fn invariant_reductions_strip_only_permutations_of_their_receiver() {
                 ExprNode::SortBy {
                     expr: 0,
                     by: vec![key],
+                    stable: None,
                 },
                 ExprNode::Cast {
                     expr: 4,
@@ -1272,6 +1276,7 @@ fn sorted_struct_and_materialized_column_keep_order_separate_from_values() {
             ExprNode::SortBy {
                 expr: 0,
                 by: vec![2],
+                stable: None,
             },
             ExprNode::Struct {
                 fields: vec![named("a", 3), named("b", 1)],
@@ -1305,6 +1310,78 @@ fn sorted_struct_and_materialized_column_keep_order_separate_from_values() {
                 .map(|dep| dep.field.as_str())
                 .collect::<Vec<_>>(),
             expected
+        );
+    }
+}
+
+#[test]
+fn stable_sort_by_shares_permutations_across_equivalent_expression_ids() {
+    use crate::ir::StableSortOptions;
+
+    let sort = |expr, key, stable| ExprNode::SortBy {
+        expr,
+        by: vec![key],
+        stable,
+    };
+    let add_one = |left| ExprNode::BinaryExpr {
+        left,
+        right: 4,
+        op: "Plus".into(),
+    };
+    let stable = StableSortOptions {
+        descending: vec![false],
+        nulls_last: vec![false],
+    };
+    let descending = StableSortOptions {
+        descending: vec![true],
+        ..stable.clone()
+    };
+    let mut graph = plan(
+        [
+            memory(0, &["x", "y", "k"]),
+            PlanNode::HStack {
+                input: 0,
+                exprs: vec![named("a", 6), named("b", 7)],
+                schema: schema(&["x", "y", "k", "a", "b"]),
+            },
+            PlanNode::Select {
+                input: 1,
+                exprs: vec![named("out", 11)],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("k"),
+            col("k"),
+            literal(),
+            add_one(2),
+            sort(0, 5, Some(stable.clone())),
+            sort(1, 12, Some(stable.clone())),
+            col("a"),
+            col("b"),
+            ExprNode::BinaryExpr {
+                left: 8,
+                right: 9,
+                op: "Multiply".into(),
+            },
+            ExprNode::Agg {
+                name: "sum".into(),
+                args: vec![10],
+            },
+            add_one(3),
+        ],
+    );
+    for (options, depends_on_key) in [
+        (Some(stable), false),
+        (Some(descending), true),
+        (None, true),
+    ] {
+        graph.exprs.insert(7, sort(1, 12, options));
+        assert_eq!(
+            refs(deps(&analyze(&graph).unwrap(), "out")).contains(&("dataframe_0", "k")),
+            depends_on_key,
         );
     }
 }

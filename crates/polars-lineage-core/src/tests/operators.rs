@@ -1768,6 +1768,7 @@ fn strict_concat_sorts_only_activate_key_rows_for_order_or_height() {
             ExprNode::SortBy {
                 expr: 1,
                 by: vec![2],
+                stable: None,
             },
             ExprNode::Function {
                 name: "unique".into(),
@@ -1782,6 +1783,7 @@ fn strict_concat_sorts_only_activate_key_rows_for_order_or_height() {
             ExprNode::SortBy {
                 expr: 1,
                 by: vec![11],
+                stable: None,
             },
             agg("n_unique", vec![12]),
             col("items"),
@@ -1792,6 +1794,7 @@ fn strict_concat_sorts_only_activate_key_rows_for_order_or_height() {
             ExprNode::SortBy {
                 expr: 1,
                 by: vec![15],
+                stable: None,
             },
             agg("approx_n_unique", vec![16]),
         ],
@@ -2142,6 +2145,7 @@ fn frame_sort_keys_affect_distinct_and_positional_pairing_but_not_list_length() 
             ExprNode::SortBy {
                 expr: 2,
                 by: vec![1],
+                stable: None,
             },
             agg("null_count", 12),
             agg("sum", 12),
@@ -2545,6 +2549,272 @@ fn position_epochs_survive_union_and_do_not_change_standalone_counts() {
             refs(deps(&analyze(&graph).unwrap(), "out")),
             expected,
             "input {input}, expr {expr}"
+        );
+    }
+}
+
+#[test]
+fn joins_and_successive_sorts_preserve_positional_alignment() {
+    let fields = ["x", "y", "k"];
+    let weighted = ["x", "y", "k", "w"];
+    let indexed = ["x", "y", "k", "i", "w"];
+    let sort = |input, name, expr, fields: &[&str]| PlanNode::Sort {
+        input,
+        by: vec![named(name, expr)],
+        schema: schema(fields),
+    };
+    let join =
+        |input_left, input_right, left_on, right_on, join_type, fields: &[&str]| PlanNode::Join {
+            input_left,
+            input_right,
+            left_on,
+            right_on,
+            join_type,
+            validation: JoinValidation::ManyToMany,
+            suffix: "_right".into(),
+            predicate: None,
+            coalesce: None,
+            schema: schema(fields),
+        };
+    let agg = |name: &str, arg| ExprNode::Agg {
+        name: name.into(),
+        args: vec![arg],
+    };
+    let mul = |left, right| ExprNode::BinaryExpr {
+        left,
+        right,
+        op: "Multiply".into(),
+    };
+    let mut graph = plan(
+        [
+            memory(0, &fields),
+            sort(0, "k", 2, &fields),
+            PlanNode::HStack {
+                input: 1,
+                exprs: vec![named("w", 3)],
+                schema: schema(&weighted),
+            },
+            PlanNode::MapFunction {
+                input: 2,
+                function: MapFunctionKind::RowIndex {
+                    name: "i".into(),
+                    offset: 0,
+                },
+                schema: schema(&indexed),
+            },
+            sort(3, "y", 1, &indexed),
+            memory(1, &["x", "w"]),
+            join(
+                2,
+                5,
+                vec![],
+                vec![],
+                JoinKind::Cross,
+                &["x", "y", "k", "w", "x_right", "w_right"],
+            ),
+            PlanNode::HStack {
+                input: 0,
+                exprs: vec![named("a", 10)],
+                schema: schema(&["x", "y", "k", "a"]),
+            },
+            join(
+                5,
+                7,
+                vec![],
+                vec![],
+                JoinKind::Cross,
+                &["x", "w", "x_right", "y", "k", "a"],
+            ),
+            join(5, 2, vec![], vec![], JoinKind::Semi, &["x", "w"]),
+            PlanNode::Select {
+                input: 4,
+                exprs: vec![],
+                schema: schema(&["out"]),
+            },
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("k"),
+            ExprNode::Literal {
+                value: "[1, 4]".into(),
+                dtype: "Int64".into(),
+                is_series: true,
+                non_null: true,
+            },
+            col("w"),
+            col("i"),
+            agg("first", 4),
+            agg("first", 5),
+            mul(0, 4),
+            agg("sum", 8),
+            ExprNode::SortBy {
+                expr: 0,
+                by: vec![2],
+                stable: None,
+            },
+            mul(12, 1),
+            col("a"),
+            agg("sum", 11),
+            ExprNode::Len,
+        ],
+    );
+    let select = |input, expr| PlanNode::Select {
+        input,
+        exprs: vec![named("out", expr)],
+        schema: schema(&["out"]),
+    };
+    for (input, expr, expected) in [
+        (4, 6, vec![("dataframe_0", "k"), ("dataframe_0", "y")]),
+        (
+            4,
+            7,
+            vec![
+                ("dataframe_0", "*"),
+                ("dataframe_0", "k"),
+                ("dataframe_0", "y"),
+            ],
+        ),
+        (
+            6,
+            9,
+            vec![
+                ("dataframe_0", "k"),
+                ("dataframe_0", "x"),
+                ("dataframe_1", "*"),
+            ],
+        ),
+        (
+            8,
+            13,
+            vec![
+                ("dataframe_0", "k"),
+                ("dataframe_0", "x"),
+                ("dataframe_0", "y"),
+                ("dataframe_1", "*"),
+            ],
+        ),
+    ] {
+        graph.nodes.insert(10, select(input, expr));
+        assert_eq!(refs(deps(&analyze(&graph).unwrap(), "out")), expected);
+    }
+    graph.nodes.insert(10, select(9, 14));
+    for kind in [JoinKind::Semi, JoinKind::Anti] {
+        for composite in [false, true] {
+            let mut on = vec![named("x", 0)];
+            if composite {
+                on.push(named("w", 4));
+            }
+            graph
+                .nodes
+                .insert(9, join(5, 2, on.clone(), on, kind.clone(), &["x", "w"]));
+            let out = analyze(&graph).unwrap();
+            let refs = refs(deps(&out, "out"));
+            assert!(refs.contains(&("dataframe_0", "x")));
+            assert_eq!(refs.contains(&("dataframe_0", "k")), composite);
+        }
+    }
+    graph.nodes.insert(
+        9,
+        PlanNode::MapFunction {
+            input: 4,
+            function: MapFunctionKind::RowIndex {
+                name: "j".into(),
+                offset: 0,
+            },
+            schema: schema(&["x", "y", "k", "i", "w", "j"]),
+        },
+    );
+    graph
+        .exprs
+        .extend([(15, col("j")), (16, mul(5, 15)), (17, agg("sum", 16))]);
+    graph.nodes.insert(10, select(9, 17));
+    assert_eq!(
+        refs(deps(&analyze(&graph).unwrap(), "out")),
+        [
+            ("dataframe_0", "*"),
+            ("dataframe_0", "k"),
+            ("dataframe_0", "y")
+        ],
+    );
+}
+
+#[test]
+fn nested_list_positions_and_window_order_use_their_sort_keys() {
+    let mut graph = plan(
+        [
+            memory(0, &["x", "g", "k"]),
+            memory(1, &["w", "s"]),
+            PlanNode::Sort {
+                input: 1,
+                by: vec![named("s", 4)],
+                schema: schema(&["w", "s"]),
+            },
+            PlanNode::HConcat {
+                inputs: vec![0, 2],
+                strict: true,
+                schema: schema(&["x", "g", "k", "w", "s"]),
+            },
+            PlanNode::HStack {
+                input: 0,
+                exprs: vec![named("items", 5)],
+                schema: schema(&["x", "g", "k", "items"]),
+            },
+            PlanNode::Select {
+                input: 4,
+                exprs: vec![],
+                schema: schema(&["out"]),
+            },
+        ],
+        {
+            let window = |function, order_by, join_mapping| ExprNode::Window {
+                function,
+                partition_by: vec![1],
+                order_by,
+                explode_mapping: false,
+                join_mapping,
+                rolling: false,
+            };
+            let list_func = |name, args| ExprNode::Function {
+                name: format!("ListFunction.{name}"),
+                args,
+                height: FunctionHeight::Elementwise,
+            };
+            [
+                col("x"),
+                col("g"),
+                col("k"),
+                col("w"),
+                col("s"),
+                window(0, vec![2], true),
+                col("items"),
+                window(6, vec![], true),
+                list_func("Get", vec![7]),
+                list_func("Get", vec![8]),
+                list_func("Length", vec![7]),
+                ExprNode::Sort { expr: 0 },
+                window(11, vec![3], false),
+                list_func("Length", vec![8]),
+            ]
+        },
+    );
+    for (input, expr, key, expected) in [
+        (4, 9, ("dataframe_0", "k"), true),
+        (4, 10, ("dataframe_0", "k"), false),
+        (4, 13, ("dataframe_0", "k"), false),
+        (3, 12, ("dataframe_1", "s"), true),
+    ] {
+        graph.nodes.insert(
+            5,
+            PlanNode::Select {
+                input,
+                exprs: vec![named("out", expr)],
+                schema: schema(&["out"]),
+            },
+        );
+        assert_eq!(
+            refs(deps(&analyze(&graph).unwrap(), "out")).contains(&key),
+            expected
         );
     }
 }
