@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::ir::{
-    ExprId, ExprNode, FunctionHeight, NamedExpr, NodeId, StableSortOptions, WindowOrderOptions,
+    ExprId, ExprNode, FieldSchema, FunctionHeight, NamedExpr, NodeId, StableSortOptions,
+    WindowOrderOptions,
 };
 use crate::model::TransformationSubtype::{Filter as FilterEffect, *};
 use crate::LineageError;
@@ -132,6 +133,12 @@ struct StablePermutation {
 }
 
 type CanonicalOrderKey = (usize, Option<SortScope>);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ExactDtype {
+    Integer,
+    Ordered,
+}
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum WindowBodyOrder {
@@ -789,10 +796,9 @@ impl<'a> Expressions<'a> {
                     is_series: false, ..
                 } => {}
                 ExprNode::Agg { name, args } => {
-                    let invariant = self
-                        .numeric_reduction_is_order_invariant(name, args)
-                        .unwrap_or_else(|| is_order_invariant_cardinality_or_boolean(name));
-                    if !invariant || !self.permutation_equivariant(args.iter().copied())? {
+                    if !self.is_order_invariant_reduction(name, args)
+                        || !self.permutation_equivariant(args.iter().copied())?
+                    {
                         return Ok(false);
                     }
                 }
@@ -812,54 +818,64 @@ impl<'a> Expressions<'a> {
         Ok(true)
     }
 
-    fn numeric_reduction_is_order_invariant(&self, name: &str, args: &[ExprId]) -> Option<bool> {
+    fn is_order_invariant_reduction(&self, name: &str, args: &[ExprId]) -> bool {
         match name {
-            "sum" | "product" | "min" | "max" | "nan_min" | "nan_max" | "median" | "quantile" => {
-                Some(args.first().is_some_and(|&arg| self.has_exact_dtype(arg)))
+            "sum" | "product" => args
+                .first()
+                .is_some_and(|&arg| self.has_exact_dtype(arg, 0, ExactDtype::Integer)),
+            "min" | "max" | "nan_min" | "nan_max" => args
+                .first()
+                .is_some_and(|&arg| self.has_exact_dtype(arg, 0, ExactDtype::Ordered)),
+            // Floating-point statistics can observe order even on integer inputs.
+            _ => {
+                is_order_invariant_cardinality_or_boolean(name)
+                    || matches!(
+                        name,
+                        "BitwiseFunction.And" | "BitwiseFunction.Or" | "BitwiseFunction.Xor"
+                    )
             }
-            // Even integer inputs can produce floating-point statistics.
-            "mean" | "std" | "var" => Some(false),
-            _ => None,
         }
     }
 
-    fn is_order_invariant_reduction(&self, name: &str, args: &[ExprId]) -> bool {
-        self.numeric_reduction_is_order_invariant(name, args)
-            .unwrap_or_else(|| {
-                is_order_invariant_cardinality_or_boolean(name)
-                    || matches!(name, "skew" | "kurtosis" | "entropy")
-            })
-    }
-
-    fn has_exact_dtype(&self, id: ExprId) -> bool {
+    fn has_exact_dtype(&self, id: ExprId, depth: usize, kind: ExactDtype) -> bool {
         use ExprNode::*;
 
-        let mut pending = vec![id];
+        let mut pending = vec![((id, self.nonempty_group), depth, kind)];
         let mut visited = BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
+        while let Some(((id, grouped), depth, kind)) = pending.pop() {
+            if !visited.insert(((id, grouped), depth, kind)) {
                 continue;
             }
+            let child = |id, depth, kind| ((id, grouped), depth, kind);
             match self.arena.get(&id) {
                 Some(Column(name)) => {
-                    if !self
-                        .schema
-                        .iter()
-                        .any(|field| field.name == *name && is_exact_dtype(&field.dtype))
-                    {
+                    if !self.schema.iter().any(|field| {
+                        field.name == *name && field_has_exact_dtype(field, depth, kind)
+                    }) {
                         return false;
                     }
                 }
-                Some(Cast { dtype, .. } | Literal { dtype, .. }) if is_exact_dtype(dtype) => {}
-                Some(Len) => {}
-                Some(Agg { name, .. }) if is_order_invariant_cardinality_or_boolean(name) => {}
+                Some(Cast { dtype, .. } | Literal { dtype, .. })
+                    if dtype_is_exact(dtype, depth, kind) => {}
+                Some(Len) if depth == 0 => {}
                 Some(
                     Alias { expr, .. }
+                    | Inferred { expr, .. }
                     | Sort { expr }
                     | SortBy { expr, .. }
                     | Filter { input: expr, .. },
-                ) => {
-                    pending.push(*expr);
+                ) => pending.push(child(*expr, depth, kind)),
+                Some(ConcatList { args, length_args })
+                    if depth > 0 || kind == ExactDtype::Ordered =>
+                {
+                    pending.extend(args.iter().map(|arg| {
+                        let depth =
+                            depth.saturating_sub(1) + usize::from(length_args.contains(arg));
+                        child(*arg, depth, kind)
+                    }));
+                }
+                Some(Struct { fields }) if depth == 0 && kind == ExactDtype::Ordered => {
+                    pending.extend(fields.iter().map(|field| child(field.expr, depth, kind)));
                 }
                 Some(StructField { expr, name }) => match self.unaliased(*expr) {
                     Ok(Struct { fields }) => {
@@ -867,13 +883,13 @@ impl<'a> Expressions<'a> {
                         else {
                             return false;
                         };
-                        pending.push(field.expr);
+                        pending.push(child(field.expr, depth, kind));
                     }
                     Ok(Column(column))
                         if self.schema.iter().any(|field| {
                             field.name == *column
                                 && field.children.iter().any(|field| {
-                                    field.name == *name && is_exact_dtype(&field.dtype)
+                                    field.name == *name && field_has_exact_dtype(field, depth, kind)
                                 })
                         }) => {}
                     _ => return false,
@@ -881,8 +897,28 @@ impl<'a> Expressions<'a> {
                 Some(Window {
                     function,
                     join_mapping: false,
+                    rolling,
                     ..
-                }) => pending.push(*function),
+                }) => pending.push(((*function, !rolling), depth, kind)),
+                Some(Window {
+                    function,
+                    join_mapping: true,
+                    explode_mapping: false,
+                    rolling,
+                    ..
+                }) => {
+                    let Some(height) = self.window_heights.get(&(id, grouped)) else {
+                        return false;
+                    };
+                    if height.is_fixed() && !height.has_series_literal {
+                        pending.push(((*function, !rolling), depth, kind));
+                    } else if depth > 0 || kind == ExactDtype::Ordered {
+                        pending.push(((*function, !rolling), depth.saturating_sub(1), kind));
+                    } else {
+                        return false;
+                    }
+                }
+                Some(BinaryExpr { op, .. }) if depth == 0 && is_comparison(op) => {}
                 Some(BinaryExpr { left, op, right })
                     if matches!(
                         op.strip_prefix("Operator.").unwrap_or(op),
@@ -896,33 +932,104 @@ impl<'a> Expressions<'a> {
                             | "Xor"
                     ) =>
                 {
-                    pending.extend([*left, *right])
+                    pending.extend([
+                        child(*left, depth, ExactDtype::Integer),
+                        child(*right, depth, ExactDtype::Integer),
+                    ]);
                 }
-                Some(Ternary { truthy, falsy, .. }) => pending.extend([*truthy, *falsy]),
-                Some(Function {
-                    name,
-                    args,
-                    height: FunctionHeight::Elementwise,
-                    ..
-                }) if matches!(
-                    name.as_str(),
-                    "negate" | "BooleanFunction.Not" | "abs" | "sign" | "fill_null" | "coalesce"
-                ) && !args.is_empty() =>
-                {
-                    pending.extend(args);
+                Some(Ternary { truthy, falsy, .. }) => {
+                    pending.extend([child(*truthy, depth, kind), child(*falsy, depth, kind)]);
                 }
-                Some(Agg { name, args })
-                    if matches!(
-                        name.as_str(),
-                        "sum" | "product" | "min" | "max" | "nan_min" | "nan_max"
-                    ) && args.len() == 1 =>
-                {
-                    pending.push(args[0]);
+                Some(Function { name, .. }) if depth == 0 && is_exact_function_output(name) => {}
+                Some(Function { name, args, .. }) if !args.is_empty() => {
+                    let next = match list_operation(name) {
+                        Some("Get" | "First" | "Last") => (args[0], depth + 1, kind),
+                        Some("Sum") if depth == 0 => (args[0], 1, ExactDtype::Integer),
+                        Some("Min" | "Max") => (args[0], depth + 1, kind),
+                        Some("Sort" | "Unique" | "Unique(stable)")
+                            if depth > 0 || kind == ExactDtype::Ordered =>
+                        {
+                            (args[0], depth, kind)
+                        }
+                        _ if list_preserves_element_order_dependency(name) => {
+                            (args[0], depth, kind)
+                        }
+                        _ if matches!(name.as_str(), "fill_null" | "coalesce") => {
+                            pending.extend(args.iter().map(|&arg| child(arg, depth, kind)));
+                            continue;
+                        }
+                        _ if matches!(
+                            name.as_str(),
+                            "negate" | "BooleanFunction.Not" | "abs" | "sign"
+                        ) =>
+                        {
+                            (args[0], depth, ExactDtype::Integer)
+                        }
+                        _ => return false,
+                    };
+                    pending.push(child(next.0, next.1, next.2));
+                }
+                Some(Agg { name, .. })
+                    if depth == 0
+                        && (is_order_invariant_cardinality_or_boolean(name)
+                            || matches!(
+                                name.as_str(),
+                                "arg_min" | "arg_max" | "index_of" | "BooleanFunction.IsSorted"
+                            )) => {}
+                Some(Agg { name, args }) if args.len() == 1 => {
+                    let next = match name.as_str() {
+                        "sum" | "product" if depth == 0 => (0, ExactDtype::Integer),
+                        "min" | "max" | "nan_min" | "nan_max" | "first" | "last"
+                        | "first_non_null" | "last_non_null" => (depth, kind),
+                        "implode" if depth > 0 || kind == ExactDtype::Ordered => {
+                            (depth.saturating_sub(1), kind)
+                        }
+                        _ => return false,
+                    };
+                    pending.push(child(args[0], next.0, next.1));
                 }
                 _ => return false,
             }
         }
         true
+    }
+
+    fn scalar_constants(&self, roots: &[ExprId]) -> Result<bool, LineageError> {
+        let mut pending = roots.to_vec();
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let expr = self.expression(id)?;
+            if !Self::is_elementwise(expr)
+                || matches!(
+                    expr,
+                    ExprNode::Column(_)
+                        | ExprNode::Literal {
+                            is_series: true,
+                            ..
+                        }
+                )
+            {
+                return Ok(false);
+            }
+            pending.extend(self.children(id)?);
+        }
+        Ok(true)
+    }
+
+    fn list_ignores_element_order(&self, name: &str, args: &[ExprId]) -> bool {
+        match list_operation(name) {
+            Some("Sum") => args
+                .first()
+                .is_some_and(|&arg| self.has_exact_dtype(arg, 1, ExactDtype::Integer)),
+            Some("Min" | "Max" | "Sort" | "Unique") => args
+                .first()
+                .is_some_and(|&arg| self.has_exact_dtype(arg, 1, ExactDtype::Ordered)),
+            Some("NUnique" | "CountMatches" | "Contains" | "Any" | "All" | "NullCount") => true,
+            _ => false,
+        }
     }
 
     fn window_body_has_known_permutation(&self, id: ExprId) -> Result<bool, LineageError> {
@@ -1146,19 +1253,7 @@ impl<'a> Expressions<'a> {
         Ok(match self.expression(id)? {
             ExprNode::Gather { .. } | ExprNode::Slice { .. } | ExprNode::MinMaxBy { .. } => true,
             ExprNode::Agg { name, args } => {
-                matches!(
-                    name.as_str(),
-                    "first"
-                        | "last"
-                        | "first_non_null"
-                        | "last_non_null"
-                        | "item"
-                        | "arg_min"
-                        | "arg_max"
-                        | "index_of"
-                        | "implode"
-                        | "BooleanFunction.IsSorted"
-                ) || self.numeric_reduction_is_order_invariant(name, args) == Some(false)
+                !self.is_order_invariant_reduction(name, args) && !self.scalar_constants(args)?
             }
             ExprNode::Function { name, height, .. } => {
                 (*height == FunctionHeight::Preserving
@@ -1606,19 +1701,18 @@ impl<'a> Expressions<'a> {
                 }
                 _ => {
                     let mut first = args.first().map(|&id| self.get(id)).unwrap_or_default();
+                    let operation = list_operation(name);
                     let list_order = if first.list_order.is_empty() {
                         Vec::new()
-                    } else if list_ignores_element_order(name)
-                        || name == "ListFunction.Unique(stable)"
+                    } else if self.list_ignores_element_order(name, args)
+                        || operation == Some("Unique(stable)")
                     {
                         // Comparison observes inner lists in order. The outer
                         // order affects stable unique's output sequence only.
                         let outer = first.list_order.remove(0);
-                        let outer = match name.as_str() {
-                            "ListFunction.Unique(stable)" => Some(outer),
-                            "ListFunction.Sort" | "ListFunction.Unique" => {
-                                Some(Rc::new(Provenance::default()))
-                            }
+                        let outer = match operation {
+                            Some("Unique(stable)") => Some(outer),
+                            Some("Sort" | "Unique") => Some(Rc::new(Provenance::default())),
                             _ => None,
                         };
                         let nested = outer.map_or_else(Vec::new, |outer| {
@@ -1630,10 +1724,7 @@ impl<'a> Expressions<'a> {
                         nested
                     } else if list_preserves_element_order_dependency(name) {
                         std::mem::take(&mut first.list_order)
-                    } else if matches!(
-                        name.as_str(),
-                        "ListFunction.Get" | "ListFunction.First" | "ListFunction.Last"
-                    ) {
+                    } else if matches!(operation, Some("Get" | "First" | "Last")) {
                         let outer = first.list_order.remove(0);
                         first.with_value_control(outer.as_ref().clone());
                         std::mem::take(&mut first.list_order)
@@ -1896,22 +1987,20 @@ impl<'a> Expressions<'a> {
                     && !body_uses_order
                     && height.preserves_input_height()
                     && self.window_body_has_known_permutation(*function)?;
-                let value_order_by = if *explode_mapping
+                let invariant_scalar = !rolling
+                    && !inferred_mapping
+                    && one_row_per_group
                     && !body_uses_order
-                    && (body_permutation
-                        || (one_row_per_group
-                            && !order_by.is_empty()
-                            && self.is_order_invariant_window_scalar(*function)?))
-                {
-                    // The window order only permutes the emitted values.
+                    && !order_by.is_empty()
+                    && self.is_order_invariant_window_scalar(*function)?;
+                let value_order_by = if body_permutation || invariant_scalar {
+                    // Explode tracks output permutation separately from the window value.
                     &[][..]
                 } else {
                     order_by.as_slice()
                 };
                 let ordered_values = !value_order_by.is_empty()
-                    && (produces_list
-                        || body_uses_order
-                        || (*explode_mapping && (one_row_per_group || !height.is_fixed())));
+                    && (body_uses_order || !one_row_per_group || *explode_mapping);
                 let ordering = self.window_order(value_order_by, ordered_values)?;
                 // Independently sorted keys can change window values for any mapping.
                 let alignment = self.paired_control(
@@ -2339,6 +2428,7 @@ fn is_order_invariant_cardinality_or_boolean(name: &str) -> bool {
             | "null_count"
             | "has_nulls"
             | "BooleanFunction.HasNulls"
+            | "BooleanFunction.IsEmpty"
             | "n_unique"
             | "approx_n_unique"
             | "any"
@@ -2348,8 +2438,92 @@ fn is_order_invariant_cardinality_or_boolean(name: &str) -> bool {
     )
 }
 
-fn is_exact_dtype(dtype: &str) -> bool {
+fn is_comparison(op: &str) -> bool {
     matches!(
+        op.strip_prefix("Operator.").unwrap_or(op),
+        "Eq" | "EqValidity" | "NotEq" | "NotEqValidity" | "Lt" | "LtEq" | "Gt" | "GtEq"
+    )
+}
+
+fn is_exact_function_output(name: &str) -> bool {
+    matches!(
+        name,
+        "BooleanFunction.IsNull"
+            | "BooleanFunction.IsNotNull"
+            | "BooleanFunction.IsNan"
+            | "BooleanFunction.IsNotNan"
+            | "BooleanFunction.IsFinite"
+            | "BooleanFunction.IsInfinite"
+            | "BooleanFunction.IsIn"
+            | "BooleanFunction.IsBetween"
+            | "BooleanFunction.IsUnique"
+            | "BooleanFunction.IsDuplicated"
+            | "BooleanFunction.IsFirstDistinct"
+            | "BooleanFunction.IsLastDistinct"
+    ) || matches!(
+        list_operation(name),
+        Some(
+            "Length"
+                | "NUnique"
+                | "CountMatches"
+                | "Contains"
+                | "Any"
+                | "All"
+                | "NullCount"
+                | "ArgMin"
+                | "ArgMax"
+        )
+    )
+}
+
+fn field_has_exact_dtype(field: &FieldSchema, depth: usize, kind: ExactDtype) -> bool {
+    if field.dtype == "Struct" && depth == 0 && kind == ExactDtype::Ordered {
+        return !field.children.is_empty()
+            && field
+                .children
+                .iter()
+                .all(|child| field_has_exact_dtype(child, 0, kind));
+    }
+    dtype_is_exact(&field.dtype, depth, kind)
+}
+
+fn dtype_is_exact(mut dtype: &str, mut depth: usize, kind: ExactDtype) -> bool {
+    loop {
+        let (inner, dimensions) = if let Some(inner) = dtype
+            .strip_prefix("List(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            (inner, 1)
+        } else if let Some(inner) = dtype
+            .strip_prefix("Array(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            if let Some((inner, shape)) = inner.rsplit_once(", shape=") {
+                (
+                    inner,
+                    shape
+                        .split(',')
+                        .filter(|part| part.bytes().any(|byte| byte.is_ascii_digit()))
+                        .count(),
+                )
+            } else if let Some((inner, _)) = inner.rsplit_once(", ") {
+                (inner, 1)
+            } else {
+                return false;
+            }
+        } else {
+            break;
+        };
+        if depth < dimensions && kind == ExactDtype::Integer {
+            return false;
+        }
+        depth = depth.saturating_sub(dimensions);
+        dtype = inner;
+    }
+    if depth != 0 {
+        return false;
+    }
+    if matches!(
         dtype,
         "Boolean"
             | "Int8"
@@ -2363,7 +2537,71 @@ fn is_exact_dtype(dtype: &str) -> bool {
             | "UInt64"
             | "UInt128"
             | "Null"
+    ) {
+        return true;
+    }
+    if kind == ExactDtype::Integer {
+        return false;
+    }
+    if let Some(fields) = dtype
+        .strip_prefix("Struct({")
+        .and_then(|s| s.strip_suffix("})"))
+    {
+        return struct_dtype_is_exact(fields);
+    }
+    matches!(
+        dtype.split('(').next().unwrap_or(dtype),
+        "String"
+            | "Binary"
+            | "Date"
+            | "Datetime"
+            | "Duration"
+            | "Time"
+            | "Categorical"
+            | "Enum"
+            | "Decimal"
     )
+}
+
+// Polars displays a nested struct as Struct({'name': Dtype, ...}).
+fn struct_dtype_is_exact(fields: &str) -> bool {
+    if fields.is_empty() {
+        return true;
+    }
+    let mut nesting = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut parts = fields.split(|ch| {
+        if let Some(delimiter) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == delimiter {
+                quote = None;
+            }
+        } else {
+            match ch {
+                '\'' | '"' => quote = Some(ch),
+                '(' | '[' | '{' => nesting += 1,
+                ')' | ']' | '}' => nesting = nesting.saturating_sub(1),
+                ',' | ':' if nesting == 0 => return true,
+                _ => {}
+            }
+        }
+        false
+    });
+    while let Some(name) = parts.next() {
+        let name = name.trim();
+        if !name.starts_with(['\'', '"'])
+            || !parts
+                .next()
+                .is_some_and(|dtype| dtype_is_exact(dtype.trim(), 0, ExactDtype::Ordered))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_masking(name: &str) -> bool {
@@ -2405,29 +2643,16 @@ fn reduction_can_return_null_on_empty(name: &str) -> bool {
     )
 }
 
-fn list_ignores_element_order(name: &str) -> bool {
-    matches!(
-        name,
-        "ListFunction.Sum"
-            | "ListFunction.Min"
-            | "ListFunction.Max"
-            | "ListFunction.Mean"
-            | "ListFunction.Median"
-            | "ListFunction.Std"
-            | "ListFunction.Var"
-            | "ListFunction.NUnique"
-            | "ListFunction.CountMatches"
-            | "ListFunction.Contains"
-            | "ListFunction.Any"
-            | "ListFunction.All"
-            | "ListFunction.NullCount"
-            | "ListFunction.Sort"
-            | "ListFunction.Unique"
-    )
+fn list_operation(name: &str) -> Option<&str> {
+    name.strip_prefix("ListFunction.")
+        .or_else(|| name.strip_prefix("ArrayFunction."))
 }
 
 fn list_preserves_element_order_dependency(name: &str) -> bool {
-    matches!(name, "ListFunction.Reverse" | "ListFunction.DropNulls")
+    matches!(
+        list_operation(name),
+        Some("Reverse" | "DropNulls" | "ToArray" | "ToList")
+    )
 }
 
 fn list_transform_preserves_outer_nulls(name: &str) -> bool {

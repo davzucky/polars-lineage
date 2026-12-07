@@ -1388,29 +1388,46 @@ fn union_of_transformed_origins_compares_raw_paths() {
 
 #[test]
 fn sink_target_keeps_literal_file_path_delimiters() {
-    let out = analyze(&plan(
-        [
-            PlanNode::Scan {
-                paths: vec!["/data/a b#c.ipc".into()],
-                scan_type: "ipc".into(),
-                schema: schema(&["x"]),
-                predicate: None,
-                row_index: None,
-                include_file_paths: None,
-            },
-            PlanNode::Sink {
-                input: 0,
-                target_uri: Some("file:///data/report%20final#v1?part".into()),
-                format: Some("parquet".into()),
-                schema: schema(&["x"]),
-            },
-        ],
-        [],
-    ))
-    .unwrap();
-    assert_eq!(refs(deps(&out, "x")), [("/data/a b#c.ipc", "x")]);
-    assert_eq!(out.output.id.namespace, "file");
-    assert_eq!(out.output.id.name, "/data/report%20final#v1?part");
+    let targets = [
+        (
+            "file:///data/report%20final#v1?part",
+            "/data/report%20final#v1?part",
+        ),
+        (
+            "file://localhost/data/report%20final#v1?part",
+            "/data/report%20final#v1?part",
+        ),
+        #[cfg(windows)]
+        (
+            "file:///C:/data/report%20final#v1",
+            r"C:\data\report%20final#v1",
+        ),
+    ];
+    for (uri, name) in targets {
+        let out = analyze(&plan(
+            [
+                PlanNode::Scan {
+                    paths: vec!["/data/a b#c.ipc".into()],
+                    scan_type: "ipc".into(),
+                    schema: schema(&["x"]),
+                    predicate: None,
+                    row_index: None,
+                    include_file_paths: None,
+                },
+                PlanNode::Sink {
+                    input: 0,
+                    target_uri: Some(uri.into()),
+                    format: Some("parquet".into()),
+                    schema: schema(&["x"]),
+                },
+            ],
+            [],
+        ))
+        .unwrap();
+        assert_eq!(refs(deps(&out, "x")), [("/data/a b#c.ipc", "x")]);
+        assert_eq!(out.output.id.namespace, "file");
+        assert_eq!(out.output.id.name, name);
+    }
 }
 
 #[test]

@@ -235,7 +235,7 @@ fn window_retains_aggregation_and_attaches_controls_to_its_field() {
     assert!(out.dataset_lineage.is_empty());
     assert!(has(&deps[0], Direct, Aggregation));
     assert!(has(&deps[1], Indirect, Window));
-    assert!(has(&deps[2], Indirect, Window));
+    assert_eq!(deps.len(), 2);
     assert!(!has(&deps[1], Direct, Transformation));
 }
 
@@ -1217,7 +1217,7 @@ fn invariant_reductions_strip_only_permutations_of_their_receiver() {
             assert!(fields.contains(&("dataframe_0", "a")), "{fields:?}");
             assert_eq!(
                 fields.contains(&("dataframe_0", "b")),
-                matches!(operand, 5 | 7),
+                name == "quantile" || matches!(operand, 5 | 7),
                 "{fields:?}"
             );
             assert_eq!(
@@ -1514,13 +1514,15 @@ fn nested_list_comparisons_observe_only_inner_order() {
         args,
         height: FunctionHeight::Elementwise,
     };
+    let mut projected_schema = schema(&["x", "g", "k", "w"]);
+    projected_schema[3].dtype = "List(Int64)".into();
     let result = analyze(&plan(
         [
             memory(0, &["x", "g", "k"]),
             PlanNode::HStack {
                 input: 0,
                 exprs: vec![named("w", 3)],
-                schema: schema(&["x", "g", "k", "w"]),
+                schema: projected_schema,
             },
             PlanNode::Select {
                 input: 1,
@@ -2749,7 +2751,7 @@ fn downstream_window_sum_observes_float_order() {
 }
 
 #[test]
-fn float_window_sum_observes_sorted_key_permutation() {
+fn scalar_windows_observe_sorted_key_permutation_only_when_needed() {
     for (explode_mapping, join_mapping) in [(false, false), (false, true), (true, false)] {
         for projected in [false, true] {
             let mut source = memory(0, &["x", "g", "w", "s"]);
@@ -2759,7 +2761,7 @@ fn float_window_sum_observes_sorted_key_permutation() {
             fields[0].dtype = "Float64".into();
             let mut projected_schema = fields.clone();
             projected_schema.extend(schema(&["key"]));
-            let graph = plan(
+            let mut graph = plan(
                 [
                     source,
                     PlanNode::HStack {
@@ -2808,17 +2810,49 @@ fn float_window_sum_observes_sorted_key_permutation() {
                     },
                 ],
             );
-            let result = analyze(&graph).unwrap();
-            assert_eq!(
-                refs(deps(&result, "out")),
-                [
-                    ("dataframe_0", "g"),
-                    ("dataframe_0", "s"),
-                    ("dataframe_0", "w"),
-                    ("dataframe_0", "x")
-                ],
-                "explode={explode_mapping}, join={join_mapping}, projected={projected}",
-            );
+            for (dtype, name, observes_order) in [
+                ("Float64", "sum", true),
+                ("Int64", "mean", true),
+                ("Int64", "first", true),
+                ("Int64", "sum", false),
+                ("Int64", "count", false),
+                ("String", "min", false),
+            ] {
+                let PlanNode::DataFrameScan { schema: fields, .. } =
+                    graph.nodes.get_mut(&0).unwrap()
+                else {
+                    unreachable!()
+                };
+                fields[0].dtype = dtype.into();
+                let source_fields = fields.clone();
+                let PlanNode::HStack { schema: fields, .. } = graph.nodes.get_mut(&1).unwrap()
+                else {
+                    unreachable!()
+                };
+                fields[..source_fields.len()].clone_from_slice(&source_fields);
+                let ExprNode::Agg {
+                    name: reduction, ..
+                } = graph.exprs.get_mut(&6).unwrap()
+                else {
+                    unreachable!()
+                };
+                *reduction = name.into();
+                let result = analyze(&graph).unwrap();
+                let mut expected = Vec::new();
+                if name == "count" {
+                    expected.push(("dataframe_0", "*"));
+                }
+                expected.push(("dataframe_0", "g"));
+                if observes_order {
+                    expected.extend([("dataframe_0", "s"), ("dataframe_0", "w")]);
+                }
+                expected.push(("dataframe_0", "x"));
+                assert_eq!(
+                    refs(deps(&result, "out")),
+                    expected,
+                    "{dtype} {name}, explode={explode_mapping}, join={join_mapping}, projected={projected}",
+                );
+            }
         }
     }
 }
@@ -2877,7 +2911,17 @@ fn window_reductions_observe_operand_dtype() {
             ("sum", 5, "Int64", false),
             ("sum", 6, "Int64", true),
             ("sum", 7, "Int64", true),
+            ("sum", 10, "Float64", false),
+            ("min", 0, "String", false),
+            ("max", 0, "Date", false),
+            ("min", 0, "Unknown", true),
+            ("skew", 0, "Float64", true),
+            ("kurtosis", 0, "Float64", true),
+            ("entropy", 0, "Float64", true),
+            ("median", 0, "Int64", true),
+            ("quantile", 0, "Int64", true),
         ]);
+    graph.exprs.insert(10, binary("Operator.Gt", 3));
     for (name, arg, dtype, observes_order) in cases {
         let PlanNode::DataFrameScan { schema, .. } = graph.nodes.get_mut(&0).unwrap() else {
             unreachable!()
@@ -2901,4 +2945,123 @@ fn window_reductions_observe_operand_dtype() {
             "{name}, {dtype}, arg={arg}"
         );
     }
+}
+
+#[test]
+fn joined_window_list_reductions_observe_only_relevant_element_order() {
+    for projected in [false, true] {
+        for (dtype, name, observes_order) in [
+            ("Float64", "Sum", true),
+            ("Unknown", "Sum", true),
+            ("Int64", "Sum", false),
+            ("Int64", "Mean", true),
+            ("Float64", "Min", true),
+            ("String", "Max", false),
+            ("List(Struct({'x': Int64}))", "Min", false),
+            ("List(Struct({'x': Float64}))", "Min", true),
+            ("Float64", "NUnique", false),
+            ("Int64", "ArgMin", true),
+        ] {
+            let mut source = memory(0, &["x", "g", "w"]);
+            let PlanNode::DataFrameScan { schema: fields, .. } = &mut source else {
+                unreachable!()
+            };
+            fields[0].dtype = dtype.into();
+            let mut lists = schema(&["items"]);
+            lists[0].dtype = format!("List({dtype})");
+            let graph = plan(
+                [
+                    source,
+                    PlanNode::Select {
+                        input: 0,
+                        exprs: vec![named("items", 3)],
+                        schema: lists,
+                    },
+                    PlanNode::Select {
+                        input: usize::from(projected),
+                        exprs: vec![named("out", 5)],
+                        schema: schema(&["out"]),
+                    },
+                ],
+                [
+                    col("x"),
+                    col("g"),
+                    col("w"),
+                    ExprNode::Window {
+                        function: 0,
+                        partition_by: vec![1],
+                        order_by: vec![2],
+                        order_options: Some(WindowOrderOptions::default()),
+                        explode_mapping: false,
+                        join_mapping: true,
+                        rolling: false,
+                    },
+                    col("items"),
+                    ExprNode::Function {
+                        name: format!("ListFunction.{name}"),
+                        args: vec![if projected { 4 } else { 3 }],
+                        height: FunctionHeight::Elementwise,
+                        options: None,
+                    },
+                ],
+            );
+            let result = analyze(&graph).unwrap();
+            let mut expected = vec![("dataframe_0", "*"), ("dataframe_0", "g")];
+            if observes_order {
+                expected.push(("dataframe_0", "w"));
+            }
+            expected.push(("dataframe_0", "x"));
+            assert_eq!(
+                refs(deps(&result, "out")),
+                expected,
+                "{projected} {dtype} {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn float_literal_reductions_do_not_observe_frame_sort() {
+    let sum = |arg| ExprNode::Agg {
+        name: "sum".into(),
+        args: vec![arg],
+    };
+    let graph = plan(
+        [
+            memory(0, &["x", "w"]),
+            PlanNode::Sort {
+                input: 0,
+                by: vec![named("w", 0)],
+                schema: schema(&["x", "w"]),
+            },
+            PlanNode::Select {
+                input: 1,
+                exprs: vec![named("constant", 3), named("dependent", 5)],
+                schema: schema(&["constant", "dependent"]),
+            },
+        ],
+        [
+            col("w"),
+            col("x"),
+            ExprNode::Literal {
+                value: "1.5".into(),
+                dtype: "Float64".into(),
+                is_series: false,
+                non_null: true,
+            },
+            sum(2),
+            ExprNode::BinaryExpr {
+                left: 1,
+                op: "Operator.Plus".into(),
+                right: 2,
+            },
+            sum(4),
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    assert!(deps(&result, "constant").is_empty());
+    assert_eq!(
+        refs(deps(&result, "dependent")),
+        [("dataframe_0", "w"), ("dataframe_0", "x")]
+    );
 }

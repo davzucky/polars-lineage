@@ -337,9 +337,14 @@ impl<'py> Walker<'_, 'py> {
             "cum_reduce" => &[".cum_reduce("],
             "row_encode" => &[".row_encode("],
             // Polars reports "list.eval" for both list and array evaluation.
-            "list.eval" | "arr.eval" | "array.eval" => {
-                &[".list.eval(", ".list.agg(", ".array.eval(", ".arr.eval("]
-            }
+            "list.eval" | "arr.eval" | "array.eval" => &[
+                ".list.eval(",
+                ".list.agg(",
+                ".array.eval(",
+                ".arr.eval(",
+                ".array.agg(",
+                ".arr.agg(",
+            ],
             _ => &[],
         };
         let plan = self.explain_plan.as_deref().unwrap_or_default();
@@ -389,7 +394,9 @@ impl<'py> Walker<'_, 'py> {
             }
             let description = match marker {
                 Some(".list.eval(" | ".list.agg(") => "opaque_udf:list.eval",
-                Some(".arr.eval(" | ".array.eval(") => "opaque_udf:arr.eval",
+                Some(".arr.eval(" | ".array.eval(" | ".arr.agg(" | ".array.agg(") => {
+                    "opaque_udf:arr.eval"
+                }
                 _ if error == "anonymousfunction" => "opaque_udf:python expression",
                 _ => error,
             };
@@ -1268,6 +1275,8 @@ fn opaque_operands<'a>(expr: &str, markers: &'a [&'a str]) -> Vec<Operand<'a>> {
                     | ".list.agg("
                     | ".array.eval("
                     | ".arr.eval("
+                    | ".array.agg("
+                    | ".arr.agg("
             );
             (
                 Some(marker),
@@ -1454,28 +1463,29 @@ fn recover_builtin(
                     rolling: false,
                 }
             }
-            ("list", "eval" | "agg", arg) if named_columns(arg).is_empty() => {
-                let name = match arg {
-                    "element().unique()" => "ListFunction.Unique",
-                    "element().unique_stable()" => "ListFunction.Unique(stable)",
-                    "element().reverse()" => "ListFunction.Reverse",
-                    "element().n_unique()" => "ListFunction.NUnique",
-                    "element().null_count()" => "ListFunction.NullCount",
-                    _ => "ListFunction.Eval",
+            ("list" | "arr" | "array", "eval" | "agg", arg) if named_columns(arg).is_empty() => {
+                let operation = match arg {
+                    "element().unique()" => "Unique",
+                    "element().unique_stable()" => "Unique(stable)",
+                    "element().reverse()" => "Reverse",
+                    "element().n_unique()" => "NUnique",
+                    "element().null_count()" => "NullCount",
+                    "element().any_ignore_nulls()" => "Any",
+                    "element().all_ignore_nulls()" => "All",
+                    _ => "Eval",
+                };
+                let prefix = if namespace == "list" {
+                    "ListFunction"
+                } else {
+                    "ArrayFunction"
                 };
                 ExprNode::Function {
                     options: None,
-                    name: name.into(),
+                    name: format!("{prefix}.{operation}"),
                     args: vec![expr],
                     height: FunctionHeight::Elementwise,
                 }
             }
-            ("arr" | "array", "eval", "element().reverse()") => ExprNode::Function {
-                options: None,
-                name: "ArrayFunction.Reverse".into(),
-                args: vec![expr],
-                height: FunctionHeight::Elementwise,
-            },
             ("bin" | "cat", _, arguments) => {
                 let mut args = vec![expr];
                 if !arguments.is_empty() {

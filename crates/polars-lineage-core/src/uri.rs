@@ -1,5 +1,6 @@
 //! Dataset naming conventions from <https://openlineage.io/docs/spec/naming/>.
 
+use percent_encoding::percent_decode_str;
 use url::Url;
 
 use crate::model::DatasetId;
@@ -92,7 +93,14 @@ fn from_url(url: &Url, raw: &str) -> (String, String) {
                 .to_file_path()
                 .ok()
                 .and_then(|path| path.into_os_string().into_string().ok())
-                .unwrap_or_else(|| url.path().to_owned());
+                .unwrap_or_else(|| {
+                    // Drive-less POSIX dataset names are valid on Windows too.
+                    percent_decode_str(url.path())
+                        .decode_utf8()
+                        .ok()
+                        .filter(|path| !path.contains('\0'))
+                        .map_or_else(|| url.path().to_owned(), |path| path.into_owned())
+                });
             ("file".into(), path)
         }
         "s3" | "gs" => (namespace, object_key()),

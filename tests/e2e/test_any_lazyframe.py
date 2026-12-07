@@ -171,10 +171,25 @@ def test_untagged_dataframe(event_for):
             ("snowflake://warehouse", "sales.raw.orders"),
         ),
         ("file:///tmp/a%20b.parquet", None, ("file", "/tmp/a b.parquet")),
+        (
+            "file:///data/report%2520final%23v1%3Fpart?token=demo#section",
+            None,
+            ("file", "/data/report%20final#v1?part"),
+        ),
         ("relative/orders.csv", None, ("file", "relative/orders.csv")),
         ("s3://raw/orders", "warehouse", ("warehouse", "orders")),
     ],
-    ids=["logical", "s3", "gs", "postgres", "snowflake", "file-uri", "local-path", "override"],
+    ids=[
+        "logical",
+        "s3",
+        "gs",
+        "postgres",
+        "snowflake",
+        "file-uri",
+        "file-uri-delimiters",
+        "local-path",
+        "override",
+    ],
 )
 @pytest.mark.parametrize("fluent", [True, False], ids=["fluent", "in-place"])
 def test_source_tags_and_dataset_uris(event_for, uri, namespace, expected, fluent):
@@ -632,8 +647,10 @@ def test_window_partition_and_order(event_for):
     assert_lineage(
         event_for(query),
         {
-            "total": {dep("sales", "value", "AGGREGATION")}
-            | {effect("sales", column, "WINDOW") for column in ["group", "day", "time"]},
+            "total": {
+                dep("sales", "value", "AGGREGATION"),
+                effect("sales", "group", "WINDOW"),
+            },
             "previous": {
                 dep("sales", "value", "TRANSFORMATION"),
                 effect("sales", "group", "WINDOW"),
