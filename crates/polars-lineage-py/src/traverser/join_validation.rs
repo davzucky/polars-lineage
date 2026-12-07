@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PySet, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PySet, PyString, PyTuple};
 
 use super::{
     attr,
@@ -103,10 +103,14 @@ impl Walker<'_, '_> {
                             if bytes > SCAN_BYTE_BUDGET
                                 || !charge_enum_dictionaries(
                                     df.call_method0("dtypes")?.extract::<Vec<_>>()?,
-                                    &enums,
+                                    Some(&enums),
                                     &mut bytes,
                                 )?
-                                || (height != 0 && !charge_nested_columns(&df, &mut bytes)?)
+                                || (height != 0
+                                    && !charge_nested_columns(
+                                        df.call_method0("get_columns")?.extract()?,
+                                        &mut bytes,
+                                    )?)
                             {
                                 return Ok(false);
                             }
@@ -124,7 +128,7 @@ impl Walker<'_, '_> {
                                 if let Ok(schema) = schema.cast::<PyDict>() {
                                     if !charge_enum_dictionaries(
                                         schema.iter().map(|(_, dtype)| dtype),
-                                        &enums,
+                                        Some(&enums),
                                         &mut bytes,
                                     )? {
                                         return Ok(false);
@@ -144,7 +148,7 @@ impl Walker<'_, '_> {
                     let schema = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
                     if !charge_enum_dictionaries(
                         schema.iter().map(|(_, dtype)| dtype),
-                        &enums,
+                        Some(&enums),
                         &mut bytes,
                     )? {
                         return Ok(false);
@@ -152,22 +156,17 @@ impl Walker<'_, '_> {
                 }
                 Err(_) => {}
             }
-            if let (Ok(node), [left, right]) = (node, inputs) {
+            if let Ok(node) = node {
                 if kind(node)? == "Join" {
                     let predicate = node.getattr("predicate")?;
                     if !predicate.is_none()
-                        && !self.charge_exprs(
-                            vec![attr(&predicate, "node")?],
-                            &enums,
-                            &mut bytes,
-                        )?
+                        && !self.charge_exprs(vec![attr(&predicate, "node")?], None, &mut bytes)?
                     {
                         return Ok(false);
                     }
-                    for (side, input) in [("left_on", left), ("right_on", right)] {
+                    for side in ["left_on", "right_on"] {
                         let roots = expression_roots(&node.getattr(side)?)?;
-                        self.nt.call_method1("set_node", (input,))?;
-                        if !self.charge_exprs(roots, &enums, &mut bytes)? {
+                        if !self.charge_exprs(roots, None, &mut bytes)? {
                             return Ok(false);
                         }
                     }
@@ -175,40 +174,61 @@ impl Walker<'_, '_> {
                 }
             }
             let roots = expression_roots(&self.nt.call_method0("get_exprs")?)?;
-            if let [input] = inputs {
-                // Dtypes are resolved against the schema of the expression's input.
-                self.nt.call_method1("set_node", (input,))?;
-            }
-            self.charge_exprs(roots, &enums, &mut bytes)
+            let overwrite_schema = if let (Ok(node), [input]) = (node, inputs) {
+                if kind(node)? == "HStack" {
+                    self.nt.call_method1("set_node", (input,))?;
+                    Some(self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            self.charge_exprs(roots, overwrite_schema.as_ref(), &mut bytes)
         })
     }
 
     fn charge_exprs(
         &self,
-        mut pending: Vec<ExprId>,
-        enums: &Bound<'_, PySet>,
+        roots: Vec<ExprId>,
+        overwrite_schema: Option<&Bound<'_, PyDict>>,
         bytes: &mut usize,
     ) -> PyResult<bool> {
-        let mut visited = BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
-                continue;
+        let mut pending: Vec<_> = roots.into_iter().map(|id| (id, true)).collect();
+        while let Some((id, is_root)) = pending.pop() {
+            // Count shared expressions per occurrence, even without a payload.
+            *bytes = bytes.saturating_add(1);
+            if *bytes > SCAN_BYTE_BUDGET {
+                return Ok(false);
             }
             let Ok(expr) = self.nt.call_method1("view_expression", (id,)) else {
                 // An opaque expression can hide a nested cast or literal.
                 return Ok(false);
             };
-            if let Ok(dtype) = self.nt.call_method1("get_dtype", (id,)) {
-                // The IR can simplify a redundant Enum cast to a column.
-                if !charge_enum_dictionaries([dtype], enums, bytes)? {
-                    return Ok(false);
-                }
-            }
             match kind(&expr)?.as_str() {
-                "Cast" | "Literal" => {
-                    if !charge_enum_dictionaries([expr.getattr("dtype")?], enums, bytes)? {
+                "Column" if is_root => {
+                    // A redundant with_columns(col.cast(same_enum)) is a bare
+                    // overwrite in the IR. Ordinary Select columns carry no dtype in DSL.
+                    if let Some(schema) = overwrite_schema {
+                        if let Some(dtype) = schema.get_item(expr.getattr("name")?)? {
+                            if !charge_enum_dictionaries([dtype], None, bytes)? {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                "Cast" => {
+                    if !charge_enum_dictionaries([expr.getattr("dtype")?], None, bytes)? {
                         return Ok(false);
                     }
+                }
+                "Literal" => {
+                    if !charge_enum_dictionaries([expr.getattr("dtype")?], None, bytes)?
+                        || !charge_literal(expr.getattr("value")?, bytes)?
+                    {
+                        return Ok(false);
+                    }
+                    continue;
                 }
                 "Function" => {
                     let mut data = vec![expr.getattr("function_data")?];
@@ -218,7 +238,7 @@ impl Walker<'_, '_> {
                                 data.push(child?);
                             }
                         } else if item.hasattr("base_type")?
-                            && !charge_enum_dictionaries([item], enums, bytes)?
+                            && !charge_enum_dictionaries([item], None, bytes)?
                         {
                             return Ok(false);
                         }
@@ -229,7 +249,7 @@ impl Walker<'_, '_> {
             let Some(mut typed) = read_expr(&expr)? else {
                 return Ok(false);
             };
-            visit_children(&mut typed, |child| pending.push(*child));
+            visit_children(&mut typed, |child| pending.push((*child, false)));
         }
         Ok(true)
     }
@@ -241,7 +261,7 @@ fn expression_roots(exprs: &Object<'_>) -> PyResult<Vec<ExprId>> {
 
 fn charge_enum_dictionaries<'py>(
     dtypes: impl IntoIterator<Item = Object<'py>>,
-    enums: &Bound<'_, PySet>,
+    enums: Option<&Bound<'_, PySet>>,
     bytes: &mut usize,
 ) -> PyResult<bool> {
     let mut dtypes: Vec<_> = dtypes.into_iter().collect();
@@ -256,12 +276,15 @@ fn charge_enum_dictionaries<'py>(
                 if size > SCAN_BYTE_BUDGET {
                     return Ok(false);
                 }
-                if !enums.contains(&dtype)? {
-                    enums.add(&dtype)?;
-                    *bytes = bytes.saturating_add(size);
-                    if *bytes > SCAN_BYTE_BUDGET {
-                        return Ok(false);
+                if let Some(seen) = enums {
+                    if seen.contains(&dtype)? {
+                        continue;
                     }
+                    seen.add(&dtype)?;
+                }
+                *bytes = bytes.saturating_add(size);
+                if *bytes > SCAN_BYTE_BUDGET {
+                    return Ok(false);
                 }
             }
             "List" | "Array" => dtypes.push(dtype.getattr("inner")?),
@@ -276,9 +299,54 @@ fn charge_enum_dictionaries<'py>(
     Ok(true)
 }
 
-fn charge_nested_columns(df: &Object<'_>, bytes: &mut usize) -> PyResult<bool> {
-    let polars = df.py().import("polars")?;
-    let mut columns: Vec<Object<'_>> = df.call_method0("get_columns")?.extract()?;
+fn charge_literal(value: Object<'_>, bytes: &mut usize) -> PyResult<bool> {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        let size = if let Ok(value) = value.cast::<PyString>() {
+            value.to_str()?.len()
+        } else if let Ok(value) = value.cast::<PyBytes>() {
+            value.as_bytes().len()
+        } else if let value_kind @ ("PySeries" | "Series") = kind(&value)?.as_str() {
+            let column = if value_kind == "PySeries" {
+                value
+            } else {
+                value.getattr("_s")?
+            };
+            let size: usize = column.call_method0("estimated_size")?.extract()?;
+            let len: usize = column.call_method0("len")?.extract()?;
+            *bytes = bytes.saturating_add(size.max(len.saturating_mul(16)));
+            if *bytes > SCAN_BYTE_BUDGET || !charge_nested_columns(vec![column], bytes)? {
+                return Ok(false);
+            }
+            continue;
+        } else if let Ok(items) = value.cast::<PyList>() {
+            let size = items.len().saturating_mul(16);
+            if bytes.saturating_add(size) <= SCAN_BYTE_BUDGET {
+                pending.extend(items.iter());
+            }
+            size
+        } else if let Ok(fields) = value.cast::<PyDict>() {
+            let size = fields.len().saturating_mul(16);
+            if bytes.saturating_add(size) <= SCAN_BYTE_BUDGET {
+                pending.extend(fields.iter().map(|(_, value)| value));
+            }
+            size
+        } else {
+            0
+        };
+        *bytes = bytes.saturating_add(size);
+        if *bytes > SCAN_BYTE_BUDGET {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn charge_nested_columns(mut columns: Vec<Object<'_>>, bytes: &mut usize) -> PyResult<bool> {
+    let Some(first) = columns.first() else {
+        return Ok(true);
+    };
+    let polars = first.py().import("polars")?;
     while let Some(column) = columns.pop() {
         let height: usize = column.call_method0("len")?.extract()?;
         if height == 0 {

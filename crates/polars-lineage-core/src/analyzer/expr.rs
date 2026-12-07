@@ -28,6 +28,10 @@ impl ProjectionHeight {
             && self.effects.multiplicity.is_empty()
     }
 
+    fn ignores_input_multiplicity(&self) -> bool {
+        !self.inherits_input && !self.may_drop_rows && self.effects.multiplicity.is_empty()
+    }
+
     pub fn rows(&self, input: &RowSources) -> RowSources {
         let mut rows = if self.inherits_input {
             input.clone()
@@ -141,15 +145,16 @@ impl<'a> Expressions<'a> {
                             "window partition",
                         ));
                         let inner = &self.window_heights[&id];
-                        if inner.is_fixed() {
-                            // Duplicates within a group do not change its result length.
-                            // The partition expressions below were evaluated against the
-                            // full input, so they can still depend on those duplicates.
+                        if inner.ignores_input_multiplicity() {
+                            // Scalar and distinct results need the groups and their
+                            // values, even when duplicates do not change their length.
                             height.inherits_presence = true;
                         } else {
                             height.inherits_input = true;
-                            presence.push(inner.effects.all());
-                            value_controls.push(inner.value_controls.clone());
+                        }
+                        presence.push(inner.effects.all());
+                        value_controls.push(inner.value_controls.clone());
+                        if !inner.is_fixed() {
                             presence.push(self.many(order_by).indirect(
                                 crate::model::TransformationSubtype::Window,
                                 "window ordering",
@@ -336,7 +341,11 @@ impl<'a> Expressions<'a> {
         description: &str,
         control: Provenance,
     ) -> Provenance {
-        self.get(expr)
+        let mut value = self.get(expr);
+        if subtype == Aggregation || description == "gather" {
+            value.outer_non_null = false;
+        }
+        value
             .with_value_nullability()
             .transform_values(subtype, description)
             .with_control(&control)
@@ -418,13 +427,20 @@ impl<'a> Expressions<'a> {
         let expr = &self.arena[&id];
         let result = match expr {
             ExprNode::Column(name) => column(self.columns, self.node, name)?.clone(),
-            ExprNode::Literal { dtype, .. } => Provenance::default()
-                .with_list_length(is_list_dtype(dtype).then(Provenance::default)),
+            ExprNode::Literal {
+                dtype, non_null, ..
+            } => {
+                let mut value = Provenance::default()
+                    .with_list_length(is_list_dtype(dtype).then(Provenance::default));
+                value.outer_non_null = *non_null;
+                value
+            }
             ExprNode::Len => self.row_sources.all(),
             ExprNode::Alias { expr, .. } => return Ok(Rc::clone(&self.memo[expr])),
             ExprNode::Inferred { expr } => {
                 let mut inferred = self.get(*expr);
                 inferred.inferred = true;
+                inferred.outer_non_null = false;
                 inferred
             }
             ExprNode::BinaryExpr { left, op, right } => {
@@ -440,7 +456,8 @@ impl<'a> Expressions<'a> {
                 values.direct(Transformation, op, false)
             }
             ExprNode::Cast { expr, dtype } => {
-                let value = self.get(*expr).with_value_nullability();
+                let mut value = self.get(*expr).with_value_nullability();
+                value.outer_non_null = false;
                 let description = format!("cast to {dtype}");
                 if is_list_dtype(dtype) {
                     value.transform_struct(&description)
@@ -450,13 +467,24 @@ impl<'a> Expressions<'a> {
                         .direct(Transformation, &description, false)
                 }
             }
-            ExprNode::ConcatList { args, length_args } => self
-                .many(args)
-                .with_value_nullability()
+            ExprNode::ConcatList { args, length_args } => {
+                let length =
+                    Provenance::merge(length_args.iter().map(|&arg| self.get(arg).list_length()));
+                // Scalar and Array arguments are single elements, even when null.
+                // Only List arguments can nullify the resulting outer list.
+                let mut value = Provenance::merge(args.iter().map(|arg| {
+                    let value = self.get(*arg).into_list_value();
+                    if length_args.contains(arg) {
+                        value.with_value_nullability()
+                    } else {
+                        value.observe_nulls()
+                    }
+                }))
                 .direct(Transformation, "ListFunction.Concat", false)
-                .with_list_length(Some(Provenance::merge(
-                    length_args.iter().map(|&arg| self.get(arg).list_length()),
-                ))),
+                .with_list_length(Some(length));
+                value.outer_non_null = length_args.iter().all(|arg| self.get(*arg).outer_non_null);
+                value
+            }
             ExprNode::Function { name, args, height } => match (name.as_str(), args.as_slice()) {
                 ("ListFunction.Length" | "ArrayFunction.Length", [expr]) => self
                     .get(*expr)
@@ -472,10 +500,17 @@ impl<'a> Expressions<'a> {
                         .with_value_nullability()
                         .transform_struct(name)
                 }
-                ("BooleanFunction.IsNull" | "BooleanFunction.IsNotNull", [expr]) => self
-                    .get(*expr)
-                    .observe_nulls()
-                    .direct(Transformation, name, false),
+                ("BooleanFunction.IsNull" | "BooleanFunction.IsNotNull", [expr]) => {
+                    let value = self.get(*expr);
+                    if value.outer_non_null {
+                        Provenance::default()
+                    } else {
+                        value
+                            .list_length()
+                            .observe_nulls()
+                            .direct(Transformation, name, false)
+                    }
+                }
                 (name, _) if has_distinct_height(name) => {
                     let rows = self
                         .projection_height(args.iter().copied())?
@@ -556,12 +591,18 @@ impl<'a> Expressions<'a> {
                 .struct_field(name, &format!("StructFunction.FieldByName({name})")),
             ExprNode::Agg { name, args } => {
                 if matches!(name.as_str(), "len" | "BooleanFunction.IsEmpty") {
-                    // Keep the operand mapping and derive height separately.
-                    // Nullability and list element counts do not affect height.
-                    let values =
-                        Provenance::merge(args.iter().map(|&arg| self.get(arg).value_paths()))
-                            .direct(Aggregation, name, is_masking(name));
-                    self.with_operand_height(values, name, args.iter().copied(), name == "len")?
+                    self.with_operand_height(
+                        Provenance::default(),
+                        name,
+                        args.iter().copied(),
+                        name == "len",
+                    )?
+                } else if matches!(name.as_str(), "null_count" | "BooleanFunction.HasNulls")
+                    && args
+                        .first()
+                        .is_some_and(|&arg| self.get(arg).outer_non_null)
+                {
+                    Provenance::default()
                 } else if name == "implode" {
                     let height = self.projection_height(args.iter().copied())?;
                     let size = height
@@ -572,7 +613,9 @@ impl<'a> Expressions<'a> {
                         self.many(args)
                             .observe_nulls()
                             .direct(Aggregation, name, is_masking(name));
-                    values.with_list_length(Some(size))
+                    let mut list = values.with_list_length(Some(size));
+                    list.outer_non_null = true;
+                    list
                 } else {
                     let operands = if matches!(name.as_str(), "quantile" | "index_of") {
                         // The requested quantile or search value does not supply rows.
@@ -581,6 +624,10 @@ impl<'a> Expressions<'a> {
                         args
                     };
                     let values = match (name.as_str(), args.as_slice()) {
+                        ("null_count" | "BooleanFunction.HasNulls", [expr]) => self
+                            .get(*expr)
+                            .list_length()
+                            .direct(Aggregation, name, is_masking(name)),
                         (
                             "first" | "last" | "first_non_null" | "last_non_null" | "item",
                             [expr],
@@ -643,6 +690,7 @@ impl<'a> Expressions<'a> {
                 ..
             } => {
                 let mut value = self.get(*function);
+                value.outer_non_null = false;
                 let partition = self.many(partition_by).indirect(Window, "window partition");
                 let ordering = self.many(order_by).indirect(Window, "window ordering");
                 let height = &self.window_heights[&id];

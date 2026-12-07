@@ -298,6 +298,8 @@ pub enum ExprNode {
         dtype: String,
         #[serde(default)]
         is_series: bool,
+        #[serde(default)]
+        non_null: bool,
     },
     Alias {
         expr: ExprId,

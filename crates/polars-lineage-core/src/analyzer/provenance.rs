@@ -29,13 +29,15 @@ pub(super) struct Provenance {
     // Outer joins can replace these values with nulls. Keep match controls
     // available to null-sensitive expressions and keep plain field mappings direct.
     nullability: Option<Rc<Self>>,
-    // Value transformations expose deferred nullability when the field is exported.
-    export_nullability: bool,
+    // Keep these controls visible when a source-less value is merged with
+    // other values, and when a transformation exposes deferred nullability.
+    exposed_nullability: Option<Rc<Self>>,
+    pub outer_non_null: bool,
 }
 
 impl Provenance {
     pub fn is_empty(&self) -> bool {
-        self.paths.is_empty() && !self.inferred
+        self.paths.is_empty() && self.exposed_nullability.is_none() && !self.inferred
     }
 
     pub fn source<'a>(
@@ -84,6 +86,7 @@ impl Provenance {
     pub fn from_members(fields: Columns) -> Self {
         let mut value = Self::merge(fields.values().map(Self::value_paths));
         value.members = Some(Rc::new(fields));
+        value.outer_non_null = true;
         value
     }
 
@@ -97,14 +100,11 @@ impl Provenance {
 
     pub fn output_value(&self) -> Self {
         let (mut value, member_nulls) = self.clone().flatten_value();
-        let outer_nulls = value
-            .nullability
-            .take()
-            .filter(|_| self.is_empty() || self.export_nullability);
+        let exposed = value.exposed_nullability.take();
         Self::merge(
             [value, member_nulls]
                 .into_iter()
-                .chain(outer_nulls.as_deref().cloned()),
+                .chain(exposed.as_deref().cloned()),
         )
     }
 
@@ -118,6 +118,7 @@ impl Provenance {
         while let Some(field) = fields.pop() {
             if !std::ptr::eq(field, &self) {
                 member_nulls.extend(field.nullability.as_deref().cloned());
+                member_nulls.extend(field.exposed_nullability.as_deref().cloned());
             }
             if let Some(length) = &field.list_length {
                 lengths.push(length.as_ref().clone().indirect(None, "list length"));
@@ -177,12 +178,10 @@ impl Provenance {
 
     pub fn merge(parts: impl IntoIterator<Item = Self>) -> Self {
         let mut result = Self::default();
-        for mut part in parts {
+        for part in parts {
             result.members = result.merge_members(&part);
-            if let Some(control) = part.nullability.take() {
-                result = result.with_nullability(&control);
-            }
-            result.export_nullability |= part.export_nullability;
+            Self::merge_nullability(&mut result.nullability, part.nullability);
+            Self::merge_nullability(&mut result.exposed_nullability, part.exposed_nullability);
             for (path, steps) in part.paths {
                 result.paths.entry(path).or_default().extend(steps);
             }
@@ -211,7 +210,10 @@ impl Provenance {
                 }
             }
         }
-        Self::merge(parts).with_list_length(length)
+        let outer_non_null = !parts.is_empty() && parts.iter().all(|part| part.outer_non_null);
+        let mut value = Self::merge(parts).with_list_length(length);
+        value.outer_non_null = outer_non_null;
+        value
     }
 
     pub fn combine_list_length(parts: &[Self]) -> Option<Self> {
@@ -222,10 +224,16 @@ impl Provenance {
     }
 
     pub fn list_length(&self) -> Self {
-        match (&self.list_length, &self.nullability) {
-            (Some(length), Some(control)) => length.as_ref().clone().with_nullability(control),
-            (Some(length), None) => length.as_ref().clone(),
-            (None, _) => self.clone(),
+        if let Some(length) = &self.list_length {
+            let mut length = length.as_ref().clone();
+            Self::merge_nullability(&mut length.nullability, self.nullability.clone());
+            Self::merge_nullability(
+                &mut length.exposed_nullability,
+                self.exposed_nullability.clone(),
+            );
+            length
+        } else {
+            self.clone()
         }
     }
 
@@ -237,9 +245,7 @@ impl Provenance {
     pub fn into_list_value(mut self) -> Self {
         if self.members.is_some() {
             let (value, member_nulls) = self.flatten_value();
-            return value
-                .with_nullability(&Rc::new(member_nulls))
-                .with_value_nullability();
+            return value.with_control(&member_nulls);
         }
         match self.list_length.take() {
             Some(length) => Self::merge([self, length.as_ref().clone()]),
@@ -257,16 +263,20 @@ impl Provenance {
         if Rc::ptr_eq(left, right) {
             return Some(Rc::clone(left));
         }
-        if left.keys().ne(right.keys()) {
-            return None;
-        }
+        let names: BTreeSet<_> = left.keys().chain(right.keys()).collect();
         Some(Rc::new(
-            left.iter()
-                .map(|(name, field)| {
-                    (
-                        name.clone(),
-                        Self::merge_choices([field.clone(), right[name].clone()]),
-                    )
+            names
+                .into_iter()
+                .map(|name| {
+                    let missing = || Self {
+                        inferred: true,
+                        ..Self::default()
+                    };
+                    let value = Self::merge_choices([
+                        left.get(name).cloned().unwrap_or_else(missing),
+                        right.get(name).cloned().unwrap_or_else(missing),
+                    ]);
+                    (name.clone(), value)
                 })
                 .collect(),
         ))
@@ -292,38 +302,61 @@ impl Provenance {
                 inferred: !self.is_empty(),
                 members: None,
                 list_length: None,
+                outer_non_null: false,
                 ..self.clone().into_list_value()
             })
             .transform_struct(description);
+        value.outer_non_null &= self.outer_non_null;
         if let Some(control) = &self.nullability {
             value = value.with_nullability(control);
+        }
+        if self.exposed_nullability.is_some() {
+            value.outer_non_null = false;
+            Self::merge_nullability(
+                &mut value.exposed_nullability,
+                self.exposed_nullability.clone(),
+            );
         }
         value
     }
 
-    pub fn with_nullability(mut self, control: &Rc<Self>) -> Self {
-        if !control.is_empty() {
-            self.nullability = Some(match self.nullability {
-                Some(previous) if !Rc::ptr_eq(&previous, control) => Rc::new(Self::merge([
+    fn merge_nullability(target: &mut Option<Rc<Self>>, control: Option<Rc<Self>>) {
+        if let Some(control) = control {
+            *target = Some(match target.take() {
+                Some(previous) if !Rc::ptr_eq(&previous, &control) => Rc::new(Self::merge([
                     previous.as_ref().clone(),
                     control.as_ref().clone(),
                 ])),
-                _ => Rc::clone(control),
+                _ => control,
             });
+        }
+    }
+
+    pub fn with_nullability(mut self, control: &Rc<Self>) -> Self {
+        self.outer_non_null = false;
+        if !control.is_empty() {
+            let target = if self.paths.is_empty() {
+                &mut self.exposed_nullability
+            } else {
+                &mut self.nullability
+            };
+            Self::merge_nullability(target, Some(Rc::clone(control)));
         }
         self
     }
 
     pub fn observe_nulls(mut self) -> Self {
-        self.export_nullability = false;
-        match self.nullability.take() {
-            Some(control) => self.with_control(&control),
-            None => self,
-        }
+        let controls = Self::merge(
+            [self.nullability.take(), self.exposed_nullability.take()]
+                .into_iter()
+                .flatten()
+                .map(|control| control.as_ref().clone()),
+        );
+        self.with_control(&controls)
     }
 
     pub fn with_value_nullability(mut self) -> Self {
-        self.export_nullability = self.nullability.is_some();
+        Self::merge_nullability(&mut self.exposed_nullability, self.nullability.take());
         self
     }
 
@@ -334,7 +367,9 @@ impl Provenance {
     pub fn transform_values(mut self, subtype: TransformationSubtype, description: &str) -> Self {
         let members = self.members.take();
         let list_length = self.list_length.take();
+        let outer_non_null = self.outer_non_null;
         let mut value = self.direct(subtype.clone(), description, false);
+        value.outer_non_null = outer_non_null;
         value.members = members.map(|fields| {
             Rc::new(
                 fields
@@ -358,7 +393,9 @@ impl Provenance {
         }
         let members = self.members.take();
         let length = self.list_length.take();
+        let outer_non_null = self.outer_non_null;
         let mut value = Self::merge([self, control.clone()]);
+        value.outer_non_null = outer_non_null;
         value.members = members.map(|fields| {
             Rc::new(
                 fields
@@ -381,6 +418,7 @@ impl Provenance {
     ) -> Self {
         self.members = None;
         self.list_length = None;
+        self.outer_non_null = false;
         for (mut path, mut steps) in std::mem::take(&mut self.paths) {
             // A later value transformation only changes value paths. Control dependencies
             // inherited from upstream expressions stay indirect.

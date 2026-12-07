@@ -493,9 +493,11 @@ def test_scalar_function_and_horizontal_classifications(validate_event: Any) -> 
     )
     assert _steps(facet, "joined") == {("a", "DIRECT", "AGGREGATION", False)}
     for field in ("bit_and", "bit_or", "bit_xor", "index", "sorted", "empty", "has_nulls"):
-        expected = {("x", "DIRECT", "AGGREGATION", False)}
-        if field == "empty":
-            expected.add(("*", "INDIRECT", "AGGREGATION", True))
+        expected = (
+            {("*", "INDIRECT", "AGGREGATION", True)}
+            if field == "empty"
+            else {("x", "DIRECT", "AGGREGATION", False)}
+        )
         assert _steps(facet, field) == expected
     assert _steps(_validated_facet(scalar.select(pl.len()), validate_event), "len") == set()
 
@@ -835,7 +837,7 @@ def test_column_count_can_control_output_height(
         (pl.lit(None).null_count(), 1, set()),
         (pl.lit(1).n_unique(), 1, set()),
         (pl.lit(1).is_empty(), False, set()),
-        (pl.col("v").null_count(), 0, {"*", "items"}),
+        (pl.col("v").null_count(), 0, set()),
         (pl.col("v").is_empty(), False, {"*"}),
         (pl.col("v").cum_count().last(), 3, {"*", "items"}),
         (pl.col("v").n_unique(), 1, {"*"}),
@@ -1320,7 +1322,7 @@ def test_small_nested_frame_allows_join_validation_recovery(validate_event: Any)
 
 
 @pytest.mark.parametrize("depth", [0, 200])
-def test_ipc_identity_survives_large_neighboring_scan(
+def test_ipc_scan_stays_opaque_next_to_oversized_frame(
     depth: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validate_event: Any
 ) -> None:
     path = tmp_path / "values.ipc"
@@ -1340,9 +1342,10 @@ def test_ipc_identity_survives_large_neighboring_scan(
     monkeypatch.setattr(type(query._ldf), "serialize_json", serialize_json)
     facet = _validated_facet(query, validate_event)
     assert calls == 0
-    assert {(dep["name"], dep["field"]) for dep in facet["fields"]["v"]["inputFields"]} == {
-        (str(path), "k")
-    }
+    [dep] = facet["fields"]["v"]["inputFields"]
+    assert (dep["namespace"], dep["field"]) == ("polars://memory", "k")
+    assert json.loads(query.lineage.to_json())["fields"]["v"]["confidence"] == "inferred"
+    assert calls == 0
 
 
 @pytest.mark.parametrize("op", ["extract_many", "find_many"])
@@ -1534,7 +1537,7 @@ def test_join_count_confidence_reflects_validation_recovery(
     }
 
 
-def test_ipc_identity_survives_large_neighboring_shared_plan(
+def test_ipc_scan_stays_opaque_next_to_expansive_tagged_plan(
     tmp_path: Path, validate_event: Any
 ) -> None:
     path = tmp_path / "values.ipc"
@@ -1545,10 +1548,10 @@ def test_ipc_identity_survives_large_neighboring_shared_plan(
         frame = pl.concat([cached, cached])
     query = pl.concat([frame.lineage.add_source(name="shared"), pl.scan_ipc(path)])
     facet = _validated_facet(query, validate_event)
-    assert {(dep["name"], dep["field"]) for dep in facet["fields"]["k"]["inputFields"]} == {
-        ("shared", "k"),
-        (str(path), "k"),
-    }
+    deps = facet["fields"]["k"]["inputFields"]
+    assert {dep["namespace"] for dep in deps} == {"polars://memory"}
+    assert "shared" in {dep["name"] for dep in deps}
+    assert json.loads(query.lineage.to_json())["fields"]["k"]["confidence"] == "inferred"
 
 
 @pytest.mark.parametrize(
@@ -1757,7 +1760,7 @@ def test_coalesced_ipc_union_recovers_each_serialized_path(
     }
 
 
-def test_ipc_paths_survive_multiple_buffers_and_row_index_offset(
+def test_ipc_scan_stays_opaque_next_to_unsized_buffers(
     tmp_path: Path, validate_event: Any
 ) -> None:
     path = tmp_path / "orders\n2026.ipc"
@@ -1768,10 +1771,9 @@ def test_ipc_paths_survive_multiple_buffers_and_row_index_offset(
         on="k",
     )
     facet = _validated_facet(query, validate_event)
-    assert {(dep["name"], dep["field"]) for dep in facet["fields"]["amount"]["inputFields"]} == {
-        (str(path), "amount")
-    }
-    assert _steps(facet, "row") == set()
+    [dep] = facet["fields"]["amount"]["inputFields"]
+    assert (dep["namespace"], dep["field"]) == ("polars://memory", "amount")
+    assert json.loads(query.lineage.to_json())["fields"]["amount"]["confidence"] == "inferred"
 
 
 def test_ipc_recovery_does_not_rerun_schema_callback(tmp_path: Path, validate_event: Any) -> None:
@@ -1792,7 +1794,7 @@ def test_ipc_recovery_does_not_rerun_schema_callback(tmp_path: Path, validate_ev
 
 
 @pytest.mark.parametrize("include_paths", [False, True])
-def test_ipc_display_fallback_leaves_ambiguous_sources_opaque(
+def test_ipc_preflight_withholds_opaque_scan_metadata(
     include_paths: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validate_event: Any
 ) -> None:
     path = tmp_path / ("data.ipc" if include_paths else "a, data.ipc")
@@ -1838,22 +1840,29 @@ def test_ipc_recovery_keeps_multiline_row_index(
     else:
         query = right
 
-        def describe(_ldf: Any) -> str:
-            pytest.fail("exact IPC JSON scan reached display fallback")
+    descriptions = 0
 
-        monkeypatch.setattr(type(query._ldf), "describe_optimized_plan", describe)
+    def describe(_ldf: Any) -> str:
+        nonlocal descriptions
+        descriptions += 1
+        raise AssertionError("IPC recovery reached the display fallback")
 
+    monkeypatch.setattr(type(query._ldf), "describe_optimized_plan", describe)
     facet = _validated_facet(query, validate_event)
-    assert facet["fields"][row_index]["inputFields"] == []
-    assert {(dep["name"], dep["field"]) for dep in facet["fields"]["amount"]["inputFields"]} == {
-        (str(path), "amount")
-    }
-    if not large_neighbor:
+    [dep] = facet["fields"]["amount"]["inputFields"]
+    assert dep["field"] == "amount"
+    if large_neighbor:
+        assert dep["namespace"] == "polars://memory"
+        assert json.loads(query.lineage.to_json())["fields"][row_index]["confidence"] == "inferred"
+    else:
+        assert dep["name"] == str(path)
+        assert facet["fields"][row_index]["inputFields"] == []
         assert facet["fields"]["source_path"]["inputFields"] == []
+    assert descriptions == 0
 
 
 @pytest.mark.parametrize("tagged", [True, False])
-def test_shared_ipc_recovers_paths_without_serialization(
+def test_large_shared_ipc_stays_opaque_without_serialization(
     tagged: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validate_event: Any
 ) -> None:
     shared_path, sibling_path = tmp_path / "shared.ipc", tmp_path / "sibling.ipc"
@@ -1877,11 +1886,11 @@ def test_shared_ipc_recovers_paths_without_serialization(
 
     monkeypatch.setattr(type(query._ldf), "serialize_json", serialize_json)
     facet = _validated_facet(query, validate_event)
-    fields = {(dep["name"], dep["field"]) for dep in facet["fields"]["k"]["inputFields"]}
+    deps = facet["fields"]["k"]["inputFields"]
+    assert {dep["namespace"] for dep in deps} == {"polars://memory"}
+    assert ("shared" in {dep["name"] for dep in deps}) is tagged
+    assert json.loads(query.lineage.to_json())["fields"]["k"]["confidence"] == "inferred"
     assert calls == 0
-    assert fields == (
-        {("shared", "k"), (str(sibling_path), "k")} if tagged else {(str(shared_path), "k")}
-    )
 
 
 @pytest.mark.parametrize(
@@ -1952,18 +1961,22 @@ def test_identity_projections_do_not_recharge_enum_dictionary(validate_event: An
     assert json.loads(query.lineage.to_json())["fields"]["len"]["confidence"] == "exact"
 
 
+@pytest.mark.parametrize("project", [False, True])
 def test_enum_in_parquet_footer_does_not_spend_join_budget(
-    tmp_path: Path, validate_event: Any
+    project: bool, tmp_path: Path, validate_event: Any
 ) -> None:
     enum = pl.Enum([f"label{i}" for i in range(70_000)])
     path = tmp_path / "enum.parquet"
     pl.DataFrame({"k": [1], "label": pl.Series(["label0"], dtype=enum)}).write_parquet(path)
-    query = (
-        pl.LazyFrame({"k": [1]})
-        .join(pl.scan_parquet(path), on="k", how="left", validate="m:1")
-        .select(pl.len())
-    )
-    _validated_facet(query, validate_event)
+    right = pl.scan_parquet(path)
+    if project:
+        right = right.select("k", "label")
+    left = pl.LazyFrame({"k": [1]}).lineage.add_source(name="left")
+    query = left.join(right, on="k", how="left", validate="m:1").select(pl.len())
+    facet = _validated_facet(query, validate_event)
+    assert {(dep["name"], dep["field"]) for dep in facet["fields"]["len"]["inputFields"]} == {
+        ("left", "*")
+    }
     assert json.loads(query.lineage.to_json())["fields"]["len"]["confidence"] == "exact"
 
 
@@ -1993,7 +2006,11 @@ def test_outer_join_nullability_with_other_values_and_struct_members(
         computed_length=(v + 1).len(),
         cast_empty=v.cast(pl.String).is_empty(),
         computed_nulls=(v + 1).null_count(),
-        struct_null=pl.struct("v").is_null(),
+        observed_empty=v.is_null().is_empty(),
+        struct_null=pl.struct(v.is_null()).is_null(),
+        struct_null_count=pl.struct("v").null_count(),
+        struct_has_nulls=pl.struct("v").has_nulls(),
+        member_null_count=pl.struct("v").struct.field("v").null_count(),
         member_null=pl.struct("v").struct.field("v").is_null(),
         member_c=struct.struct.field("c"),
         member_v=struct.struct.field("v"),
@@ -2022,9 +2039,32 @@ def test_outer_join_nullability_with_other_values_and_struct_members(
     keys = {("left", "k"), ("right", "k")}
     assert fields("compare") == fields("rank") == keys | {("left", "y")}
     assert ("y", "INDIRECT", "SORT", False) in _steps(facet, "rank")
-    for name in ("length", "empty", "computed_length", "cast_empty", "struct_null", "member_c"):
+    assert (row["observed_empty"], row["struct_null_count"], row["struct_has_nulls"]) == (
+        False,
+        0,
+        False,
+    )
+    assert row["member_null_count"] == int(not matched)
+    for name in (
+        "length",
+        "empty",
+        "computed_length",
+        "cast_empty",
+        "observed_empty",
+        "struct_null",
+        "struct_null_count",
+        "struct_has_nulls",
+        "member_c",
+    ):
         assert fields(name) == set()
-    for name in ("computed", "computed_nulls", "member_null", "member_v", "whole"):
+    for name in (
+        "computed",
+        "computed_nulls",
+        "member_null",
+        "member_null_count",
+        "member_v",
+        "whole",
+    ):
         assert fields(name) == keys
 
 
@@ -2120,13 +2160,15 @@ def test_frequency_and_position_values_read_explode_multiplicity(
 
 @pytest.mark.parametrize("operation", ["unique_counts", "value_counts", "arg_unique"])
 @pytest.mark.parametrize("keep_rows", [False, True])
+@pytest.mark.parametrize("inline", [False, True])
 def test_distinct_count_height_uses_row_presence(
-    operation: str, keep_rows: bool, validate_event: Any
+    operation: str, keep_rows: bool, inline: bool, validate_event: Any
 ) -> None:
     frame = pl.LazyFrame({"x": [1, 2], "items": [[0, 1], []]}).explode(
         "items", empty_as_null=keep_rows, keep_nulls=True
     )
-    query = frame.select(getattr(pl.col("x"), operation)()).select(pl.len())
+    values = getattr(pl.col("x"), operation)()
+    query = frame.select(len=values.len()) if inline else frame.select(values).select(pl.len())
     assert query.collect().item() == (2 if keep_rows else 1)
     expected = {"*", "x"} if keep_rows else {"*", "x", "items"}
     assert {step[0] for step in _steps(_validated_facet(query, validate_event), "len")} == expected
@@ -2148,22 +2190,34 @@ def test_unpivot_retains_list_length_dependencies(validate_event: Any) -> None:
     }
 
 
-def test_unpivot_retains_struct_member_list_length_dependencies(validate_event: Any) -> None:
-    query = (
+@pytest.mark.parametrize("extra", [False, True])
+def test_unpivot_retains_struct_member_list_length_dependencies(
+    extra: bool, validate_event: Any
+) -> None:
+    fields = {"extra": pl.lit(5)} if extra else {}
+    values = (
         pl.LazyFrame({"items": [[0, 1]], "x": [1]})
         .explode("items")
         .select(
             a=pl.struct(k=pl.col("x").implode()),
-            b=pl.struct(k=pl.lit([1], dtype=pl.List(pl.Int64))),
+            b=pl.struct(k=pl.lit([1], dtype=pl.List(pl.Int64)), **fields),
         )
         .unpivot()
-        .select(pl.col("value").struct.field("k").list.len())
     )
+    value = pl.col("value")
+    query = values.select(value.struct.field("k").list.len())
     assert query.collect()["k"].to_list() == [2, 1]
     assert {step[0] for step in _steps(_validated_facet(query, validate_event), "k")} == {
         "*",
         "items",
     }
+
+    if extra:
+        extra_member = values.select(value.struct.field("extra"))
+        assert extra_member.collect()["extra"].to_list() == [None, 5]
+        assert json.loads(extra_member.lineage.to_json())["fields"]["extra"]["confidence"] == (
+            "inferred"
+        )
 
 
 @pytest.mark.parametrize("maintain_order", [False, True])
@@ -2202,3 +2256,182 @@ def test_concat_list_height_ignores_fixed_size_arrays(validate_event: Any) -> No
     query = values.select(pl.len())
     assert query.collect().item() == 4
     assert {step[0] for step in _steps(_validated_facet(query, validate_event), "len")} == {"*"}
+
+
+def test_ipc_preflight_never_reruns_schema_callback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validate_event: Any
+) -> None:
+    a, b = tmp_path / "a.ipc", tmp_path / "b.ipc"
+    for path in (a, b):
+        pl.DataFrame({"k": [1]}).write_ipc(path)
+    callbacks = 0
+    serializations = 0
+
+    def choose(_frame: pl.LazyFrame, _schema: pl.Schema) -> pl.LazyFrame:
+        nonlocal callbacks
+        callbacks += 1
+        return pl.scan_ipc(a if callbacks == 1 else b)
+
+    def serialize_json(_ldf: Any, _writer: Any) -> None:
+        nonlocal serializations
+        serializations += 1
+        pytest.fail("oversized IPC neighbor reached serialization")
+
+    frame = pl.LazyFrame({"k": range(100_000)}).lineage.add_source(name="neighbor")
+    query = pl.concat([frame, pl.scan_ipc(a).pipe_with_schema(choose)])
+    monkeypatch.setattr(type(query._ldf), "serialize_json", serialize_json)
+    facet = _validated_facet(query, validate_event)
+    assert callbacks == 1
+    assert serializations == 0
+    deps = facet["fields"]["k"]["inputFields"]
+    assert {dep["namespace"] for dep in deps} == {"polars://memory"}
+    assert "neighbor" in {dep["name"] for dep in deps}
+    assert any(
+        step["description"] == "inferred: ipc scan"
+        for dep in deps
+        for step in dep["transformations"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("names", "pattern", "glob"),
+    [
+        (("b", "c"), "[bc].ipc", True),
+        (("a, data", "b", "c", "d"), "*.ipc", True),
+        (("[bc]",), "[bc].ipc", False),
+    ],
+)
+def test_ipc_glob_recovers_expanded_paths_and_generated_column(
+    names: tuple[str, ...], pattern: str, glob: bool, tmp_path: Path, validate_event: Any
+) -> None:
+    paths = [tmp_path / f"{name}.ipc" for name in names]
+    for path in paths:
+        pl.DataFrame({"k": [1]}).write_ipc(path)
+    query = pl.scan_ipc(tmp_path / pattern, glob=glob, include_file_paths="origin")
+    assert query.collect()["origin"].to_list() == list(map(str, paths))
+    facet = _validated_facet(query, validate_event)
+    assert {dep["name"] for dep in facet["fields"]["k"]["inputFields"]} == set(map(str, paths))
+    assert facet["fields"]["origin"]["inputFields"] == []
+
+
+@pytest.mark.parametrize("payload", ["string", "bytes", "series", "enum_casts", "enum_literals"])
+def test_join_preflight_bounds_expression_payloads(
+    payload: str, monkeypatch: pytest.MonkeyPatch, validate_event: Any
+) -> None:
+    left = pl.LazyFrame({"k": [1]})
+    right = pl.LazyFrame({"k": [1], "label": ["label0"]})
+    if payload.startswith("enum"):
+        enum = pl.Enum([f"label{i}" for i in range(6_000)])
+        expr = (
+            pl.col("label").cast(enum)
+            if payload == "enum_casts"
+            else pl.lit(pl.Series(["label0"], dtype=enum))
+        )
+        right = right.with_columns(expr.alias(name) for name in ("a", "b", "c", "d"))
+    else:
+        value = {
+            "string": lambda: "z" * 2_000_000,
+            "bytes": lambda: b"z" * 2_000_000,
+            "series": lambda: pl.Series(["z" * 2_000_000]),
+        }[payload]()
+        right = right.with_columns(value=pl.lit(value))
+
+    query = left.join(right, on="k", how="left", validate="m:1").select(pl.len())
+
+    calls = 0
+
+    def serialize_json(_ldf: Any, _writer: Any) -> None:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("over-budget expression reached serialization")
+
+    monkeypatch.setattr(type(query._ldf), "serialize_json", serialize_json)
+    _validated_facet(query, validate_event)
+    assert json.loads(query.lineage.to_json())["fields"]["len"]["confidence"] == "inferred"
+    assert calls == 0
+
+
+def test_unpivot_exposes_nullability_of_a_joined_literal(validate_event: Any) -> None:
+    left = pl.LazyFrame({"k": [1], "x": [3]}).lineage.add_source(name="left")
+    right = (
+        pl.LazyFrame({"k": [2]})
+        .lineage.add_source(name="right")
+        .select(pl.col("k").first(), v=pl.lit(42))
+    )
+    query = left.join(right, on="k", how="left", validate="m:1").unpivot(on=["x", "v"])
+    assert query.collect()["value"].to_list() == [3, None]
+    facet = _validated_facet(query, validate_event)
+    assert {(dep["name"], dep["field"]) for dep in facet["fields"]["value"]["inputFields"]} == {
+        ("left", "x"),
+        ("left", "k"),
+        ("right", "k"),
+    }
+
+
+@pytest.mark.parametrize("keep_rows", [False, True])
+def test_distinct_window_height_uses_partition_and_row_presence(
+    keep_rows: bool, validate_event: Any
+) -> None:
+    frame = pl.LazyFrame({"x": [1, 2], "g": [0, 0], "items": [[0, 1], []]}).explode(
+        "items", empty_as_null=keep_rows, keep_nulls=True
+    )
+    query = frame.select(pl.col("x").unique().over("g", mapping_strategy="explode")).select(
+        pl.len()
+    )
+    assert query.collect().item() == (2 if keep_rows else 1)
+    expected = {"*", "x", "g"} if keep_rows else {"*", "x", "g", "items"}
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "len")} == expected
+
+
+def test_concat_list_separates_outer_shape_from_joined_array_values(validate_event: Any) -> None:
+    left = pl.LazyFrame({"k": [1]}).lineage.add_source(name="left")
+    right = pl.LazyFrame(
+        {"k": [2], "a": [[1, 2]]}, schema_overrides={"a": pl.Array(pl.Int64, 2)}
+    ).lineage.add_source(name="right").select(pl.col("k", "a").first())
+    values = left.join(right, on="k", how="left", validate="m:1").select(
+        pl.concat_list("a", "a").alias("a")
+    )
+    query = values.select(pl.col("a").list.len(), null=pl.col("a").is_null(), values="a")
+    assert query.collect().row(0) == (2, False, [None, None])
+    facet = _validated_facet(query, validate_event)
+    assert _steps(facet, "a") == _steps(facet, "null") == set()
+    assert {(dep["name"], dep["field"]) for dep in facet["fields"]["values"]["inputFields"]} == {
+        ("left", "k"),
+        ("right", "k"),
+        ("right", "a"),
+    }
+    count = values.explode("a").select(pl.len())
+    assert count.collect().item() == 2
+    assert {
+        dep["name"]
+        for dep in _validated_facet(count, validate_event)["fields"]["len"]["inputFields"]
+    } == {"left"}
+
+
+@pytest.mark.parametrize("items", [[1], None])
+def test_concat_list_outer_nulls_depend_only_on_list_operands(
+    items: list[int] | None, validate_event: Any
+) -> None:
+    left = pl.LazyFrame(
+        {"k": [1], "items": [items]}, schema_overrides={"items": pl.List(pl.Int64)}
+    ).lineage.add_source(name="left")
+    right = pl.LazyFrame(
+        {"k": [2], "a": [[1, 2]]}, schema_overrides={"a": pl.Array(pl.Int64, 2)}
+    ).lineage.add_source(name="right")
+    values = left.join(right, on="k", how="left", validate="m:1").select(
+        pl.concat_list("items", pl.col("a").arr.first()).alias("a")
+    )
+    query = values.select(null=pl.col("a").is_null(), length=pl.col("a").list.len())
+    assert query.collect().row(0) == ((True, None) if items is None else (False, 2))
+    facet = _validated_facet(query, validate_event)
+    for name in ("null", "length"):
+        assert {(dep["name"], dep["field"]) for dep in facet["fields"][name]["inputFields"]} == {
+            ("left", "items")
+        }
+
+
+def test_first_of_non_null_struct_can_return_null(validate_event: Any) -> None:
+    values = pl.LazyFrame({"x": [1]}).filter(pl.col("x") < 0).select(s=pl.struct("x"))
+    query = values.select(pl.col("s").first().is_null())
+    assert query.collect().item() is True
+    assert "x" in {step[0] for step in _steps(_validated_facet(query, validate_event), "s")}

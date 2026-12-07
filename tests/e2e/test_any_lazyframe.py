@@ -410,27 +410,28 @@ def test_ipc_paths_and_generated_columns_survive_tagged_branch(event_for, tmp_pa
     )
 
 
-def test_ipc_file_identity_survives_a_buffered_scan(event_for, tmp_path):
+def test_ipc_file_stays_opaque_next_to_unsized_buffer(event_for, tmp_path):
     path = tmp_path / "orders.ipc"
     buffer = BytesIO()
     pl.DataFrame({"id": [1], "amount": [2]}).write_ipc(path)
     pl.DataFrame({"id": [1], "rate": [3]}).write_ipc(buffer)
     buffer.seek(0)
     event = event_for(pl.scan_ipc(path).join(pl.scan_ipc(buffer), on="id"))
-    buffered = next(item for item in event["inputs"] if item["namespace"] == MEMORY)
-    assert {identity(item) for item in event["inputs"]} == {
-        ("file", str(path)),
-        (MEMORY, buffered["name"]),
-    }
+    assert len(event["inputs"]) == 2
+    assert {item["namespace"] for item in event["inputs"]} == {MEMORY}
+    file = next(item for item in event["inputs"] if "amount" in {
+        field["name"] for field in item["facets"]["schema"]["fields"]
+    })
+    buffered = next(item for item in event["inputs"] if item != file)
     assert_lineage(
         event,
         {
-            "id": {dep(str(path), "id", namespace="file")},
-            "amount": {dep(str(path), "amount", namespace="file")},
+            "id": {dep(file["name"], "id", "TRANSFORMATION")},
+            "amount": {dep(file["name"], "amount", "TRANSFORMATION")},
             "rate": {dep(buffered["name"], "rate", "TRANSFORMATION")},
         },
         dataset={
-            effect(str(path), "id", "JOIN", namespace="file"),
+            effect(file["name"], "id", "JOIN"),
             effect(buffered["name"], "id", "JOIN"),
         },
     )

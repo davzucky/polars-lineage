@@ -42,6 +42,7 @@ fn literal() -> ExprNode {
         value: "1".into(),
         dtype: "Int64".into(),
         is_series: false,
+        non_null: true,
     }
 }
 

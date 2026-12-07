@@ -308,8 +308,15 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
         "Column" => ExprNode::Column(attr(expr, "name")?),
         "Literal" => {
             let value = expr.getattr("value")?;
+            let is_series = kind(&value)? == "PySeries";
+            let non_null = if is_series {
+                !value.call_method0("has_nulls")?.extract::<bool>()?
+            } else {
+                !value.is_none()
+            };
             ExprNode::Literal {
-                is_series: kind(&value)? == "PySeries",
+                is_series,
+                non_null,
                 value: string(&value)?,
                 dtype: string(&expr.getattr("dtype")?)?,
             }
@@ -904,6 +911,7 @@ fn recover_builtin(
             value: display.into(),
             dtype: String::new(),
             is_series: false,
+            non_null: display.rsplit(": ").next() != Some("null"),
         }
     } else {
         let mut nesting = 0usize;

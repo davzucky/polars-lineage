@@ -89,6 +89,7 @@ enum Slot {
     ScanType,
     ScanArgs,
     RowIndex,
+    Glob,
     ScanString(ScanField),
 }
 
@@ -124,7 +125,7 @@ enum State {
 enum Token {
     Punctuation(u8),
     String(Option<String>),
-    Atom,
+    Atom(Option<bool>),
 }
 
 #[derive(Default)]
@@ -210,6 +211,7 @@ struct Scan {
     paths: Option<Vec<String>>,
     row_index: Option<String>,
     include_file_paths: Option<String>,
+    glob: Option<bool>,
 }
 
 struct Parser {
@@ -340,9 +342,14 @@ impl Parser {
         if !matches!(self.token.as_slice(), b"true" | b"false" | b"null") {
             serde_json::from_slice::<serde_json::Number>(&self.token).ok()?;
         }
+        let boolean = match self.token.as_slice() {
+            b"true" => Some(true),
+            b"false" => Some(false),
+            _ => None,
+        };
         self.token.clear();
         self.lex = Lex::Start;
-        self.accept(Token::Atom)
+        self.accept(Token::Atom(boolean))
     }
 
     fn accept(&mut self, token: Token) -> Option<()> {
@@ -379,6 +386,7 @@ impl Parser {
                         paths,
                         row_index: scan.row_index,
                         include_file_paths: scan.include_file_paths,
+                        glob: scan.glob.unwrap_or(true),
                     });
                 }
             }
@@ -441,7 +449,8 @@ impl Parser {
                 }
                 _ => {}
             },
-            Atom => {}
+            Atom(glob) if matches!(slot, Glob) => self.scan.glob = Some(glob?),
+            Atom(_) => {}
             _ => return None,
         }
         Some(())
@@ -471,6 +480,7 @@ impl Parser {
             }
             (Scan, "unified_scan_args") => ScanArgs,
             (ScanArgs, "row_index") => RowIndex,
+            (ScanArgs, "glob") => Glob,
             (RowIndex, "name") => ScanString(ScanField::RowIndex),
             (ScanArgs, "include_file_paths") => ScanString(ScanField::IncludeFilePaths),
             (Plan, "Join") if !self.read_scans => {

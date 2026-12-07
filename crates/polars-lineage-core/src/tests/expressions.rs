@@ -84,7 +84,6 @@ fn aggregation_masking_is_limited_to_discarding_original_values() {
     for (name, masking) in [
         ("count", true),
         ("n_unique", true),
-        ("len", true),
         ("null_count", true),
         ("approx_n_unique", true),
         ("sum", false),
@@ -112,6 +111,24 @@ fn aggregation_masking_is_limited_to_discarding_original_values() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn expression_len_masks_row_count() {
+    let out = expressions([
+        col("a"),
+        ExprNode::Agg {
+            name: "len".into(),
+            args: vec![0],
+        },
+    ]);
+    let [row_count] = deps(&out, "out") else {
+        panic!("expected a row count dependency");
+    };
+    assert_eq!(row_count.field, "*");
+    assert!(row_count.transformations.iter().any(|step| {
+        step.r#type == Indirect && step.subtype == Some(Aggregation) && step.masking
+    }));
 }
 
 #[test]

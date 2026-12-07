@@ -5,8 +5,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use super::{
-    plan_json::PlanWriter, string, unoptimized_ldf, FieldSchema, NodeId, PendingNode, PlanNode,
-    Walker,
+    plan_json::PlanWriter, unoptimized_ldf, FieldSchema, NodeId, PendingNode, PlanNode, Walker,
 };
 
 const MAX_EXPANDED_NODES: usize = 4_096;
@@ -16,6 +15,34 @@ pub(super) struct IpcScan {
     pub paths: Vec<String>,
     pub row_index: Option<String>,
     pub include_file_paths: Option<String>,
+    pub glob: bool,
+}
+
+impl IpcScan {
+    fn has_glob_pattern(&self) -> bool {
+        self.paths.iter().any(|path| path.contains(['*', '?', '[']))
+    }
+}
+
+fn expand_local_paths(py: Python<'_>, paths: &[String]) -> PyResult<Vec<String>> {
+    // The IPC visitor hides its paths and the formatter can truncate them or
+    // include literal commas. A schema-only CSV scan uses the same Polars
+    // path expansion and exposes the ordered paths without parsing IPC data.
+    if paths.iter().any(|path| path.contains("://")) {
+        return Err(PyNotImplementedError::new_err("cloud IPC glob"));
+    }
+    let polars = py.import("polars")?;
+    let schema = PyDict::new(py);
+    schema.set_item("placeholder", polars.getattr("Int64")?)?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("schema", schema)?;
+    let frame = polars
+        .getattr("scan_csv")?
+        .call((paths.to_vec(),), Some(&kwargs))?;
+    let nt = unoptimized_ldf(&frame)?.call_method0("visit")?;
+    nt.call_method0("view_current_node")?
+        .getattr("paths")?
+        .extract()
 }
 
 impl<'py> Walker<'_, 'py> {
@@ -104,21 +131,22 @@ impl<'py> Walker<'_, 'py> {
             }
         }
 
-        let serialized = if sizes[&root] <= MAX_EXPANDED_NODES
-            && self.plan_serialization_preflight(|_, _| Ok(()))?
-        {
-            // Serialization does not run schema callbacks. A rejected DSL
-            // cannot prove the formatter would visit the same scans again.
-            let Ok(Some(serialized)) = self.serialized_ipc_scans() else {
-                return Ok(BTreeMap::new());
-            };
-            if ids.len() == serialized.len() {
-                return Ok(ids.into_iter().zip(serialized).collect());
-            }
-            serialized
-        } else {
-            Vec::new()
+        if sizes[&root] > MAX_EXPANDED_NODES || !self.plan_serialization_preflight(|_, _| Ok(()))? {
+            return Ok(BTreeMap::new());
+        }
+        // Only a clean serialization rules out PipeWithSchema before another
+        // plan conversion. Preflight alone sees the IR after callbacks ran.
+        let Ok(Some(mut serialized)) = self.serialized_ipc_scans() else {
+            return Ok(BTreeMap::new());
         };
+        if ids.len() == serialized.len() && !serialized.iter().any(IpcScan::has_glob_pattern) {
+            return Ok(ids.into_iter().zip(serialized).collect());
+        }
+        for scan in &mut serialized {
+            if scan.glob && scan.has_glob_pattern() {
+                scan.paths = expand_local_paths(py, &scan.paths)?;
+            }
+        }
 
         let plan: String = unoptimized_ldf(self.frame)?
             .call_method0("describe_optimized_plan")?
@@ -142,44 +170,9 @@ impl<'py> Walker<'_, 'py> {
             }
         }
 
-        if let Some(aligned) = align_ipc_scans(&scans, &serialized) {
-            return Ok(ids.into_iter().zip(aligned).collect());
-        }
-        let mut result = BTreeMap::new();
-        for (id, scan) in ids.into_iter().zip(scans) {
-            if scan.count.is_some() {
-                continue;
-            }
-            let mut matches = serialized.iter().filter(|candidate| {
-                candidate.row_index.as_deref() == scan.row_index
-                    && candidate.paths.join(", ") == scan.display
-            });
-            let recovered = if let Some(candidate) = matches.next() {
-                if matches.any(|other| other != candidate) {
-                    continue;
-                }
-                candidate.clone()
-            } else {
-                if scan.display.contains(", ") {
-                    continue;
-                }
-                self.nt.call_method1("set_node", (id,))?;
-                let schema = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
-                if let Some((_, dtype)) = schema.iter().last() {
-                    // The formatter omits generated file-path columns.
-                    if string(&dtype.call_method0("base_type")?)? == "String" {
-                        continue;
-                    }
-                }
-                IpcScan {
-                    paths: vec![scan.display.to_owned()],
-                    row_index: scan.row_index.map(str::to_owned),
-                    include_file_paths: None,
-                }
-            };
-            result.insert(id, recovered);
-        }
-        Ok(result)
+        Ok(align_ipc_scans(&scans, &serialized)
+            .map(|aligned| ids.into_iter().zip(aligned).collect())
+            .unwrap_or_default())
     }
 
     fn serialized_ipc_scans(&self) -> PyResult<Option<Vec<IpcScan>>> {
@@ -330,6 +323,7 @@ fn align_ipc_scans(
             paths,
             row_index: first.row_index,
             include_file_paths: first.include_file_paths,
+            glob: first.glob,
         });
     }
     // Only use serialized metadata if the entire sequence agrees with the IR,
