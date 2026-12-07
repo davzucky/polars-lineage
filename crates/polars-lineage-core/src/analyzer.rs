@@ -33,7 +33,16 @@ struct NodeLineage {
     schema_node: Option<NodeId>,
     dataset_lineage: Vec<InputFieldDep>,
     rows: RowSources,
+    height_kind: FrameHeightKind,
     sort_domain: SortDomain,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FrameHeightKind {
+    // Includes deterministic singletons, which can broadcast in projections.
+    #[default]
+    Unknown,
+    FixedNonOne,
 }
 
 #[derive(Clone, Default)]
@@ -231,25 +240,27 @@ impl RowSources {
         }
     }
 
-    fn has_height_dependencies(&self) -> bool {
-        let (presence, multiplicity) = self.height_parts();
-        !presence.is_empty()
-            || !multiplicity.is_empty()
-            || self
-                .column_rows
-                .values()
-                .any(|rows| rows.has_height_dependencies())
+    fn clear_height(&mut self) {
+        self.height = Some((Provenance::default(), Provenance::default()));
+        for rows in self.column_rows.values_mut() {
+            Rc::make_mut(rows).clear_height();
+        }
     }
 
-    fn clear_height(&mut self) {
+    fn height_scope(&self) -> Self {
         let (presence, multiplicity) = self.height_parts();
-        if !presence.is_empty() || !multiplicity.is_empty() {
-            self.height = Some((Provenance::default(), Provenance::default()));
+        RowSources {
+            presence: presence.clone(),
+            multiplicity: multiplicity.clone(),
+            ..self.frame_scope()
         }
+    }
+
+    fn share_height(&mut self, frame: &Self) {
+        let (presence, multiplicity) = frame.height_parts();
+        self.height = Some((presence.clone(), multiplicity.clone()));
         for rows in self.column_rows.values_mut() {
-            if rows.has_height_dependencies() {
-                Rc::make_mut(rows).clear_height();
-            }
+            Rc::make_mut(rows).share_height(frame);
         }
     }
 
@@ -812,7 +823,15 @@ impl Analyzer<'_> {
                 }
                 value
             }
-            Union { inputs, .. } | HConcat { inputs, .. } | Opaque { inputs, .. } => {
+            Opaque {
+                inputs,
+                description,
+                ..
+            } => {
+                let inputs: Vec<_> = inputs.iter().map(|&input| self.get(input)).collect();
+                opaque_node(schema, &inputs, description)
+            }
+            Union { inputs, .. } | HConcat { inputs, .. } => {
                 let branches: Vec<_> = inputs.iter().map(|&input| self.get(input)).collect();
                 let mut value = NodeLineage::default();
                 value.inherit(&branches);
@@ -849,6 +868,17 @@ impl Analyzer<'_> {
                         }
                     }
                     HConcat { strict, .. } => {
+                        let fixed = |branch: &Rc<NodeLineage>| {
+                            branch.height_kind == FrameHeightKind::FixedNonOne
+                        };
+                        // Strict concat requires equal lengths. Extending concat
+                        // instead takes the maximum and can pad a fixed arm.
+                        if (*strict && branches.iter().any(fixed))
+                            || (!branches.is_empty() && branches.iter().all(fixed))
+                        {
+                            value.height_kind = FrameHeightKind::FixedNonOne;
+                            value.rows.clear_height();
+                        }
                         // Sequences created after the concat align with its output
                         // positions. Compare those positions to each operand's order.
                         value
@@ -856,21 +886,25 @@ impl Analyzer<'_> {
                             .branch_order
                             .insert((id, None), Provenance::default());
                         let padding = (!strict && inputs.len() > 1).then(|| {
-                            Rc::new(value.rows.all().indirect(None, "horizontal concat padding"))
+                            Rc::new(
+                                value
+                                    .rows
+                                    .height()
+                                    .indirect(None, "horizontal concat padding"),
+                            )
                         });
                         let branch_rows: Vec<_> = branches
                             .iter()
                             .enumerate()
                             .map(|(index, branch)| {
-                                let height = if *strict { &branch.rows } else { &value.rows };
-                                let mut rows = RowSources {
-                                    presence: height.presence.clone(),
-                                    multiplicity: height.multiplicity.clone(),
-                                    height: height.height.clone(),
-                                    ordering: branch.rows.ordering.clone(),
-                                    epochs: branch.rows.epochs.clone(),
-                                    ..RowSources::default()
-                                };
+                                let mut rows = branch.rows.frame_scope();
+                                if let Some(padding) = &padding {
+                                    rows.add_presence(padding.as_ref().clone());
+                                    rows.include_multiplicity_in_presence();
+                                }
+                                if !strict || value.height_kind == FrameHeightKind::FixedNonOne {
+                                    rows.share_height(&value.rows);
+                                }
                                 rows.record_branch_order((id, Some(index)));
                                 Rc::new(rows)
                             })
@@ -899,9 +933,13 @@ impl Analyzer<'_> {
                             let rows = match branch.rows.column_rows.get(&field.name) {
                                 Some(rows) => {
                                     let mut rows = rows.as_ref().clone();
-                                    if !strict {
-                                        rows.add_presence(value.rows.presence.clone());
+                                    if let Some(padding) = &padding {
+                                        rows.add_presence(padding.as_ref().clone());
                                         rows.include_multiplicity_in_presence();
+                                    }
+                                    if !strict || value.height_kind == FrameHeightKind::FixedNonOne
+                                    {
+                                        rows.share_height(&value.rows);
                                     }
                                     rows.record_branch_order((id, Some(index)));
                                     Rc::new(rows)
@@ -911,9 +949,6 @@ impl Analyzer<'_> {
                             value.rows.column_rows.insert(field.name.clone(), rows);
                             value.columns.insert(field.name.clone(), source);
                         }
-                    }
-                    Opaque { description, .. } => {
-                        value.columns = opaque_columns(schema, &branches, description);
                     }
                     _ => unreachable!(),
                 }
@@ -964,14 +999,47 @@ impl Analyzer<'_> {
                 let mut sibling_height = None;
                 let mut fixed_height = false;
                 let mut anchors_frame = retains_input;
+                let carry_input_membership =
+                    retains_input && !upstream.rows.all().without_row_counts().is_empty();
                 if !matches!(node, Reduce { .. }) {
                     let height =
                         expressions.projection_height(exprs.iter().map(|expr| expr.expr))?;
-                    fixed_height = height.fixed_non_one;
                     if !retains_input {
                         value.rows = height.rows(&upstream.rows);
                     }
+                    // Any full-height operand anchors a materialized non-singleton.
+                    // A one-row input can still broadcast to a longer sibling.
+                    anchors_frame |= height.preserves_input_height();
+                    if !anchors_frame {
+                        for expr in exprs {
+                            if expressions
+                                .projection_height([expr.expr])?
+                                .preserves_input_height()
+                            {
+                                anchors_frame = true;
+                                break;
+                            }
+                        }
+                    }
+                    fixed_height = height.fixed_non_one
+                        || (anchors_frame && upstream.height_kind == FrameHeightKind::FixedNonOne);
                     if fixed_height {
+                        value.height_kind = FrameHeightKind::FixedNonOne;
+                        // An unscoped column already inherits the frame's row
+                        // count. Give it a separate scope when it also carries
+                        // source-dependent row selection into the fixed frame.
+                        if carry_input_membership {
+                            let mut inherited = upstream.rows.frame_scope();
+                            inherited.clear_height();
+                            let inherited = Rc::new(inherited);
+                            for name in upstream.columns.keys() {
+                                value
+                                    .rows
+                                    .column_rows
+                                    .entry(name.clone())
+                                    .or_insert_with(|| Rc::clone(&inherited));
+                            }
+                        }
                         value.rows.clear_height();
                     } else {
                         value
@@ -987,20 +1055,6 @@ impl Analyzer<'_> {
                     }
                     if !retains_input && !height.effects.ordering.is_empty() {
                         value.rows.record_position_order(id);
-                    }
-                    // A frame-height operand anchors alignment, even when a
-                    // fixed-length sibling determines the output height.
-                    anchors_frame |= height.preserves_input_height();
-                    if !anchors_frame {
-                        for expr in exprs {
-                            if expressions
-                                .projection_height([expr.expr])?
-                                .preserves_input_height()
-                            {
-                                anchors_frame = true;
-                                break;
-                            }
-                        }
                     }
                     if anchors_frame && sibling_height.is_none() {
                         value.sort_domain = upstream.sort_domain.clone();
@@ -1028,12 +1082,17 @@ impl Analyzer<'_> {
                                 .bindings
                                 .insert(expr.output_name.clone(), binding);
                         }
+                        let height = expressions.projection_height([expr.expr])?;
                         let mut rows = expressions.projected_rows(expr.expr)?;
-                        if rows.is_none() && fixed_height {
-                            let height = expressions.projection_height([expr.expr])?;
-                            if !retains_input || !height.inherits_input {
-                                rows = Some(height.rows(&upstream.rows));
-                            }
+                        let separate_fixed_scope = fixed_height
+                            && (!height.inherits_input || !retains_input || carry_input_membership);
+                        if rows.is_none()
+                            && (separate_fixed_scope
+                                || (anchors_frame
+                                    && !height.inherits_input
+                                    && upstream.rows.height.is_some()))
+                        {
+                            rows = Some(height.rows(&upstream.rows));
                         }
                         if let Some(mut rows) = rows {
                             // All output columns share the projection's height.
@@ -1044,13 +1103,12 @@ impl Analyzer<'_> {
                                     rows.add_presence(presence.clone());
                                     rows.add_multiplicity(multiplicity.clone());
                                 }
-                                if anchors_frame
-                                    && !expressions.projection_height([expr.expr])?.inherits_input
-                                {
-                                    rows.add_presence(upstream.rows.presence.clone());
-                                    rows.add_multiplicity(upstream.rows.multiplicity.clone());
+                                if anchors_frame && !height.inherits_input {
+                                    let (presence, multiplicity) = upstream.rows.height_parts();
+                                    rows.add_presence(presence.clone());
+                                    rows.add_multiplicity(multiplicity.clone());
                                     if upstream.rows.height.is_some() {
-                                        rows.height = value.rows.height.clone();
+                                        rows.share_height(&value.rows);
                                     }
                                 }
                             }
@@ -1208,6 +1266,7 @@ impl Analyzer<'_> {
                 ..
             } => {
                 let mut value = self.get(*input).as_ref().clone();
+                value.height_kind = FrameHeightKind::Unknown;
                 let key_rows = if value.rows.column_rows.is_empty() {
                     None
                 } else {
@@ -1250,6 +1309,11 @@ impl Analyzer<'_> {
                 value
             }
             MapFunction {
+                input,
+                function: MapFunctionKind::Other { name },
+                ..
+            } => opaque_node(schema, &[self.get(*input)], name),
+            MapFunction {
                 input, function, ..
             } => {
                 let upstream = self.get(*input);
@@ -1263,13 +1327,14 @@ impl Analyzer<'_> {
                         .get(input)
                         .ok_or(LineageError::MissingNode(*input))?
                         .schema(),
-                    &upstream,
+                    &upstream.columns,
                     &mut rows,
                 )?;
                 let mut value = NodeLineage {
                     columns,
                     dataset_lineage: upstream.dataset_lineage.clone(),
                     rows,
+                    height_kind: upstream.height_kind,
                     sort_domain: if matches!(function, MapFunctionKind::Hint) {
                         upstream.sort_domain.clone()
                     } else {
@@ -1282,15 +1347,20 @@ impl Analyzer<'_> {
                     preserves_rows,
                 } = function
                 {
-                    value.rows.column_rows.clear();
+                    value.height_kind = FrameHeightKind::Unknown;
                     let exploded = columns
                         .iter()
                         .map(|name| {
                             column(&upstream.columns, id, name).map(Provenance::list_length)
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    let cardinality =
-                        Provenance::merge(exploded).indirect(None, "explode row cardinality");
+                    let mut cardinality = Provenance::merge(exploded);
+                    let names = columns.iter().cloned().collect();
+                    if let Some(rows) = upstream.rows.for_columns(&names) {
+                        let membership = rows.all().without_covered_row_counts(&cardinality);
+                        cardinality = cardinality.with_control(&membership);
+                    }
+                    let cardinality = cardinality.indirect(None, "explode row cardinality");
                     value.dataset_lineage.extend(cardinality.dependencies());
                     if *preserves_rows {
                         value.rows.add_multiplicity(cardinality);
@@ -1309,9 +1379,6 @@ impl Analyzer<'_> {
                         &Provenance::default(),
                     );
                     value.rows.column_rows.insert(name.clone(), Rc::new(rows));
-                } else if matches!(function, MapFunctionKind::Other { .. }) {
-                    value.rows.column_rows.clear();
-                    value.rows.include_multiplicity_in_presence();
                 } else if let MapFunctionKind::Rename {
                     existing,
                     new_names,
@@ -1326,6 +1393,7 @@ impl Analyzer<'_> {
                         }
                     }
                 } else if matches!(function, MapFunctionKind::Unpivot { .. }) {
+                    value.height_kind = FrameHeightKind::Unknown;
                     value.rows.column_rows.clear();
                 }
                 value
@@ -1341,6 +1409,7 @@ impl Analyzer<'_> {
             Cache { input, .. } => self.get(*input).as_ref().clone(),
             Slice { input, .. } => {
                 let mut value = self.get(*input).as_ref().clone();
+                value.height_kind = FrameHeightKind::Unknown;
                 value.rows.include_multiplicity_in_presence();
                 value.rows.include_ordering_in_presence();
                 value
@@ -1458,6 +1527,7 @@ impl Analyzer<'_> {
         subtype: TransformationSubtype,
         description: &str,
     ) -> Result<(), LineageError> {
+        value.height_kind = FrameHeightKind::Unknown;
         let mut expressions = self.expressions(id, value);
         let deps = expressions.value(predicate.expr)?;
         let predicate_rows = if value.rows.column_rows.is_empty() {
@@ -1722,22 +1792,48 @@ fn union_columns(schema: &[FieldSchema], branches: &[Rc<NodeLineage>]) -> Column
         .collect()
 }
 
-fn opaque_columns(
+fn opaque_node(
     schema: &[FieldSchema],
     inputs: &[Rc<NodeLineage>],
     description: &str,
-) -> Columns {
+) -> NodeLineage {
     let inferred = format!("inferred: {description}");
-    // An opaque transformation can replace values while keeping names and types.
-    let mut all = Provenance::merge(
+    let values = Provenance::merge(
         inputs
             .iter()
-            .flat_map(|branch| branch.columns.values().cloned()),
-    )
-    .direct(Transform, &inferred, false);
-    all.inferred = true;
-    schema
-        .iter()
-        .map(|field| (field.name.clone(), all.clone()))
-        .collect()
+            .flat_map(|branch| branch.columns.values().map(Provenance::output_value)),
+    );
+    let mut rows: Vec<_> = inputs.iter().map(|input| &input.rows).collect();
+    let mut controls = Vec::new();
+    while let Some(scope) = rows.pop() {
+        controls.extend([scope.all(), scope.height(), scope.ordering.clone()]);
+        rows.extend(scope.column_rows.values().map(Rc::as_ref));
+    }
+    let controls = Provenance::merge(controls);
+    let column_controls = controls.clone().without_covered_row_counts(&values);
+    let mut column = values
+        .clone()
+        .direct(Transform, &inferred, false)
+        .with_control(&column_controls.indirect(None, &inferred));
+    column.inferred = true;
+
+    // Even a fixed-size input can be reordered, duplicated or removed.
+    let mut rows = Provenance::merge([values, controls]).indirect(None, &inferred);
+    rows.inferred = true;
+    NodeLineage {
+        columns: schema
+            .iter()
+            .map(|field| (field.name.clone(), column.clone()))
+            .collect(),
+        rows: RowSources {
+            presence: rows.clone(),
+            ordering: rows,
+            ..RowSources::default()
+        },
+        dataset_lineage: inputs
+            .iter()
+            .flat_map(|input| input.dataset_lineage.iter().cloned())
+            .collect(),
+        ..NodeLineage::default()
+    }
 }

@@ -7345,7 +7345,7 @@ def test_projection_height_for_unknown_and_fixed_expressions(k: int, validate_ev
         (pl.int_range(3).sort_by(pl.int_range(3)), 1, 3, set()),
         (pl.struct(v=pl.int_range(3), q=pl.lit(0)).struct.field("v"), 1, 3, set()),
         (x.gather([0]), k, k, {"A.n"}),
-        (x.gather(idx), 1, 3, {"A.*", "A.idx", "A.n"}),
+        (x.gather(idx), 1, 3, {"A.*", "A.n"}),
         (pl.linear_space(0, 1, m.max()), 1, k, {"A.m", "A.n"}),
     ]:
         # Use a data-dependent singleton for the control cases.

@@ -7,7 +7,7 @@ use crate::model::TransformationSubtype::Join;
 use crate::LineageError;
 
 use super::provenance::{Columns, Provenance};
-use super::{Analyzer, NodeLineage, OrderEpoch, RowSources};
+use super::{Analyzer, FrameHeightKind, NodeLineage, OrderEpoch, RowSources};
 
 impl Analyzer<'_> {
     pub(super) fn join(
@@ -215,7 +215,15 @@ impl Analyzer<'_> {
         }
 
         value.inherit(&[left.clone(), right.clone()]);
-        if !cartesian {
+        if cartesian {
+            // Multiplying a non-singleton by any fixed count cannot produce one row.
+            if value.rows.height().is_empty()
+                && (left.height_kind == FrameHeightKind::FixedNonOne
+                    || right.height_kind == FrameHeightKind::FixedNonOne)
+            {
+                value.height_kind = FrameHeightKind::FixedNonOne;
+            }
+        } else {
             // Key matches depend on membership even when each input has a fixed size.
             value.rows.height = None;
         }
@@ -239,6 +247,12 @@ impl Analyzer<'_> {
                 for rows in &key_rows {
                     value.rows.activate(rows.clone(), &value.columns);
                 }
+            } else {
+                value.height_kind = if preserves_left {
+                    left.height_kind
+                } else {
+                    right.height_kind
+                };
             }
         }
         if preserved_rows.is_none() || predicate.is_some() {
@@ -430,7 +444,7 @@ impl Analyzer<'_> {
             let (rows, alignment) = input_scope.join_scope(&JoinScope {
                 node: id,
                 is_right,
-                cartesian,
+                cartesian_opposite: cartesian.then_some(&input_frames[1 - side]),
                 input: &input.rows,
                 output: preserved_scope,
                 payload_keys: (matches_payload && !left_on.is_empty()).then_some(keys),
@@ -524,7 +538,7 @@ impl Analyzer<'_> {
 struct JoinScope<'a> {
     node: NodeId,
     is_right: bool,
-    cartesian: bool,
+    cartesian_opposite: Option<&'a RowSources>,
     input: &'a RowSources,
     output: &'a RowSources,
     payload_keys: Option<&'a RowSources>,
@@ -538,7 +552,7 @@ impl RowSources {
         let JoinScope {
             node,
             is_right,
-            cartesian,
+            cartesian_opposite,
             input,
             output,
             payload_keys,
@@ -546,6 +560,7 @@ impl RowSources {
             skip_input_order,
             follows_left_order,
         } = *join;
+        let cartesian = cartesian_opposite.is_some();
         let mut scope = output.frame_scope();
         if let Some(keys) = matched_keys {
             // Right values are matched at the positions of the left keys.
@@ -569,22 +584,27 @@ impl RowSources {
                 .collect();
             scope.branch_order = self.branch_order.clone();
         }
-        if cartesian {
+        if let Some(opposite) = cartesian_opposite {
             scope.cartesian_sides = self.cartesian_sides.clone();
             scope.cartesian_sides.insert((node, is_right));
+            let (presence, multiplicity) = opposite.height_parts();
+            scope.presence = Provenance::merge([self.presence.clone(), presence.clone()]);
+            scope.multiplicity =
+                Provenance::merge([self.multiplicity.clone(), multiplicity.clone()]);
+        } else {
+            scope.presence = Provenance::merge([
+                scope.presence,
+                self.presence
+                    .clone()
+                    .without_covered_row_counts(&input.presence),
+            ]);
+            scope.multiplicity = Provenance::merge([
+                scope.multiplicity,
+                self.multiplicity
+                    .clone()
+                    .without_covered_row_counts(&input.multiplicity),
+            ]);
         }
-        scope.presence = Provenance::merge([
-            scope.presence,
-            self.presence
-                .clone()
-                .without_covered_row_counts(&input.presence),
-        ]);
-        scope.multiplicity = Provenance::merge([
-            scope.multiplicity,
-            self.multiplicity
-                .clone()
-                .without_covered_row_counts(&input.multiplicity),
-        ]);
         let alignment = payload_keys
             .and_then(|keys| Self::paired_order([keys, self]))
             .map(|order| order.indirect(Join, "join payload alignment"));

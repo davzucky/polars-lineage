@@ -7,17 +7,16 @@ use crate::LineageError;
 
 use super::expr::column;
 use super::provenance::{Columns, Provenance};
-use super::{opaque_columns, NodeLineage, RowSources};
+use super::RowSources;
 
 pub(super) fn map_columns(
     id: NodeId,
     function: &MapFunctionKind,
     schema: &[FieldSchema],
     input_schema: &[FieldSchema],
-    input: &Rc<NodeLineage>,
+    columns: &Columns,
     rows: &mut RowSources,
 ) -> Result<Columns, LineageError> {
-    let columns = &input.columns;
     let lookup = |name: &str| column(columns, id, name).cloned();
     let mut output = columns.clone();
     match function {
@@ -147,9 +146,7 @@ pub(super) fn map_columns(
             output.insert(name.clone(), Provenance::default().with_non_null_outer());
         }
         MapFunctionKind::Rechunk | MapFunctionKind::Hint => {}
-        MapFunctionKind::Other { name } => {
-            return Ok(opaque_columns(schema, std::slice::from_ref(input), name))
-        }
+        MapFunctionKind::Other { .. } => unreachable!("opaque map handled by the plan analyzer"),
     }
     Ok(output)
 }

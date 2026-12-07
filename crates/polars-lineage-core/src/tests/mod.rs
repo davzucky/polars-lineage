@@ -1,4 +1,5 @@
 mod expressions;
+mod frame_height;
 mod joins;
 mod operators;
 mod serialization;

@@ -65,7 +65,9 @@ impl ProjectionHeight {
     }
 
     pub fn rows(&self, input: &RowSources) -> RowSources {
-        let mut rows = if self.inherits_input {
+        let mut rows = if self.inherits_input && !self.uses_frame_rows && self.scopes.is_empty() {
+            input.height_scope()
+        } else if self.inherits_input {
             input.frame_scope()
         } else if self.has_series_literal {
             RowSources {
@@ -146,6 +148,12 @@ struct WindowBody {
 pub(super) struct GroupInputs {
     rows: Vec<Rc<RowSources>>,
     observes_membership: bool,
+}
+
+enum RowReferences {
+    Scoped,
+    Aligned,
+    Values,
 }
 
 impl GroupInputs {
@@ -348,13 +356,13 @@ impl<'a> Expressions<'a> {
         &self,
         exprs: impl IntoIterator<Item = ExprId>,
     ) -> Result<Option<RowSources>, LineageError> {
-        self.collect_referenced_rows(exprs, false)
+        self.collect_referenced_rows(exprs, RowReferences::Scoped)
     }
 
     fn collect_referenced_rows(
         &self,
         exprs: impl IntoIterator<Item = ExprId>,
-        include_frame: bool,
+        references: RowReferences,
     ) -> Result<Option<RowSources>, LineageError> {
         let mut scopes = Vec::new();
         let mut visited = BTreeSet::new();
@@ -368,8 +376,18 @@ impl<'a> Expressions<'a> {
                 continue;
             }
             match self.expression(id)? {
-                ExprNode::Column(_) | ExprNode::Element if include_frame => {
+                ExprNode::Column(_) | ExprNode::Element
+                    if matches!(references, RowReferences::Aligned) =>
+                {
                     scopes.push(Rc::new(self.row_sources.frame_scope()));
+                }
+                ExprNode::Agg { .. }
+                | ExprNode::MinMaxBy { .. }
+                | ExprNode::Gather { scalar: true, .. }
+                    if matches!(references, RowReferences::Values) =>
+                {
+                    // Reductions already recorded the rows their scalar
+                    // value reads. In particular, len reads only height.
                 }
                 ExprNode::Opaque {
                     referenced_columns, ..
@@ -1047,8 +1065,9 @@ impl<'a> Expressions<'a> {
                     ..
                 } => {
                     if *explode_mapping {
+                        let partition_by = self.varying_partition_keys(partition_by)?;
                         height.uses_frame_rows = true;
-                        let mut partition = self.window_partitions(partition_by)?;
+                        let mut partition = self.window_partitions(&partition_by)?;
                         partition.inferred |= join_mapping;
                         let ordering =
                             if let Some(rows) = self.window_rows.get(&(id, self.nonempty_group)) {
@@ -1102,8 +1121,7 @@ impl<'a> Expressions<'a> {
                     operands.push(*expr);
                     height.order_sensitive |= !self.permutation_equivariant([*expr])?;
                     let operand = self
-                        .get(*expr)
-                        .list_length()
+                        .with_cardinality_rows(self.get(*expr).list_length(), [*expr])?
                         .indirect(None, "explode row cardinality");
                     if *preserves_rows {
                         multiplicity.push(operand);
@@ -1114,21 +1132,9 @@ impl<'a> Expressions<'a> {
                 }
                 Gather { scalar: true, .. } => {}
                 Gather { idx, .. } => {
-                    if let Literal {
-                        known_len: Some(len),
-                        ..
-                    } = self.unaliased(*idx)?
-                    {
-                        height.fixed_non_one |= binds_height && *len != 1;
-                    } else {
-                        presence.push(
-                            self.get(*idx)
-                                .indirect(FilterEffect, "gather index cardinality"),
-                        );
-                    }
+                    // Integer gather emits one value (possibly null) per index.
+                    // The index expression's shape supplies the entire height.
                     operands.push(*idx);
-                    height.may_drop_rows = true;
-                    height.order_sensitive |= !self.permutation_equivariant([*idx])?;
                 }
                 Sort { expr } | SortBy { expr, .. } => {
                     let sort = &self.sort_rows[&(id, self.nonempty_group)];
@@ -1158,7 +1164,10 @@ impl<'a> Expressions<'a> {
                     operands.extend([*input, *by]);
                     height.may_drop_rows = true;
                     height.order_sensitive |= !self.permutation_equivariant([*input, *by])?;
-                    value_controls.push(self.get(*by).indirect(FilterEffect, "filter predicate"));
+                    value_controls.push(
+                        self.with_cardinality_rows(self.get(*by), [*by])?
+                            .indirect(FilterEffect, "filter predicate"),
+                    );
                 }
                 Slice {
                     input,
@@ -1205,7 +1214,6 @@ impl<'a> Expressions<'a> {
                 {
                     // Positions have a separate alignment even when they match frame height.
                     height.inherits_input = true;
-                    height.uses_frame_rows = true;
                 }
                 Function {
                     name,
@@ -1241,6 +1249,11 @@ impl<'a> Expressions<'a> {
                             }
                             ("drop_nulls" | "drop_nans", _) => self.unordered_values(args),
                             _ => self.many(args),
+                        };
+                        let controls = if uses_rows {
+                            self.with_cardinality_rows(controls, height_operands(name, args))?
+                        } else {
+                            controls
                         };
                         presence.push(
                             controls.indirect(FilterEffect, &format!("{name} row cardinality")),
@@ -2167,8 +2180,11 @@ impl<'a> Expressions<'a> {
         }
         let mut scopes = Vec::new();
         for operand in operands {
+            if !include_aggregates && self.is_frame_constant_scalar(operand)? {
+                continue;
+            }
             scopes.extend(if include_aggregates {
-                self.collect_referenced_rows([operand], true)?
+                self.collect_referenced_rows([operand], RowReferences::Aligned)?
             } else {
                 self.alignment_scope(operand)?
             });
@@ -2216,9 +2232,6 @@ impl<'a> Expressions<'a> {
     }
 
     fn window_partitions(&self, keys: &[ExprId]) -> Result<Provenance, LineageError> {
-        if self.frame_scalar_partition(keys)? {
-            return Ok(Provenance::default());
-        }
         let mut deps = Provenance::merge(
             keys.iter()
                 .map(|&key| self.get(key).into_list_value().without_row_order()),
@@ -2229,6 +2242,16 @@ impl<'a> Expressions<'a> {
             deps = deps.with_control(&controls);
         }
         Ok(deps.indirect(Window, "window partition"))
+    }
+
+    fn varying_partition_keys(&self, keys: &[ExprId]) -> Result<Vec<ExprId>, LineageError> {
+        let mut varying = Vec::new();
+        for &key in keys {
+            if !self.is_frame_constant_scalar(key)? {
+                varying.push(key);
+            }
+        }
+        Ok(varying)
     }
 
     fn has_ordered_window_scope(&self, id: ExprId) -> Result<bool, LineageError> {
@@ -2249,13 +2272,14 @@ impl<'a> Expressions<'a> {
             unreachable!()
         };
         let mut rows = self.row_sources.as_ref().clone();
-        let scalar_partition = self.frame_scalar_partition(partition_by)?;
+        let partition_by = self.varying_partition_keys(partition_by)?;
+        let scalar_partition = partition_by.is_empty();
         if !order_by.is_empty() || !scalar_partition {
             rows.reverse_domain = ReverseDomain::Expression(self.node, id);
         }
         if !scalar_partition && rows.height().is_empty() {
             // A fixed-height frame can still have variable-sized partitions.
-            rows.add_multiplicity(self.window_partitions(partition_by)?);
+            rows.add_multiplicity(self.window_partitions(&partition_by)?);
         }
         let group_to_rows = matches!(
             self.expression(id)?,
@@ -2316,6 +2340,21 @@ impl<'a> Expressions<'a> {
                 value.into_list_value()
             })
             .chain(settings.iter().map(|&id| self.get(id).into_list_value())),
+        )
+    }
+
+    fn with_cardinality_rows(
+        &self,
+        values: Provenance,
+        operands: impl IntoIterator<Item = ExprId>,
+    ) -> Result<Provenance, LineageError> {
+        Ok(
+            if let Some(rows) = self.collect_referenced_rows(operands, RowReferences::Values)? {
+                let membership = rows.all().without_covered_row_counts(&values);
+                values.with_control(&membership)
+            } else {
+                values
+            },
         )
     }
 
@@ -3043,7 +3082,8 @@ impl<'a> Expressions<'a> {
                         && height.preserves_input_height()
                         && !self.permutation_equivariant([*function])?);
                 let one_row_per_group = height.is_fixed() && !height.has_series_literal;
-                let scalar_partition = self.frame_scalar_partition(partition_by)?;
+                let partition_by = self.varying_partition_keys(partition_by)?;
+                let scalar_partition = partition_by.is_empty();
                 let scatters_in_input_order =
                     !*rolling && !*explode_mapping && !*join_mapping && row_local;
                 let body_permutation = *explode_mapping
@@ -3072,7 +3112,7 @@ impl<'a> Expressions<'a> {
                         .iter()
                         .chain(order_by.iter().filter(|_| !ordering.is_empty()))
                     {
-                        scopes.extend(self.collect_referenced_rows([key], true)?);
+                        scopes.extend(self.collect_referenced_rows([key], RowReferences::Aligned)?);
                     }
                     alignment = Self::paired_scope_control(&scopes);
                 }
@@ -3134,7 +3174,7 @@ impl<'a> Expressions<'a> {
                             };
                             let epoch = self.exploded_window_epoch(
                                 id,
-                                partition_by,
+                                &partition_by,
                                 order_by,
                                 *order_options,
                                 body_order,
@@ -3166,7 +3206,7 @@ impl<'a> Expressions<'a> {
                             // The body is scattered to the current group positions.
                             // Reducing it alone need not observe this alignment.
                             let epoch =
-                                self.scattered_window_epoch(id, partition_by, scatter_order)?;
+                                self.scattered_window_epoch(id, &partition_by, scatter_order)?;
                             let order = Provenance::merge(
                                 std::iter::once(rows.ordering.clone())
                                     .chain(body_rows.map(|body| body.ordering))
@@ -3189,7 +3229,7 @@ impl<'a> Expressions<'a> {
                 {
                     return Ok(Rc::new(value));
                 }
-                let partition = self.window_partitions(partition_by)?;
+                let partition = self.window_partitions(&partition_by)?;
                 let length = if produces_list {
                     let length = height
                         .rows(&self.row_sources)
@@ -3374,10 +3414,11 @@ impl<'a> Expressions<'a> {
                 self.get(*by).indirect(Filter, "filter predicate"),
             ),
             ExprNode::Gather { expr, idx, scalar } => {
+                let indices = self.with_cardinality_rows(self.get(*idx), [*idx])?;
                 let mut value = self.select_positions(
                     *expr,
                     "gather",
-                    self.get(*idx).indirect(Filter, "gather indices"),
+                    indices.indirect(Filter, "gather indices"),
                 )?;
                 if *scalar {
                     let rows = self
