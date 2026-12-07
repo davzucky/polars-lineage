@@ -216,41 +216,80 @@ impl Analyzer<'_> {
 
         let empty_left = is_provably_empty(&left);
         let empty_right = is_provably_empty(&right);
+        let empty_output = match join_type {
+            JoinKind::Inner | JoinKind::Semi | JoinKind::Cross | JoinKind::IeJoin => {
+                empty_left || empty_right
+            }
+            JoinKind::Left | JoinKind::Anti | JoinKind::AsOf => empty_left,
+            JoinKind::Right => empty_right,
+            JoinKind::Full => empty_left && empty_right,
+            JoinKind::Other(_) => false,
+        };
+        if empty_output {
+            value.exact_height = Some(0);
+            value.inherit(&[left.clone(), right.clone()]);
+            value.rows = RowSources::default();
+            value.add_dataset_lineage(key_deps, Join, "join key");
+            return Ok(value);
+        }
         if predicate.is_none() {
             let preserved = match join_type {
-                JoinKind::Left if empty_right => Some((&left, &dropped_left, false)),
-                JoinKind::Right if empty_left => Some((&right, &dropped_right, true)),
+                JoinKind::Left | JoinKind::Full | JoinKind::Anti | JoinKind::AsOf
+                    if empty_right =>
+                {
+                    Some((&left, &dropped_left, false))
+                }
+                JoinKind::Right | JoinKind::Full if empty_left => {
+                    Some((&right, &dropped_right, true))
+                }
                 _ => None,
             };
             if let Some((input, dropped, is_right)) = preserved {
-                let mut columns: Columns = schema
+                let mut result = input.as_ref().clone();
+                result.columns = schema
                     .iter()
                     .map(|field| (field.name.clone(), Provenance::all_null()))
                     .collect();
-                let mut rows = input.rows.clone();
-                rows.column_rows.clear();
+                result.rows.column_rows.clear();
+                result.collected_heights.clear();
                 for (name, source) in &input.columns {
-                    if dropped.contains(name.as_str()) {
+                    let coalesced = (is_right && *join_type == JoinKind::Full)
+                        .then(|| {
+                            keys.iter().flatten().find_map(|&(l, r)| {
+                                (r == name && coalesced_full_keys.contains(l)).then_some(l)
+                            })
+                        })
+                        .flatten();
+                    let output = if let Some(key) = coalesced {
+                        Cow::Borrowed(key)
+                    } else if dropped.contains(name.as_str()) {
                         continue;
-                    }
-                    let output = if is_right {
+                    } else if is_right {
                         right_output_name(name, suffix, &left.columns, &dropped_left)
                     } else {
                         Cow::Borrowed(name.as_str())
                     };
-                    columns.insert(output.to_string(), source.clone());
+                    result.columns.insert(output.to_string(), source.clone());
                     if let Some(scope) = input.rows.column_rows.get(name) {
-                        rows.column_rows
-                            .insert(output.into_owned(), Rc::clone(scope));
+                        result
+                            .rows
+                            .column_rows
+                            .insert(output.to_string(), Rc::clone(scope));
+                    }
+                    if let Some(height) = input.collected_heights.get(name) {
+                        result
+                            .collected_heights
+                            .insert(output.into_owned(), height.clone());
                     }
                 }
-                return Ok(NodeLineage {
-                    columns,
-                    rows,
-                    exact_height: input.exact_height,
-                    dataset_lineage: input.dataset_lineage.clone(),
-                    ..NodeLineage::default()
-                });
+                result.dataset_lineage = left
+                    .dataset_lineage
+                    .iter()
+                    .chain(&right.dataset_lineage)
+                    .cloned()
+                    .collect();
+                result.add_dataset_lineage(key_deps, Join, "join key");
+                return Ok(result);
             }
         }
 
@@ -552,30 +591,6 @@ impl Analyzer<'_> {
         if let Some(predicate) = predicate.as_ref().filter(|_| cartesian) {
             // Polars can fold a filter into a cross join.
             self.filter_rows(id, &mut value, predicate, Join, "join predicate")?;
-        }
-        let known_height = match join_type {
-            JoinKind::Inner | JoinKind::Semi | JoinKind::Cross | JoinKind::IeJoin
-                if empty_left || empty_right =>
-            {
-                Some((Some(0), Provenance::default()))
-            }
-            JoinKind::Left | JoinKind::Anti | JoinKind::AsOf if empty_left => {
-                Some((Some(0), Provenance::default()))
-            }
-            JoinKind::Right if empty_right => Some((Some(0), Provenance::default())),
-            JoinKind::Left | JoinKind::Anti | JoinKind::Full
-                if empty_right && predicate.is_none() =>
-            {
-                Some((left.exact_height, left.rows.height()))
-            }
-            JoinKind::Right | JoinKind::Full if empty_left && predicate.is_none() => {
-                Some((right.exact_height, right.rows.height()))
-            }
-            _ => None,
-        };
-        if let Some((exact, height)) = known_height {
-            value.exact_height = exact;
-            value.rows.set_height(height, Provenance::default());
         }
         if value.exact_height.is_some() {
             value.rows.clear_height();

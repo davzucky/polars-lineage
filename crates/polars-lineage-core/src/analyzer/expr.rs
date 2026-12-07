@@ -28,6 +28,7 @@ pub(super) struct ProjectionHeight {
     has_struct_height_controls: bool,
     scopes: Vec<Rc<RowSources>>,
     uses_frame_rows: bool,
+    materializes_padding: bool,
     pub effects: RowSources,
     // These controls are already reported on the projected value.
     pub value_controls: Provenance,
@@ -92,6 +93,7 @@ impl ProjectionHeight {
         } else {
             RowSources::default()
         };
+        rows.materialized_padding |= self.materializes_padding;
         rows.add_presence(self.effects.presence.clone());
         rows.add_presence(self.value_controls.clone());
         rows.add_ordering(self.effects.ordering.clone());
@@ -285,6 +287,7 @@ pub(super) struct Expressions<'a> {
     pub node: NodeId,
     row_sources: Cow<'a, RowSources>,
     input_height: Option<usize>,
+    input_nonempty: bool,
     collected_heights: Option<&'a CollectedHeights>,
     exact_heights: BTreeMap<ScopedExpr, Option<usize>>,
     element: Option<ListElement>,
@@ -340,6 +343,7 @@ impl<'a> Expressions<'a> {
             node,
             row_sources,
             input_height: None,
+            input_nonempty: false,
             collected_heights: None,
             exact_heights: BTreeMap::new(),
             element: None,
@@ -359,8 +363,9 @@ impl<'a> Expressions<'a> {
         }
     }
 
-    pub fn with_input_height(mut self, height: Option<usize>) -> Self {
+    pub fn with_input_height(mut self, height: Option<usize>, nonempty: bool) -> Self {
         self.input_height = height;
+        self.input_nonempty = nonempty;
         self
     }
 
@@ -1470,6 +1475,15 @@ impl<'a> Expressions<'a> {
                     height: behavior,
                     ..
                 } => {
+                    if matches!(
+                        name.as_str(),
+                        "fill_null" | "BooleanFunction.IsNull" | "BooleanFunction.IsNotNull"
+                    ) && args
+                        .first()
+                        .is_some_and(|&arg| self.get(arg).has_null_padding())
+                    {
+                        height.materializes_padding = true;
+                    }
                     let uses_rows = *behavior != FunctionHeight::Generating
                         || matches!(name.as_str(), "argwhere" | "arg_where");
                     if uses_rows {
@@ -1859,6 +1873,9 @@ impl<'a> Expressions<'a> {
                         _ if matches!(name.as_str(), "fill_null" | "coalesce") => {
                             pending.extend(args.iter().map(|&arg| child(arg, depth, kind)));
                             continue;
+                        }
+                        _ if kind == ExactDtype::Float && preserves_float_dtype(name) => {
+                            (args[0], depth, kind)
                         }
                         _ if matches!(name.as_str(), "negate" | "abs") => (
                             args[0],
@@ -2640,9 +2657,7 @@ impl<'a> Expressions<'a> {
             }
             "sum" | "count" | "min" | "max" | "mean" | "median" | "product" | "std" | "var"
             | "quantile" | "first_non_null" | "last_non_null" => value.without_null_padding(),
-            "first" | "arg_min" | "arg_max" if !can_reorder => {
-                value.without_padding_at(NullPadPosition::Trailing)
-            }
+            "first" if !can_reorder => value.without_padding_at(NullPadPosition::Trailing),
             "last" if !can_reorder => value.without_padding_at(NullPadPosition::Leading),
             _ => value,
         }
@@ -2688,7 +2703,8 @@ impl<'a> Expressions<'a> {
         operands: impl IntoIterator<Item = ExprId>,
         counts_duplicates: bool,
     ) -> Result<Provenance, LineageError> {
-        let height = self.projection_height(operands)?;
+        let operands: Vec<_> = operands.into_iter().collect();
+        let height = self.projection_height(operands.iter().copied())?;
         let rows = height.operand_rows(&self.row_sources);
         let nullable = reduction_can_return_null_on_empty(name);
         let null_rows = if !nullable {
@@ -2710,8 +2726,27 @@ impl<'a> Expressions<'a> {
         let controls = match name {
             "len" => rows.height(),
             "BooleanFunction.IsEmpty" => rows.height_parts().0.clone(),
-            _ if counts_duplicates => rows.all(),
+            _ if counts_duplicates => {
+                let ignores_zero_padding = name == "sum"
+                    && operands.first().is_some_and(|&id| {
+                        self.has_exact_dtype(id, 0, ExactDtype::Summable)
+                            && !self.get(id).zero_padding().is_empty()
+                    });
+                if rows.materialized_padding && !ignores_zero_padding {
+                    Provenance::merge([rows.all().without_row_counts(), rows.height()])
+                } else {
+                    rows.all()
+                }
+            }
             _ => rows.presence,
+        };
+        let values = if matches!(name, "arg_min" | "arg_max")
+            && height.inherits_input
+            && height.exact.is_none_or(|len| len > 1)
+        {
+            values.with_control(&rows.padding_layout)
+        } else {
+            values
         };
         let mut value = Self::with_row_count(values, name, controls);
         if let Some(nulls) = outer_nulls {
@@ -2838,7 +2873,7 @@ impl<'a> Expressions<'a> {
     }
 
     pub(super) fn group_collection(
-        &self,
+        &mut self,
         id: ExprId,
     ) -> Result<Option<GroupCollection>, LineageError> {
         use ExprNode::*;
@@ -2881,7 +2916,12 @@ impl<'a> Expressions<'a> {
                 element,
                 filter,
                 multiset: true,
-                element_order: Some(ElementOrder::Expression(*arg)),
+                element_order: Some(match self.unaliased(*arg)? {
+                    Filter { by, .. } => self
+                        .canonical_sort_key(*by)?
+                        .map_or(ElementOrder::Expression(*arg), ElementOrder::Filter),
+                    _ => ElementOrder::Expression(*arg),
+                }),
             }));
         }
         if !self.projection_height([*arg])?.preserves_input_height()
@@ -2941,6 +2981,10 @@ impl<'a> Expressions<'a> {
                 } if !multiset
                     && !args.is_empty()
                     && (is_equivariant_uniqueness(name)
+                        || matches!(
+                            name.as_str(),
+                            "BooleanFunction.IsFirstDistinct" | "BooleanFunction.IsLastDistinct"
+                        )
                         || matches!(
                             name.as_str(),
                             "shift"
@@ -3027,6 +3071,15 @@ impl<'a> Expressions<'a> {
                 Literal {
                     is_series: false, ..
                 } => {}
+                Function { name, args, .. } if name == "reverse" && args.len() == 1 => {
+                    let Function { name, args, .. } = self.unaliased(args[0])? else {
+                        return Ok(false);
+                    };
+                    if name != "reverse" || args.len() != 1 {
+                        return Ok(false);
+                    }
+                    pending.push(args[0]);
+                }
                 expr if is_group_row_local_op(expr) => pending.extend(self.children(id)?),
                 _ => return Ok(false),
             }
@@ -3034,12 +3087,24 @@ impl<'a> Expressions<'a> {
         Ok(!require_column || reads_column)
     }
 
+    fn has_null_dtype(&self, id: ExprId) -> Result<bool, LineageError> {
+        Ok(match self.unaliased(id)? {
+            ExprNode::Literal { dtype, .. } | ExprNode::Cast { dtype, .. } => dtype == "Null",
+            ExprNode::Column(name) => self
+                .schema
+                .iter()
+                .any(|field| &field.name == name && field.dtype == "Null"),
+            _ => false,
+        })
+    }
+
     // A known null mask reduces to either zero or the number of input rows.
     fn constant_null_mask(&self, mut id: ExprId) -> Result<Option<bool>, LineageError> {
         while let ExprNode::Cast { expr, dtype, .. } = self.unaliased(id)? {
             // These casts preserve both values of a Boolean mask as zero or one.
-            if !dtype_is_exact(dtype, 0, ExactDtype::Integer)
-                && !dtype_is_exact(dtype, 0, ExactDtype::Float)
+            if dtype == "Null"
+                || (!dtype_is_exact(dtype, 0, ExactDtype::Integer)
+                    && !dtype_is_exact(dtype, 0, ExactDtype::Float))
             {
                 return Ok(None);
             }
@@ -3288,6 +3353,7 @@ impl<'a> Expressions<'a> {
                 };
                 values.direct(Transformation, op, false)
             }
+            ExprNode::Cast { dtype, .. } if dtype == "Null" => Provenance::all_null(),
             ExprNode::Cast {
                 expr,
                 dtype,
@@ -3660,7 +3726,10 @@ impl<'a> Expressions<'a> {
                         values.outer_non_null = non_null;
                         values.outer_nulls = Some(Rc::new(sources));
                     } else if let [arg] = args.as_slice() {
-                        if matches!(name.as_str(), "abs" | "negate") {
+                        if matches!(name.as_str(), "abs" | "negate")
+                            || (preserves_float_dtype(name)
+                                && self.has_exact_dtype(*arg, 0, ExactDtype::Float))
+                        {
                             let source = self.get(*arg);
                             values.outer_non_null = source.outer_non_null;
                             values.outer_all_null = source.outer_all_null;
@@ -3682,6 +3751,16 @@ impl<'a> Expressions<'a> {
                         values.with_exposed_join_nullability()
                     } else {
                         values.with_value_nullability()
+                    };
+                    let values = if name == "clip"
+                        && args
+                            .first()
+                            .is_some_and(|&arg| self.has_exact_dtype(arg, 0, ExactDtype::Float))
+                        && args.iter().all(|&arg| self.get(arg).outer_non_null)
+                    {
+                        values.with_non_null_outer()
+                    } else {
+                        values
                     };
                     if *height == FunctionHeight::Preserving
                         || matches!(name.as_str(), "diff" | "mode" | "rle")
@@ -3765,17 +3844,48 @@ impl<'a> Expressions<'a> {
                     value
                 }
             }
+            ExprNode::Agg { name, args }
+                if matches!(name.as_str(), "arg_min" | "arg_max")
+                    && args.len() == 1
+                    && self.get(args[0]).outer_all_null =>
+            {
+                Provenance::all_null()
+            }
+            ExprNode::Agg { name, args }
+                if name == "sum" && args.len() == 1 && self.has_null_dtype(args[0])? =>
+            {
+                Provenance::all_null()
+            }
             ExprNode::Agg { name, args } => {
                 let constant_mask = match (name.as_str(), args.as_slice()) {
-                    ("sum", [arg]) => self.constant_null_mask(*arg)?,
+                    ("sum" | "min" | "max" | "product" | "mean" | "median", [arg]) => {
+                        self.constant_null_mask(*arg)?
+                    }
                     _ => None,
                 };
                 if let Some(is_one) = constant_mask {
                     let value = Provenance::default().with_non_null_outer();
-                    if is_one {
-                        self.with_operand_height(value, "len", args.iter().copied(), true)?
+                    if name == "sum" {
+                        if is_one {
+                            self.with_operand_height(value, "len", args.iter().copied(), true)?
+                        } else {
+                            value
+                        }
                     } else {
-                        value
+                        let height = self.projection_height(args.iter().copied())?;
+                        let nonempty = height.exact.is_some_and(|height| height > 0)
+                            || ((self.input_nonempty || self.nonempty_group)
+                                && height.preserves_input_height());
+                        if nonempty || (is_one && name == "product") {
+                            value
+                        } else {
+                            self.with_operand_height(
+                                Provenance::default(),
+                                name,
+                                args.iter().copied(),
+                                false,
+                            )?
+                        }
                     }
                 } else if let Some(collected) = args.first().and_then(|&arg| {
                     (name == "sum")
@@ -4738,6 +4848,10 @@ fn null_propagating_binary(op: &str) -> bool {
             | "Operator.GtEq"
             | "Operator.Xor"
     )
+}
+
+fn preserves_float_dtype(name: &str) -> bool {
+    matches!(name, "floor" | "ceil" | "round" | "sign" | "sqrt" | "clip")
 }
 
 fn defers_sequence_order(name: &str) -> bool {

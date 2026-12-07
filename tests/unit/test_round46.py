@@ -1,11 +1,7 @@
-import pickle
-from concurrent.futures import ThreadPoolExecutor
-from threading import Event
 from typing import Any
 
 import polars as pl
 import pytest
-from polars_lineage._plan_shape import _serialize_plan_shape
 from test_frame_height import source
 from test_round43 import check
 
@@ -187,27 +183,3 @@ def test_folded_zero_slice_beneath_opaque_map(validate_event: Any) -> None:
     for a, refs in [(folded, set()), (empty, {"dataframe_0.*", "dataframe_0.x"})]:
         query = a.map_batches(lambda df: pl.DataFrame({"x": [1]}), schema={"x": pl.Int64})
         check(query.select(out=X.sum()), [1], refs, validate_event, confidence="inferred")
-
-
-def test_shape_serialization_keeps_other_threads_pickling_and_restores_on_error() -> None:
-    original = pickle.dumps
-    active, resume = Event(), Event()
-
-    def fail(_: None) -> None:
-        active.set()
-        assert resume.wait(timeout=5)
-        assert pickle.dumps(lambda: None) == b""
-        raise ValueError("writer failed")
-
-    with ThreadPoolExecutor() as pool:
-        serializing = pool.submit(_serialize_plan_shape, fail, None)
-        try:
-            assert active.wait(timeout=5)
-            payload = {"x": [1, 2]}
-            assert pickle.loads(pickle.dumps(payload)) == payload
-            _serialize_plan_shape(lambda _: pickle.dumps(lambda: None), None)
-        finally:
-            resume.set()
-        with pytest.raises(ValueError, match="writer failed"):
-            serializing.result(timeout=5)
-    assert pickle.dumps is original

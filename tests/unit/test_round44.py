@@ -30,8 +30,8 @@ def test_padding_position_and_pairing(flip: bool, validate_event: Any) -> None:
         (padded.sort(x).select(out=x.sum()), 24, 24, stable),
         (padded.select(out=x.sort().first()), 11, None, stable | padding),
         (pl.concat([padded.select(x), left.select(x)]).select(out=x.sum()), 48, 48, stable),
-        (padded.select(out=x.arg_min()), 0, 0, stable),
-        (padded.select(out=x.arg_max()), 1, 1, stable),
+        (padded.select(out=x.arg_min()), 0, 0, stable | padding),
+        (padded.select(out=x.arg_max()), 1, 1, stable | padding),
         (padded.select(out=x.reverse().arg_max()), 0, 1, stable | padding),
         (padded.select(out=x.drop_nulls().len()), 2, 2, stable),
         (padded.drop_nulls("x").select(out=pl.len()), 2, 2, stable | {"A.*"}),
@@ -48,7 +48,7 @@ def test_padding_position_and_pairing(flip: bool, validate_event: Any) -> None:
 
 @pytest.mark.parametrize("values", [[], [None, None]])
 @pytest.mark.parametrize("extra", [False, True])
-def test_arg_reductions_ignore_trailing_padding_for_empty_and_all_null_values(
+def test_arg_reductions_keep_possible_tie_dependencies_on_in_memory_sources(
     values: list[int | None], extra: bool, validate_event: Any
 ) -> None:
     x = pl.col("x")
@@ -56,7 +56,7 @@ def test_arg_reductions_ignore_trailing_padding_for_empty_and_all_null_values(
     right = source("B", keep=[True, True, extra]).filter("keep")
     padded = pl.concat([left, right], how="horizontal_extend")
     for arg in [x.arg_min(), x.arg_max()]:
-        check(padded.select(out=arg), [None], {"A.x"}, validate_event)
+        check(padded.select(out=arg), [None], {"A.x", "B.*", "B.keep"}, validate_event)
 
 
 @pytest.mark.parametrize("flip", [False, True])

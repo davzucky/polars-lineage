@@ -1702,7 +1702,7 @@ fn padding_pairs_observe_alignment_and_zero_padding_survives_projection() {
         ("masked_shift", false),
         ("shift", true),
         ("sorted", false),
-        ("trailing_argmin", false),
+        ("trailing_argmin", true),
         ("leading_argmin", true),
         ("leading_last", false),
         ("removed", false),
@@ -2108,8 +2108,8 @@ fn sorted_padding_and_zero_masks_survive_materialization() {
             "{field}"
         );
     }
+    assert!(refs(deps(&result, "arg_max")).contains(&("dataframe_1", "keep")));
     for field in [
-        "arg_max",
         "shifted_pair",
         "leading_shift",
         "trailing_shift",
@@ -2227,6 +2227,21 @@ fn grouped_permutations_and_filters_keep_their_distinct_dependencies() {
             binary("Gt", 32, 4),
             ExprNode::Filter { input: 1, by: 33 },
             agg("implode", 34),
+            function(
+                "BooleanFunction.IsFirstDistinct",
+                vec![1],
+                FunctionHeight::Preserving,
+            ),
+            agg("implode", 36),
+            function(
+                "BooleanFunction.IsLastDistinct",
+                vec![1],
+                FunctionHeight::Preserving,
+            ),
+            agg("implode", 38),
+            function("reverse", vec![24], FunctionHeight::Preserving),
+            binary("Multiply", 40, 2),
+            agg("implode", 41),
         ],
     );
     for (agg, options, height_deps, value_observes_group) in [
@@ -2237,6 +2252,9 @@ fn grouped_permutations_and_filters_keep_their_distinct_dependencies() {
         (29, (false, true), vec![], true),
         (31, (false, true), vec![], true),
         (35, (false, true), vec![("dataframe_0", "w")], false),
+        (37, (false, true), vec![], true),
+        (39, (false, true), vec![], true),
+        (42, (false, true), vec![], false),
         (14, (false, true), vec![("dataframe_0", "x")], false),
         (
             14,
@@ -2596,6 +2614,202 @@ fn grouped_and_independent_lists_share_only_canonical_permutations() {
                 needs_g,
                 "{grouped} {a} {b}"
             );
+        }
+    }
+}
+
+#[test]
+fn padded_mask_wrappers_and_tied_extrema_observe_horizontal_height() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["x"]),
+            select(0, &[("x", 0), ("index", 1)]),
+            memory(2, &["keep"]),
+            filter(2, 2, &["keep"]),
+            PlanNode::HConcat {
+                inputs: vec![1, 3],
+                strict: false,
+                schema: schema(&["x", "index", "keep"]),
+            },
+            select(
+                4,
+                &[
+                    ("sum", 9),
+                    ("count", 11),
+                    ("min", 12),
+                    ("null_sum", 14),
+                    ("argmin", 19),
+                    ("raw_sum", 20),
+                ],
+            ),
+        ],
+        [
+            col("x"),
+            series(3),
+            col("keep"),
+            literal(),
+            ExprNode::Literal {
+                value: "0".into(),
+                dtype: "Int64".into(),
+                is_series: false,
+                known_len: None,
+                non_null: true,
+            },
+            function("shift", vec![0, 3], FunctionHeight::Preserving),
+            function("fill_null", vec![5, 4], FunctionHeight::Elementwise),
+            function(
+                "BooleanFunction.IsNotNull",
+                vec![6],
+                FunctionHeight::Elementwise,
+            ),
+            function("abs", vec![7], FunctionHeight::Elementwise),
+            agg("sum", 8),
+            function("shift", vec![7, 3], FunctionHeight::Preserving),
+            agg("count", 10),
+            agg("min", 7),
+            ExprNode::Cast {
+                expr: 7,
+                dtype: "Null".into(),
+                options: Some(1),
+            },
+            agg("sum", 13),
+            function("reverse", vec![0], FunctionHeight::Preserving),
+            function("drop_nulls", vec![15], FunctionHeight::Changing),
+            function(
+                "BooleanFunction.IsNotNull",
+                vec![16],
+                FunctionHeight::Elementwise,
+            ),
+            ExprNode::Cast {
+                expr: 17,
+                dtype: "Int64".into(),
+                options: Some(0),
+            },
+            agg("arg_min", 18),
+            agg("sum", 0),
+        ],
+    ))
+    .unwrap();
+    for name in ["sum", "count", "argmin"] {
+        let dependencies = refs(deps(&out, name));
+        assert!(
+            dependencies.contains(&("dataframe_2", "*")),
+            "{name}: {dependencies:?}"
+        );
+        assert!(
+            dependencies.contains(&("dataframe_2", "keep")),
+            "{name}: {dependencies:?}"
+        );
+    }
+    assert!(deps(&out, "min").is_empty());
+    assert!(deps(&out, "null_sum").is_empty());
+    assert_eq!(refs(deps(&out, "raw_sum")), [("dataframe_0", "x")]);
+}
+
+#[test]
+fn float_functions_keep_divisors_non_null_without_assuming_non_null_inputs() {
+    for name in ["floor", "ceil", "round", "sign", "sqrt", "clip"] {
+        for nullable in [false, true] {
+            let mut args = vec![3];
+            if name == "clip" {
+                args.extend([1, 1]);
+            }
+            let graph = plan(
+                [memory(0, &["x"]), select(0, &[("div", 7), ("mod", 8)])],
+                [
+                    col("x"),
+                    literal(),
+                    function(
+                        "BooleanFunction.IsNotNull",
+                        vec![0],
+                        FunctionHeight::Elementwise,
+                    ),
+                    ExprNode::Cast {
+                        expr: if nullable { 0 } else { 2 },
+                        dtype: "Float64".into(),
+                        options: Some(0),
+                    },
+                    function(name, args, FunctionHeight::Elementwise),
+                    binary("FloorDivide", 1, 4),
+                    binary("Modulus", 1, 4),
+                    agg("null_count", 5),
+                    agg("null_count", 6),
+                ],
+            );
+            let out = analyze(&graph).unwrap();
+            for field in ["div", "mod"] {
+                let actual = refs(deps(&out, field));
+                if nullable {
+                    assert!(actual.contains(&("dataframe_0", "x")), "{name}: {actual:?}");
+                } else {
+                    assert!(actual.is_empty(), "{name}: {actual:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn equal_group_filters_preserve_pairing_across_a_joint_explode() {
+    for shared in [true, false] {
+        let out = analyze(&plan(
+            [
+                memory(0, &["g", "x", "y", "a", "b"]),
+                select(
+                    0,
+                    &[("g", 0), ("x", 1), ("y", 2), ("a", 3), ("b", 4), ("r", 5)],
+                ),
+                PlanNode::GroupBy {
+                    input: 1,
+                    kind: GroupKind::Keys,
+                    maintain_order: true,
+                    keys: vec![named("g", 0)],
+                    aggs: vec![named("xs", 12), named("ys", 13)],
+                    schema: ["g", "xs", "ys"]
+                        .map(|name| FieldSchema {
+                            name: name.into(),
+                            dtype: if name == "g" { "Int64" } else { "List(Int64)" }.into(),
+                            children: vec![],
+                        })
+                        .to_vec(),
+                },
+                PlanNode::MapFunction {
+                    input: 2,
+                    function: MapFunctionKind::Explode {
+                        columns: vec!["xs".into(), "ys".into()],
+                        preserves_rows: false,
+                        options: Some((false, true)),
+                    },
+                    schema: schema(&["g", "xs", "ys"]),
+                },
+                select(3, &[("out", 17)]),
+            ],
+            [
+                col("g"),
+                col("x"),
+                col("y"),
+                col("a"),
+                col("b"),
+                series(3),
+                literal(),
+                binary("Gt", 3, 6),
+                col(if shared { "a" } else { "b" }),
+                binary("Gt", 8, 6),
+                ExprNode::Filter { input: 1, by: 7 },
+                ExprNode::Filter { input: 2, by: 9 },
+                agg("implode", 10),
+                agg("implode", 11),
+                col("xs"),
+                col("ys"),
+                binary("Multiply", 14, 15),
+                agg("sum", 16),
+            ],
+        ))
+        .unwrap();
+        let actual = refs(deps(&out, "out"));
+        assert_eq!(actual.contains(&("dataframe_0", "g")), !shared);
+        for field in ["x", "y", "a"] {
+            assert!(actual.contains(&("dataframe_0", field)));
         }
     }
 }

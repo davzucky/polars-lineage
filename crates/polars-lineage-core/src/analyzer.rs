@@ -44,6 +44,7 @@ struct CollectedHeight {
 enum ElementOrder {
     Expression(ExprId),
     Permutation(Rc<expr::SortScope>),
+    Filter(usize),
 }
 
 impl CollectedHeight {
@@ -80,6 +81,7 @@ struct NodeLineage {
     dataset_lineage: Vec<InputFieldDep>,
     rows: RowSources,
     exact_height: Option<usize>,
+    nonempty: bool,
     // Exploding a complete collection of disjoint groups emits one row per input row.
     collected_heights: CollectedHeights,
     sort_domain: SortDomain,
@@ -213,6 +215,9 @@ struct RowSources {
     // determine which source rows provide the values.
     height: Option<(Provenance, Provenance)>,
     ordering: Provenance,
+    // Horizontal padding can change how a streaming reduction breaks ties.
+    padding_layout: Provenance,
+    materialized_padding: bool,
     // Reversals cancel only over the same sequence of rows within a scope.
     reverse_domain: ReverseDomain,
     epochs: OrderEpochs,
@@ -400,6 +405,8 @@ impl RowSources {
             multiplicity: self.multiplicity.clone(),
             height: self.height.clone(),
             ordering: self.ordering.clone(),
+            padding_layout: self.padding_layout.clone(),
+            materialized_padding: self.materialized_padding,
             reverse_domain: self.reverse_domain,
             epochs: self.epochs.clone(),
             position_epochs: self.position_epochs.clone(),
@@ -589,6 +596,8 @@ impl RowSources {
             multiplicity: Provenance::merge(rows.iter().map(|rows| rows.multiplicity.clone())),
             height: Self::combine_heights(rows.iter().copied()),
             ordering: Provenance::merge(rows.iter().map(|rows| rows.ordering.clone())),
+            padding_layout: Provenance::merge(rows.iter().map(|rows| rows.padding_layout.clone())),
+            materialized_padding: rows.iter().any(|rows| rows.materialized_padding),
             epochs: rows.iter().flat_map(|rows| rows.epochs.clone()).collect(),
             position_epochs: rows
                 .iter()
@@ -700,6 +709,7 @@ impl NodeLineage {
             multiplicity: Provenance::merge(inputs.iter().map(|s| s.rows.multiplicity.clone())),
             height: RowSources::combine_heights(inputs.iter().map(|s| &s.rows)),
             ordering: Provenance::merge(inputs.iter().map(|s| s.rows.ordering.clone())),
+            padding_layout: Provenance::merge(inputs.iter().map(|s| s.rows.padding_layout.clone())),
             ..RowSources::default()
         };
     }
@@ -1080,11 +1090,29 @@ impl Analyzer<'_> {
                                 })
                             })
                             .collect();
+                        value.nonempty = !strict
+                            && branches.iter().any(|branch| {
+                                branch.nonempty
+                                    || branch.exact_height.is_some_and(|height| height > 0)
+                            });
+                        if padding.iter().any(Option::is_some) {
+                            value.rows.padding_layout = Provenance::merge([
+                                value.rows.padding_layout.clone(),
+                                value.rows.height().indirect(
+                                    TransformationSubtype::Aggregation,
+                                    "horizontal padding can change extrema tie-breaking",
+                                ),
+                            ]);
+                        }
                         let frame = value.rows.frame_scope();
                         let branch_scope = |mut rows: RowSources, index| {
                             if !strict || value.exact_height.is_some() {
                                 rows.share_height(&frame);
                             }
+                            rows.padding_layout = Provenance::merge([
+                                rows.padding_layout,
+                                frame.padding_layout.clone(),
+                            ]);
                             rows.record_branch_order((id, Some(index)));
                             Rc::new(rows)
                         };
@@ -1187,6 +1215,7 @@ impl Analyzer<'_> {
                     if !retains_input {
                         value.rows = height.rows(&upstream.rows);
                     }
+                    value.nonempty = upstream.nonempty && height.preserves_input_height();
                     // Any full-height operand anchors a materialized non-singleton.
                     // A one-row input can still broadcast to a longer sibling.
                     anchors_frame |= height.preserves_input_height();
@@ -1899,6 +1928,26 @@ impl Analyzer<'_> {
             }
         };
 
+        if !matches!(
+            node,
+            HConcat { .. }
+                | Join { .. }
+                | HStack { .. }
+                | Select { .. }
+                | SimpleProjection { .. }
+                | Sort { .. }
+                | Cache { .. }
+                | Sink { .. }
+                | MapFunction {
+                    function: MapFunctionKind::Hint
+                        | MapFunctionKind::Rename { .. }
+                        | MapFunctionKind::RowIndex { .. }
+                        | MapFunctionKind::Rechunk,
+                    ..
+                }
+        ) {
+            value.nonempty = false;
+        }
         // A projected in-memory scan declares its physical schema plus a separate output projection.
         if !matches!(
             node,
@@ -2005,7 +2054,7 @@ impl Analyzer<'_> {
             &input.sort_domain,
             &self.sort_interner,
         )
-        .with_input_height(input.exact_height)
+        .with_input_height(input.exact_height, input.nonempty)
         .with_collected_heights(&input.collected_heights)
     }
 

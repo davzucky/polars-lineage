@@ -1718,3 +1718,42 @@ fn empty_join_payloads_read_neither_keys_nor_values() {
         }
     }
 }
+
+#[test]
+fn empty_full_join_retains_coalesced_right_key_and_dataset_join_step() {
+    let out = analyze(&plan(
+        [
+            PlanNode::EmptySliceScan {
+                scan_id: 0,
+                schema: schema(&["id", "x"]),
+            },
+            memory(1, &["id", "y"]),
+            join(JoinKind::Full, Some(true), &["id", "x", "y"]),
+            PlanNode::Select {
+                input: 2,
+                exprs: vec![named("key", 0), named("count", 2), named("nulls", 3)],
+                schema: schema(&["key", "count", "nulls"]),
+            },
+        ],
+        [
+            col("id"),
+            col("x"),
+            ExprNode::Agg {
+                name: "count".into(),
+                args: vec![1],
+            },
+            ExprNode::Agg {
+                name: "null_count".into(),
+                args: vec![1],
+            },
+        ],
+    ))
+    .unwrap();
+    assert_eq!(refs(deps(&out, "key")), [("dataframe_1", "id")]);
+    assert!(deps(&out, "count").is_empty());
+    assert_eq!(refs(deps(&out, "nulls")), [("dataframe_1", "*")]);
+    assert!(out
+        .dataset_lineage
+        .iter()
+        .any(|dep| dep.field == "id" && has(dep, Indirect, Join)));
+}

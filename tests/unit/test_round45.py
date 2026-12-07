@@ -20,8 +20,8 @@ def test_padding_after_sort_shift_and_zero_fill(extra: bool, validate_event: Any
     for query, expected, refs in [
         (p.select(out=(trailing + leading).sum()), 24 if extra else 48, PAD),
         (p.select(x=trailing, y=leading).select(out=(X + Y).sum()), 24 if extra else 48, PAD),
-        (p.select(out=trailing.arg_max()), 1, set()),
-        (p.select(out=trailing.arg_min()), 0, set()),
+        (p.select(out=trailing.arg_max()), 1, PAD),
+        (p.select(out=trailing.arg_min()), 0, PAD),
         (p.select(out=trailing.head(2).sum()), 24, set()),
         (p.select(out=trailing.tail(2).sum()), 13 if extra else 24, PAD),
         (p.sort("x", nulls_last=True).head(2).select(out=X.sum()), 24, set()),
