@@ -1312,6 +1312,10 @@ def test_composed_collection_projections(flags, event_for):
         (different, {"p", "v"}),
         (different.struct.field("x"), {"v"}),
         (choice.list.shift(1).list.first(), set()),
+        (choice.list.eval(cat(e, pl.lit(42))).list.get(1, null_on_oob=True).list.last(), {"p"}),
+        (choice.list.eval(cat(e, pl.lit(42))).list.get(-2, null_on_oob=True).list.len(), {"p"}),
+        (pair.list.shift(1).list.last(), {"u"}),
+        (choice.list.slice(1, 1).list.first(), {"p", "w"}),
         (choice.list.shift(-1).list.last(), set()),
         (cat("u", "u").list.shift(1).list.last(), {"u"}),
         (choice.list.concat(cat("w")).list.last(), {"w"}),
@@ -1352,7 +1356,7 @@ def test_nested_projection_histories(flags, event_for):
         ),
         (
             pl.col("v").repeat_by("n").list.first(),
-            {"v": ["repeat_by", get], "n": ["repeat count determines whether element 0 exists"]},
+            {"v": ["repeat_by", get], "n": ["count determines whether element 0 exists"]},
         ),
         (pl.col("v").repeat_by("n").list.len(), {"n": ["repeat_by", "ListFunction.Length"]}),
         (cat([pair, width, cat("w")]).list.first(), {"u": [concat, get]}),
@@ -1383,7 +1387,7 @@ def test_nested_projection_histories(flags, event_for):
             for step in dep["transformations"]:
                 indirect = step["description"] in (
                     "conditional predicate",
-                    "repeat count determines whether element 0 exists",
+                    "count determines whether element 0 exists",
                 )
                 subtype = "CONDITIONAL" if indirect else "TRANSFORMATION"
                 if step["description"] == "ListFunction.Length":
@@ -1408,3 +1412,84 @@ def test_multiline_literal_keeps_adjacent_projection_scope(literal, event_for):
             configured = pl.LazyFrame._from_pyldf(raw._ldf.with_optimizations(flags._pyoptflags))
             deps = facet(event_for(configured))["fields"]["out"]["inputFields"]
             assert {d["field"] for d in deps} == expected
+
+
+@pytest.mark.parametrize("flags", [pl.QueryOptFlags(), pl.QueryOptFlags.none()])
+def test_projected_list_recovery_with_quoted_siblings(flags, event_for):
+    frame = source("A", u=[1, 2], v=[3, 4], w=[5, 6]).with_columns(pl.col("v").alias('unused")'))
+    xs = pl.concat_list("u", "v")
+    e = pl.element()
+    for literal in ["\nend\\", '\\""\n']:
+        projected = frame.select(
+            x=xs.list.eval(e.cast(pl.String) + pl.lit(literal)),
+            y=pl.concat_list("w", "u").list.eval(e.last()),
+            z=xs,
+        )
+        for expression, history in [
+            (
+                pl.col("x").list.first(),
+                ["ListFunction.Concat", "cast to String", "Operator.Plus", "ListFunction.Get"],
+            ),
+            (pl.col("y").list.first(), ["ListFunction.Concat", "last", "ListFunction.Get"]),
+            (
+                pl.col("z").list.eval(e.abs()).list.first(),
+                ["ListFunction.Concat", "abs", "ListFunction.Get"],
+            ),
+        ]:
+            raw = projected.select(out=expression)
+            query = pl.LazyFrame._from_pyldf(raw._ldf.with_optimizations(flags._pyoptflags))
+            deps = facet(event_for(query))["fields"]["out"]["inputFields"]
+            assert {d["field"]: [s["description"] for s in d["transformations"]] for d in deps} == {
+                "u": history
+            }
+    alias = "net.alias(x"
+    opaque = frame.select(pl.col("u").map_batches(lambda s: s, return_dtype=pl.Int64).alias(alias))
+    assert {d["field"] for d in facet(event_for(opaque))["fields"][alias]["inputFields"]} == {"u"}
+
+
+@pytest.mark.parametrize("flags", [pl.QueryOptFlags(), pl.QueryOptFlags.none()])
+def test_collection_selection_control_roles(flags, event_for):
+    frame = source("A", u=[1, 2], v=[3, 4], w=[5, 6], n=[0, 2], ys=[[7], None])
+    xs = pl.concat_list("u", "v", "w")
+    repeated = pl.col("v").repeat_by("n")
+    for expression, values, control, desc, direct in [
+        (xs.list.shift("n").list.get(1), [3, None], "n", "positional shift", {"u", "v", "w"}),
+        (
+            repeated.list.get(-2, null_on_oob=True),
+            [None, 4],
+            "n",
+            "count determines whether element -2 exists",
+            {"v"},
+        ),
+        (
+            repeated.is_null(),
+            [False, False],
+            "n",
+            "count nullness determines outer nullness",
+            set(),
+        ),
+        (
+            pl.concat_list("ys", pl.concat_list("v")).list.last(),
+            [3, None],
+            "ys",
+            "null receiver nullifies concat",
+            {"v"},
+        ),
+    ]:
+        raw = frame.select(out=expression)
+        query = pl.LazyFrame._from_pyldf(raw._ldf.with_optimizations(flags._pyoptflags))
+        assert query.collect()["out"].to_list() == values
+        deps = facet(event_for(query))["fields"]["out"]["inputFields"]
+        assert {d["field"] for d in deps} == direct | {control}
+        for dep_ in deps:
+            if dep_["field"] == control:
+                assert dep_["transformations"] == [
+                    {
+                        "description": desc,
+                        "type": "INDIRECT",
+                        "subtype": "CONDITIONAL",
+                        "masking": False,
+                    }
+                ]
+            else:
+                assert all(step["type"] == "DIRECT" for step in dep_["transformations"])

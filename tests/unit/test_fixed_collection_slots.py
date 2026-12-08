@@ -425,3 +425,138 @@ def test_eval_get_strict_out_of_bounds():
     expr = pl.concat_list("v").list.eval(pl.element().get(-2, null_on_oob=False))
     with pytest.raises(pl.exceptions.ComputeError, match="out of bounds"):
         frame.select(expr).collect()
+
+
+@pytest.mark.parametrize("index", [1, -2])
+def test_missing_mapped_slot_and_present_null(index, validate_event):
+    frame = source(p=[True, False, False], u=[1, 2, 3], v=[None, None, 4], w=[None, None, 5])
+    cat = pl.concat_list
+    xs = pl.when("p").then(cat("u")).otherwise(cat("v", "w"))
+    e = pl.element()
+    value = "w" if index == 1 else "v"
+    for body, view, expected, refs in [
+        (cat(e, pl.lit(42)), lambda x: x.list.last(), [None, 42, 42], {"A.p"}),
+        (cat(e, pl.lit(42)), lambda x: x.list.len(), [None, 2, 2], {"A.p"}),
+        (pl.struct(a=e, b=pl.lit(42)), lambda x: x.struct.field("b"), [None, 42, 42], {"A.p"}),
+        (pl.lit(42), lambda x: x.is_null(), [True, False, False], {"A.p"}),
+        (e.is_null(), lambda x: x, [None, True, False], {"A.p", f"A.{value}"}),
+    ]:
+        slot = xs.list.eval(body).list.get(index, null_on_oob=True)
+        check(frame.select(out=view(slot)), expected, refs, validate_event)
+
+
+def test_slice_clip_and_shift_padding_survive_mapping(validate_event):
+    frame = source(p=[True, False], u=[1, 2], v=[3, 4], w=[5, 6])
+    xs = pl.concat_list("u", "v", "w")
+    choice = pl.when("p").then(pl.concat_list("u")).otherwise(pl.concat_list("v", "w"))
+    for expr, values, refs in [
+        (xs.list.slice(-5, 2), [[], []], set()),
+        (xs.list.slice(-4, 2).list.first(), [1, 2], {"A.u"}),
+        (xs.list.shift(-1).list.first(), [3, 4], {"A.v"}),
+        (choice.list.shift(1).list.get(1, null_on_oob=True), [None, 4], {"A.p", "A.v"}),
+        (choice.list.head(1).list.len(), [1, 1], set()),
+        (choice.list.head(2).list.last(), [1, 6], {"A.u", "A.w", "A.p"}),
+        (choice.list.tail(1).list.first(), [1, 6], {"A.u", "A.w", "A.p"}),
+    ]:
+        check(frame.select(out=expr), values, refs, validate_event)
+    shifted = choice.list.shift(2)
+    prefixed = pl.concat_list("u", shifted)
+    mapped = prefixed.list.eval(pl.concat_list(pl.element(), pl.lit(42)))
+    check(
+        frame.select(out=mapped.list.get(2, null_on_oob=True).list.last()),
+        [None, 42],
+        {"A.p"},
+        validate_event,
+    )
+
+
+@pytest.mark.parametrize("method", ["sum", "mean", "arg_min", "arg_max", "null_count", "len"])
+def test_eval_singleton_reductions(method, validate_event):
+    frame = source(u=[1, 2], v=[3, None], w=[5, 6])
+    result = pl.concat_list("u", "v", "w").list.eval(getattr(pl.element(), method)()).list.first()
+    values = {
+        "sum": [9, 8],
+        "mean": [3, 4],
+        "arg_min": [0, 0],
+        "arg_max": [2, 2],
+        "null_count": [0, 1],
+        "len": [3, 3],
+    }
+    check(
+        frame.select(out=result),
+        values[method],
+        set() if method == "len" else {"A.u", "A.v", "A.w"},
+        validate_event,
+    )
+    for dep in frame.select(out=result).lineage.column_lineage_facet()["fields"]["out"][
+        "inputFields"
+    ]:
+        assert [(s["description"], s["subtype"], s["masking"]) for s in dep["transformations"]] == [
+            ("ListFunction.Concat", "TRANSFORMATION", False),
+            (method, "AGGREGATION", method == "null_count"),
+            ("ListFunction.Get", "TRANSFORMATION", method == "null_count"),
+        ]
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_projected_struct_common_and_differing_members(fallback, validate_event):
+    frame = source(p=[True, False], u=[1, 2], v=[3, 4], w=[5, 6]).select(
+        "p", a=pl.struct(inner=pl.struct(x="v", y="u")), b=pl.struct(inner=pl.struct(x="v", y="w"))
+    )
+    left = pl.when("p").then(pl.col("a"))
+    result = left.fill_null(pl.col("b")) if fallback else left.otherwise(pl.col("b"))
+    inner = result.struct.field("inner")
+    check(frame.select(out=inner.struct.field("x")), [3, 4], {"A.v"}, validate_event)
+    check(frame.select(out=inner.struct.field("y")), [1, 6], {"A.p", "A.u", "A.w"}, validate_event)
+
+
+def test_sorted_nested_width_and_nullable_padding(validate_event):
+    frame = source(p=[True, False], u=[1, 2], v=[3, 4], w=[5, 6], i=[7, 8])
+    cat = pl.concat_list
+    pairs = cat(cat("u", "v").repeat_by(1), cat("w", "i").repeat_by(1))
+    check(
+        frame.select(out=pairs.list.sort().list.eval(pl.element().list.len())),
+        [[2, 2], [2, 2]],
+        set(),
+        validate_event,
+    )
+    check(
+        frame.select(out=pairs.list.sort().list.first().list.len()), [2, 2], set(), validate_event
+    )
+    shifted = pl.when("p").then(cat("u", "v", "w")).list.shift(1)
+    check(frame.select(out=shifted.list.gather([0])), [[None], None], {"A.p"}, validate_event)
+
+
+def test_three_way_slot_presence_after_fill(validate_event):
+    frame = source(
+        p=[True, False, False], q=[False, True, False], u=[0, 1, 2], v=[3, 4, 5], w=[6, 7, 8]
+    )
+    cat = pl.concat_list
+    choice = (
+        pl.when("p")
+        .then(cat("u"))
+        .fill_null(pl.when("q").then(cat("u", "v")).otherwise(cat("u", "v", "w")))
+    )
+    selected = choice.list.eval(cat(pl.element(), pl.lit(42))).list.get(-3, null_on_oob=True)
+    check(frame.select(out=selected.list.last()), [None, None, 42], {"A.p", "A.q"}, validate_event)
+
+
+def test_projected_mapping_invalidates_shift_padding(validate_event):
+    source_frame = source(xs=[[], [7]])
+    mapped = source_frame.select(s=pl.col("xs").list.shift(1)).select(
+        m=pl.col("s").list.eval(pl.element().is_null())
+    )
+    query = mapped.select(out=pl.col("m").list.agg(pl.element().first()))
+    check(query, [None, True], {"A.xs"}, validate_event, confidence="inferred")
+
+
+def test_join_nullability_survives_repeat_selection(validate_event):
+    left = source(k=[1, 2])
+    right = source("B", key=[1], n=[2]).select("key", r=pl.lit(7).repeat_by("n"))
+    joined = left.join(right, left_on="k", right_on="key", how="left", validate="m:1")
+    check(
+        joined.select(out=pl.col("r").list.get(1, null_on_oob=True).is_null()),
+        [False, True],
+        {"A.k", "B.*", "B.key", "B.n"},
+        validate_event,
+    )

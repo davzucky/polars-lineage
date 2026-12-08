@@ -1256,6 +1256,11 @@ impl Analyzer<'_> {
             | Reduce { input, exprs, .. } => {
                 let upstream = self.get(*input);
                 let mut expressions = self.expressions(id, &upstream);
+                if let crate::ir::PlanNode::Select { exprs, .. }
+                | crate::ir::PlanNode::HStack { exprs, .. } = &self.plan.nodes[input]
+                {
+                    expressions.input_projection = exprs;
+                }
                 let mut columns = expressions.named(exprs)?;
                 let retains_input = matches!(node, HStack { .. });
                 let mut value = if retains_input {

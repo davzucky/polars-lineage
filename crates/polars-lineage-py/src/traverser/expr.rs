@@ -1215,7 +1215,11 @@ fn explained_operands<'a>(
 ) -> Option<Vec<Operand<'a>>> {
     // Raw names can spell multiple valid expression tokens in the plan display.
     // In this case even the set of referenced columns is ambiguous.
-    if markers.contains(&".list.eval(") && scope.iter().any(|field| field.name.contains("\")")) {
+    if markers.contains(&".list.eval(")
+        && scope.iter().any(|field| {
+            field.name.contains("\")") && plan.contains(&format!("col(\"{}\")", field.name))
+        })
+    {
         return None;
     }
     // Column and alias names appear verbatim in the display. Match original
@@ -1294,8 +1298,10 @@ fn explained_operands<'a>(
                 continue;
             }
             let columns = named_columns(candidate);
-            let alias = candidate
-                .rsplit_once(".alias(")
+            let alias = punctuation(candidate)
+                .filter(|&(i, ch)| ch == '.' && candidate[i..].starts_with(".alias("))
+                .last()
+                .map(|(i, _)| (&candidate[..i], &candidate[i + 7..]))
                 .and_then(|(receiver, alias)| {
                     let (name, end) = quoted(alias)?;
                     (&alias[end..] == ")").then_some((receiver, name))
@@ -1392,11 +1398,15 @@ fn punctuation(expr: &str) -> impl Iterator<Item = (usize, char)> + '_ {
     let mut verbatim_eval_literal = false;
     expr.char_indices().filter(move |&(pos, ch)| {
         if in_string {
-            if escaped {
+            if verbatim_eval_literal {
+                if ch == '"' && expr[pos + 1..].starts_with(')') {
+                    in_string = false;
+                }
+            } else if escaped {
                 escaped = false;
             } else if ch == '\\' {
                 escaped = true;
-            } else if ch == '"' && !(verbatim_eval_literal && expr[pos + 1..].starts_with('\n')) {
+            } else if ch == '"' {
                 in_string = false;
             }
             return false;
@@ -1559,7 +1569,9 @@ fn recover_fixed_list_eval(
                     // describe_plan also prints verbatim quotes inside multiline literals.
                     let raw = text.strip_prefix('"')?.strip_suffix('"')?;
                     raw.char_indices()
-                        .all(|(i, c)| c != '"' || raw[i + 1..].starts_with('\n'))
+                        .all(|(i, c)| {
+                            c != '"' || raw[i + 1..].trim_start_matches('"').starts_with('\n')
+                        })
                         .then(|| raw.to_owned())
                 })?;
             let cast = nodes.len();
@@ -1599,6 +1611,76 @@ fn recover_fixed_list_eval(
             });
             nodes.len() - 1
         }
+        _ if !agg && is_display_scalar(body) => {
+            let literal = recover_builtin(body, scope, nodes, 0, false)?;
+            nodes.push(ExprNode::Function {
+                name: "ListEvalBroadcast".into(),
+                args: vec![element, literal],
+                height: FunctionHeight::Elementwise,
+                options: None,
+            });
+            nodes.len() - 1
+        }
+        "element().is_null()" | "element().list.length()" => {
+            nodes.push(ExprNode::Function {
+                name: if body.ends_with("is_null()") {
+                    "BooleanFunction.IsNull"
+                } else {
+                    "ListFunction.Length"
+                }
+                .into(),
+                args: vec![element],
+                height: FunctionHeight::Elementwise,
+                options: None,
+            });
+            nodes.len() - 1
+        }
+        _ if body.starts_with("element().fill_null([") => {
+            let literal = body
+                .strip_prefix("element().fill_null([")?
+                .strip_suffix("])")?;
+            if !is_display_scalar(literal) {
+                return None;
+            }
+            let literal = recover_builtin(literal, scope, nodes, 0, false)?;
+            nodes.push(ExprNode::Function {
+                name: "fill_null".into(),
+                args: vec![element, literal],
+                height: FunctionHeight::Elementwise,
+                options: None,
+            });
+            nodes.len() - 1
+        }
+        _ if body.starts_with("element().alias(") => {
+            let rest = body.strip_prefix("element().alias(")?;
+            let (first, end) = quoted(rest)?;
+            let arg = rest[end..]
+                .strip_prefix(").as_struct([")?
+                .strip_suffix("])")?;
+            let (literal, alias) = arg.split_once(".alias(")?;
+            let (second, end) = quoted(alias)?;
+            if &alias[end..] != ")" || !is_display_scalar(literal) || first == second {
+                return None;
+            }
+            let literal = recover_builtin(literal, scope, nodes, 0, false)?;
+            nodes.push(ExprNode::Struct {
+                fields: vec![
+                    NamedExpr {
+                        output_name: first,
+                        expr: element,
+                    },
+                    NamedExpr {
+                        output_name: second,
+                        expr: literal,
+                    },
+                ],
+            });
+            nodes.len() - 1
+        }
+        "len()" | "element().len()" if !agg => {
+            nodes.push(ExprNode::Len);
+            nodes.len() - 1
+        }
         "element()" => element,
         "element().reverse()" => {
             nodes.push(ExprNode::Function {
@@ -1609,10 +1691,15 @@ fn recover_fixed_list_eval(
             });
             nodes.len() - 1
         }
-        "element().first()" | "element().last()" | "element().min()" | "element().max()"
-        | "element().sum()" | "element().mean()"
-            if agg || matches!(body, "element().first()" | "element().last()") =>
-        {
+        "element().first()"
+        | "element().last()"
+        | "element().min()"
+        | "element().max()"
+        | "element().sum()"
+        | "element().mean()"
+        | "element().arg_min()"
+        | "element().arg_max()"
+        | "element().null_count()" => {
             nodes.push(ExprNode::Agg {
                 name: body.strip_prefix("element().")?.strip_suffix("()")?.into(),
                 args: vec![element],
@@ -1672,7 +1759,7 @@ fn recover_fixed_list_eval(
             });
             nodes.len() - 1
         }
-        _ if !projected => {
+        _ => {
             let start = nodes.len();
             let function = recover_builtin(body, scope, nodes, 0, false)?;
             let tree = &nodes[start..];
@@ -1683,17 +1770,29 @@ fn recover_fixed_list_eval(
             }
             function
         }
-        _ => return None,
     };
     nodes.push(ExprNode::ListAgg { input, function });
-    if let ExprNode::Column(name) = &nodes[input] {
+    if projected
+        && !agg
+        && nodes[function].is_scalar_element_operation()
+        && !matches!(nodes[function], ExprNode::Element)
+    {
+        nodes.push(ExprNode::Function {
+            name: "ListEvalPointwise".into(),
+            args: vec![input, nodes.len() - 1],
+            options: None,
+            height: FunctionHeight::Elementwise,
+        });
+    } else if let ExprNode::Column(name) = &nodes[input] {
         // Only the analyzer knows whether a projected column has fixed slots.
         nodes.push(ExprNode::Inferred {
             expr: nodes.len() - 1,
             null_inputs: Some(vec![name.clone()]),
         });
     }
-    if !agg && (get_index.is_some() || matches!(body, "element().first()" | "element().last()")) {
+    if !agg
+        && (get_index.is_some() || matches!(nodes[function], ExprNode::Agg { .. } | ExprNode::Len))
+    {
         nodes.push(ExprNode::Function {
             name: "ListEvalSingleton".into(),
             args: vec![input, nodes.len() - 1],
@@ -1718,6 +1817,17 @@ fn recover_collection(
     if let Some(name) = displayed_column(display) {
         let dtype = scope.iter().find(|field| field.name == name)?.dtype.clone();
         nodes.push(ExprNode::Column(name));
+        return Some((nodes.len() - 1, dtype));
+    }
+    if let Some(receiver) = display.strip_suffix(".list.sort()") {
+        let (input, dtype) = recover_collection(receiver, scope, nodes, depth + 1)?;
+        dtype.strip_prefix("List(")?;
+        nodes.push(ExprNode::Function {
+            name: "ListFunction.Sort".into(),
+            args: vec![input],
+            options: None,
+            height: FunctionHeight::Elementwise,
+        });
         return Some((nodes.len() - 1, dtype));
     }
     if let Some(receiver) = display.strip_suffix(".list.eval(element().reverse())") {
@@ -1768,6 +1878,48 @@ fn recover_collection(
     }
     if let Some(pos) = dot {
         let (receiver, method) = display.split_at(pos);
+        if let Some((op, literal)) = method.strip_suffix("])").and_then(|s| s.split_once("([")) {
+            if matches!(op, ".repeat_by" | ".shift") {
+                let receiver = if op == ".shift" {
+                    receiver.strip_suffix(".list")?
+                } else {
+                    receiver
+                };
+                let n = literal
+                    .strip_prefix("dyn int: ")
+                    .unwrap_or(literal)
+                    .parse::<i64>()
+                    .ok()?;
+                let (input, dtype) = recover_collection(receiver, scope, nodes, depth + 1)?;
+                let count = nodes.len();
+                nodes.push(ExprNode::Literal {
+                    value: n.to_string(),
+                    dtype: "Int64".into(),
+                    non_null: Some(true),
+                    known_len: None,
+                    is_series: false,
+                });
+                nodes.push(ExprNode::Function {
+                    name: if op == ".shift" {
+                        "ListFunction.Shift"
+                    } else {
+                        "repeat_by"
+                    }
+                    .into(),
+                    args: vec![input, count],
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                });
+                return Some((
+                    count + 1,
+                    if op == ".shift" {
+                        dtype
+                    } else {
+                        format!("List({dtype})")
+                    },
+                ));
+            }
+        }
         if let Some(target) = method
             .strip_prefix(".strict_cast(")
             .or_else(|| method.strip_prefix(".cast("))
@@ -1881,12 +2033,17 @@ fn recover_collection(
     }
     let mut ids = Vec::new();
     let mut inner = None;
+    let mut length_args = Vec::new();
     for op in operands {
         let (id, ty) = recover_collection(op, scope, nodes, depth + 1)?;
         // A flattened operand or heterogeneous arguments need Polars' resolved dtype.
-        if ty.starts_with(if array { "Array(" } else { "List(" })
-            || inner.as_ref().is_some_and(|prior| prior != &ty)
-        {
+        let ty = if !array && ty.starts_with("List(") {
+            length_args.push(id);
+            ty.strip_prefix("List(")?.strip_suffix(')')?.to_owned()
+        } else {
+            ty
+        };
+        if (array && ty.starts_with("Array(")) || inner.as_ref().is_some_and(|prior| prior != &ty) {
             return None;
         }
         inner = Some(ty);
@@ -1906,7 +2063,7 @@ fn recover_collection(
     } else {
         ExprNode::ConcatList {
             args: ids,
-            length_args: vec![],
+            length_args,
         }
     });
     Some((nodes.len() - 1, dtype))

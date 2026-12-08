@@ -496,6 +496,7 @@ impl ExprNode {
             }
             | Self::Cast { .. }
             | Self::BinaryExpr { .. }
+            | Self::Struct { .. }
             | Self::Alias { .. } => true,
             Self::Function {
                 name,
@@ -503,7 +504,11 @@ impl ExprNode {
                 ..
             } => matches!(
                 name.as_str(),
-                "abs"
+                "BooleanFunction.IsNull"
+                    | "ListFunction.Length"
+                    | "ListEvalBroadcast"
+                    | "fill_null"
+                    | "abs"
                     | "negate"
                     | "StringFunction.Uppercase"
                     | "StringFunction.Lowercase"

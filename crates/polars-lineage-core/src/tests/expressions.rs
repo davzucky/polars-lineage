@@ -6261,3 +6261,64 @@ fn shared_consumer_follows_both_branch_producers() {
         ]
     );
 }
+
+#[test]
+fn absent_slot_nullifies_a_mapped_struct_even_when_its_member_is_constant() {
+    let concat = |args| ExprNode::ConcatList {
+        args,
+        length_args: vec![],
+    };
+    let out = analyze(&plan(
+        [
+            memory(0, &["p", "u", "v", "w"]),
+            select(0, &[("constant", 13), ("value", 14)]),
+        ],
+        [
+            col("p"),
+            col("u"),
+            col("v"),
+            col("w"),
+            concat(vec![1]),
+            concat(vec![2, 3]),
+            ExprNode::Ternary {
+                predicate: 0,
+                truthy: 4,
+                falsy: 5,
+            },
+            ExprNode::Element,
+            literal(),
+            ExprNode::Struct {
+                fields: vec![named("a", 7), named("b", 8)],
+            },
+            ExprNode::ListAgg {
+                input: 6,
+                function: 9,
+            },
+            literal(),
+            function(
+                "ListFunction.Get",
+                vec![10, 11],
+                FunctionHeight::Elementwise,
+            ),
+            ExprNode::StructField {
+                expr: 12,
+                name: "b".into(),
+            },
+            ExprNode::StructField {
+                expr: 12,
+                name: "a".into(),
+            },
+        ],
+    ))
+    .unwrap();
+    assert_eq!(refs(deps(&out, "constant")), [("dataframe_0", "p")]);
+    assert!(has(
+        &deps(&out, "constant")[0],
+        TransformationType::Indirect,
+        TransformationSubtype::Conditional
+    ));
+    assert_eq!(
+        refs(deps(&out, "value")),
+        [("dataframe_0", "p"), ("dataframe_0", "w")]
+    );
+}
