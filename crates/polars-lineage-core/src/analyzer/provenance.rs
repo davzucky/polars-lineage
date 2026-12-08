@@ -89,6 +89,7 @@ pub(super) struct Provenance {
     file_origin: FileOrigin,
     pub members: Option<Rc<Columns>>,
     pub element: Option<Rc<Self>>,
+    pub list_elements: Option<Rc<Vec<Self>>>,
     // Endpoint provenance for a sorted struct materialized by a projection.
     pub struct_endpoint: Option<StructEndpoint>,
     // Uncertainty about the container can affect any extracted member.
@@ -290,22 +291,38 @@ impl Provenance {
         self
     }
 
-    pub fn selected_element(&self) -> Self {
-        let mut controls = self.outer_null_sources();
-        if let Some(length) = &self.list_length {
-            controls = controls.with_control(length);
+    pub fn selected_element(&self, slot: Option<usize>, index: &Self, in_bounds: bool) -> Self {
+        let mut controls = self.outer_null_sources().with_control(index);
+        if self.fixed_list_len.is_none() || self.list_length.is_some() {
+            controls = controls.with_control(&self.list_length().output_value());
         }
         for order in self.list_order.iter().chain(&self.row_order) {
             controls = controls.with_control(order);
         }
-        let mut element = self
-            .element
-            .as_deref()
-            .unwrap()
-            .clone()
-            .with_control(&controls);
-        element.outer_non_null &= self.outer_non_null && self.fixed_list_len.is_some_and(|n| n > 0);
-        element
+        let element = slot
+            .and_then(|i| self.list_elements.as_ref()?.get(i))
+            .or(self.element.as_deref())
+            .expect("selection requires known element provenance")
+            .clone();
+        if self.outer_non_null && in_bounds {
+            element.with_control(&controls)
+        } else {
+            element.nullable_selection(&controls)
+        }
+    }
+
+    // A missing position nullifies the entire value, including nested fields.
+    pub fn nullable_selection(mut self, controls: &Self) -> Self {
+        if self.outer_all_null {
+            return Self::all_null();
+        }
+        let nulls = self.outer_null_sources().with_control(controls);
+        self.map_members(|field| field.nullable_selection(controls));
+        self.with_value_control(controls.clone().without_covered_row_counts(&self));
+        self.invalidate_positional_nulls();
+        self.outer_non_null = false;
+        self.outer_nulls = Some(Rc::new(nulls));
+        self
     }
 
     pub fn value_paths(&self) -> Self {
@@ -1300,8 +1317,10 @@ impl Provenance {
 
     // Projecting an existing field or element preserves its own nested element map.
     pub fn project_value(mut self, description: &str) -> Self {
+        let slots = self.list_elements.take();
         let element = self.element.take();
         let mut value = self.transform_struct(description);
+        value.list_elements = slots;
         value.element = element;
         value
     }
@@ -1352,6 +1371,7 @@ impl Provenance {
         if control.is_empty() && control.file_origin == FileOrigin::None {
             return self;
         }
+        let slots = self.list_elements.take();
         let element = self.element.take();
         let members = self.members.take();
         let opaque_members = self.opaque_members.take();
@@ -1391,6 +1411,15 @@ impl Provenance {
         value.mask_identity = mask_identity;
         value.outer_non_null = outer_non_null;
         value.outer_all_null = outer_all_null;
+        value.list_elements = slots.map(|slots| {
+            Rc::new(
+                slots
+                    .iter()
+                    .cloned()
+                    .map(|slot| slot.with_control(control))
+                    .collect(),
+            )
+        });
         value.element = element.map(|e| Rc::new((*e).clone().with_control(control)));
         value.members = members.map(|fields| {
             Rc::new(
@@ -1484,6 +1513,7 @@ impl Provenance {
     ) -> Self {
         self.window_order_keys = None;
         self.invalidate_positional_nulls();
+        self.list_elements = None;
         self.element = None;
         self.flatten_members();
         if let FileOrigin::Single(origin) = &mut self.file_origin {

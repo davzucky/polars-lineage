@@ -987,6 +987,16 @@ fn function_options(name: &str, data: &Object<'_>, expr: &Object<'_>) -> PyResul
             return Ok(None);
         }
     }
+    if matches!(name, "ListFunction.Get" | "ArrayFunction.Get") && tuple.len() == 2 {
+        return Ok(Some(
+            if item::<bool>(data, 1)? {
+                "null_on_oob"
+            } else {
+                "raise_on_oob"
+            }
+            .into(),
+        ));
+    }
     if name == "ListFunction.SetOperation" && tuple.len() == 2 {
         // The analyzer uses the operation to determine which operand supplies order.
         return Ok(tuple.get_item(1)?.extract().ok());

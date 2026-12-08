@@ -3193,6 +3193,13 @@ impl<'a> Expressions<'a> {
             let validity = value
                 .outer_null_sources()
                 .direct(Transformation, &description, false);
+            let validity = if value.positional_shift_nulls {
+                validity.without_covered_row_counts(&Provenance::merge(
+                    fields.values().map(Provenance::value_paths),
+                ))
+            } else {
+                validity
+            };
             (fields, validity)
         });
         let positional = preserves.then(|| value.take_positional_nulls()).flatten();
@@ -3208,6 +3215,15 @@ impl<'a> Expressions<'a> {
             )
             .filter(|_| preserves)
         {
+            value.list_elements = value.list_elements.take().map(|slots| {
+                Rc::new(
+                    slots
+                        .iter()
+                        .cloned()
+                        .map(|slot| self.cast_value(None, to, slot, Some(from), strict))
+                        .collect(),
+                )
+            });
             let element = self.cast_value(None, to, (*element).clone(), Some(from), strict);
             let mut shape = value.outer_null_sources();
             if let Some(len) = &value.list_length {
@@ -4946,11 +4962,10 @@ impl<'a> Expressions<'a> {
                         }
                     })
                     .collect::<Option<Vec<_>>>();
-                if let Some(items) = elements.filter(|items| {
-                    items
-                        .iter()
-                        .all(|v| v.members.is_some() || v.element.is_some())
-                }) {
+                if let Some(items) = elements {
+                    if length_args.is_empty() && (2..=32).contains(&items.len()) {
+                        value.list_elements = Some(Rc::new(items.clone()));
+                    }
                     value.element = Some(Rc::new(if items.len() == 1 {
                         items[0].clone()
                     } else {
@@ -5000,10 +5015,48 @@ impl<'a> Expressions<'a> {
                         && self.get(*list).element.is_some() =>
                 {
                     let container = self.get(*list);
-                    let mut element = container.selected_element();
-                    element = element.with_control(&self.many(rest));
-                    element.outer_non_null = false;
-                    element.project_value(name)
+                    let position = match rest {
+                        [index] => self.integer_literal(*index)?,
+                        [] if list_operation(name) == Some("Last") => Some(-1),
+                        [] => Some(0),
+                        _ => None,
+                    };
+                    let slot = position.zip(container.fixed_list_len).and_then(|(k, len)| {
+                        let index = if k < 0 { len as i128 + k } else { k };
+                        usize::try_from(index).ok().filter(|&index| index < len)
+                    });
+                    if position.is_some()
+                        && container.fixed_list_len.is_some()
+                        && slot.is_none()
+                        && (rest.is_empty() || options.as_deref() == Some("null_on_oob"))
+                    {
+                        Provenance::all_null()
+                    } else {
+                        container
+                            .selected_element(slot, &self.many(rest), slot.is_some())
+                            .project_value(name)
+                    }
+                }
+                ("ListFunction.Gather", [list, indices]) if self.get(*list).element.is_some() => {
+                    // Gather returns a list with the shape of the indices. An invalid
+                    // index nullifies its element, while a null input list nullifies the result.
+                    let container = self.get(*list);
+                    let indices = self.get(*indices);
+                    let element = container.selected_element(None, &indices.output_value(), false);
+                    let nulls = Provenance::merge([
+                        container.outer_null_sources(),
+                        indices.outer_null_sources(),
+                    ]);
+                    let length = indices.list_length().with_control(&nulls);
+                    let mut result = element
+                        .output_value()
+                        .transform_struct(name)
+                        .with_list_length(Some(length));
+                    result.element = Some(Rc::new(element));
+                    result.outer_non_null = container.outer_non_null && indices.outer_non_null;
+                    result.outer_nulls = Some(Rc::new(nulls));
+                    result.fixed_list_len = indices.fixed_list_len;
+                    result
                 }
                 ("ListFunction.SetOperation", [left, right]) => {
                     let left = self.get(*left);
@@ -5254,6 +5307,32 @@ impl<'a> Expressions<'a> {
                     value.unique_values = source.unique_values;
                     value.integer_bounds = source.integer_bounds;
                     value
+                }
+                ("shift" | "shift_and_fill", [input, amount, fill @ ..])
+                    if self.get(*input).members.is_some() =>
+                {
+                    let source = self.get(*input);
+                    if self.integer_literal(*amount)? == Some(0) {
+                        source.project_value(name)
+                    } else {
+                        let rows = self
+                            .projection_height([*input])?
+                            .operand_rows(&self.row_sources);
+                        let controls = rows.height().with_control(&self.get(*amount));
+                        let mut shifted = if let [fill] = fill {
+                            Provenance::merge_choices([source, self.get(*fill)])
+                                .with_control(&controls)
+                        } else {
+                            let non_null = source.outer_non_null;
+                            let mut shifted = source.nullable_selection(&controls);
+                            shifted.positional_shift_nulls =
+                                non_null && self.integer_literal(*amount)?.is_some();
+                            shifted.has_positional_null_mask = shifted.positional_shift_nulls;
+                            shifted
+                        };
+                        shifted = shifted.project_value(name);
+                        self.with_operand_height(shifted, name, [*input], true)?
+                    }
                 }
                 ("shift", [expr, amount])
                     if self.integer_literal(*amount)?.is_some()
@@ -5852,6 +5931,25 @@ impl<'a> Expressions<'a> {
                         .get(*predicate)
                         .indirect(Conditional, "conditional predicate"),
                 );
+                // A null alternative changes validity but contributes no element values.
+                for (arm, other) in [(*truthy, *falsy), (*falsy, *truthy)] {
+                    if self.is_null_literal(other) {
+                        let source = self.get(arm);
+                        if source.element.is_some() {
+                            let predicate = self
+                                .get(*predicate)
+                                .indirect(Conditional, "conditional predicate");
+                            value.outer_nulls = Some(Rc::new(
+                                source.outer_null_sources().with_control(&predicate),
+                            ));
+                            value.fixed_list_len = source.fixed_list_len;
+                            value.list_length =
+                                Some(Rc::new(source.list_length().with_control(&predicate)));
+                            value.element = source.element;
+                            value.list_elements = source.list_elements;
+                        }
+                    }
+                }
                 if shared_mask {
                     value.padding_base_non_null = true;
                     value.outer_nulls = Some(Rc::new(Provenance::default()));
@@ -6171,6 +6269,9 @@ impl<'a> Expressions<'a> {
                     // The display fallback can represent a window that returns the
                     // original nullable list instead of wrapping it in a new list.
                     value.fixed_list_len = None;
+                    // The window adds a list level. Slots from its body address the inner level.
+                    value.element = None;
+                    value.list_elements = None;
                     if !inferred_mapping {
                         value = value.with_non_null_outer();
                     }
@@ -6597,7 +6698,13 @@ impl<'a> Expressions<'a> {
             ExprNode::Explode { expr, options, .. } => {
                 let container = self.get(*expr);
                 let value = if container.element.is_some() {
-                    container.selected_element().project_value("explode")
+                    container
+                        .selected_element(
+                            None,
+                            &Provenance::default(),
+                            container.fixed_list_len.is_some_and(|n| n > 0),
+                        )
+                        .project_value("explode")
                 } else {
                     container.explode()
                 };

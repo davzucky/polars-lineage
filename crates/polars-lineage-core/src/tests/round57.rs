@@ -996,3 +996,86 @@ fn list_cast_drops_unselected_struct_fields() {
         assert_fields(&out, output, &["u"]);
     }
 }
+
+#[test]
+fn fixed_struct_slots_select_values_and_dynamic_index_controls_validity() {
+    let op = |name, args| function(name, args, FunctionHeight::Elementwise);
+    let out = analyze(&plan(
+        [
+            memory(0, &["u", "v", "i"]),
+            select(
+                0,
+                &[("first", 7), ("last", 9), ("mask", 11), ("dynamic", 12)],
+            ),
+        ],
+        [
+            col("u"),
+            col("v"),
+            col("i"),
+            ExprNode::Struct {
+                fields: vec![named("keep", 0)],
+            },
+            ExprNode::Struct {
+                fields: vec![named("keep", 1)],
+            },
+            ExprNode::ConcatList {
+                args: vec![3, 4],
+                length_args: vec![],
+            },
+            op("ListFunction.First", vec![5]),
+            field(6, "keep"),
+            op("ListFunction.Last", vec![5]),
+            field(8, "keep"),
+            op("ListFunction.Get", vec![5, 2]),
+            op("BooleanFunction.IsNull", vec![10]),
+            field(10, "keep"),
+        ],
+    ))
+    .unwrap();
+    assert_fields(&out, "first", &["u"]);
+    assert_fields(&out, "last", &["v"]);
+    assert_fields(&out, "mask", &["i"]);
+    assert_fields(&out, "dynamic", &["i", "u", "v"]);
+}
+
+#[test]
+fn singleton_struct_cast_only_needs_a_fill_after_shifting() {
+    for (shift, whole, filled) in [
+        (false, vec!["u"], vec!["u"]),
+        (true, vec!["u"], vec!["u", "v"]),
+    ] {
+        let out = analyze(&plan(
+            [
+                memory(0, &["u", "n", "v"]),
+                select(0, &[("xs", 8), ("filled", 11)]),
+            ],
+            [
+                col("u"),
+                col("n"),
+                col("v"),
+                literal(),
+                function("fill_null", vec![0, 3], FunctionHeight::Elementwise),
+                ExprNode::Struct {
+                    fields: vec![named("keep", 4), named("drop", 1)],
+                },
+                function("shift", vec![5, 3], FunctionHeight::Preserving),
+                ExprNode::ConcatList {
+                    args: vec![if shift { 6 } else { 5 }],
+                    length_args: vec![],
+                },
+                ExprNode::Cast {
+                    expr: 7,
+                    source_dtype: Some("List(Struct({'keep': Int64, 'drop': Int64}))".into()),
+                    dtype: "List(Struct({'keep': Int64}))".into(),
+                    options: Some(1),
+                },
+                function("ListFunction.First", vec![8], FunctionHeight::Elementwise),
+                field(9, "keep"),
+                function("fill_null", vec![10, 2], FunctionHeight::Elementwise),
+            ],
+        ))
+        .unwrap();
+        assert_fields(&out, "xs", &whole);
+        assert_fields(&out, "filled", &filled);
+    }
+}
