@@ -40,7 +40,7 @@ impl Walker<'_, '_> {
                 continue;
             }
             self.nt.call_method1("set_node", (id,))?;
-            let node = self.nt.call_method0("view_current_node");
+            let node = self.current_node()?;
             let ir_inputs = self.occurrence_inputs(&node)?;
             let Ok(node) = node else {
                 stack.extend(ir_inputs.into_iter().map(|id| (id, None)));

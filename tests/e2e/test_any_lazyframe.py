@@ -440,15 +440,19 @@ def test_ipc_file_stays_opaque_next_to_unsized_buffer(event_for, tmp_path):
         if "amount" in {field["name"] for field in item["facets"]["schema"]["fields"]}
     )
     buffered = next(item for item in event["inputs"] if item != file)
+    # The unsized buffer prevents option recovery for the file reader, so
+    # both its output columns and its join key may depend on the Hive path.
+    path_origin = dep(file["name"], "*", "TRANSFORMATION")
     assert_lineage(
         event,
         {
-            "id": {dep(file["name"], "id", "TRANSFORMATION")},
-            "amount": {dep(file["name"], "amount", "TRANSFORMATION")},
+            "id": {dep(file["name"], "id", "TRANSFORMATION"), path_origin},
+            "amount": {dep(file["name"], "amount", "TRANSFORMATION"), path_origin},
             "rate": {dep(buffered["name"], "rate", "TRANSFORMATION")},
         },
         dataset={
             effect(file["name"], "id", "JOIN"),
+            effect(file["name"], "*", "JOIN"),
             effect(buffered["name"], "id", "JOIN"),
         },
     )
@@ -1493,3 +1497,69 @@ def test_collection_selection_control_roles(flags, event_for):
                 ]
             else:
                 assert all(step["type"] == "DIRECT" for step in dep_["transformations"])
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        lambda x: pl.lit(1) < x,
+        lambda x: pl.lit("abc") == x.cast(pl.String),
+        lambda x: pl.lit(True) & (x > 0),
+    ],
+)
+def test_literal_first_filter_with_empty_column(event_for, predicate):
+    frame = source("A", **{"": [1, 2], "unused": [3, 4]})
+    operand = pl.col("").map_batches(never_execute, return_dtype=pl.Int64)
+    event = event_for(frame.filter(predicate(operand)).select(""))
+    assert_lineage(event, {"": {dep("A", "")}}, dataset={effect("A", "", "FILTER")})
+
+
+@pytest.mark.parametrize("keep", [False, True])
+@pytest.mark.parametrize(
+    "projection,scalar",
+    [
+        ([pl.lit(1)], True),
+        ([pl.col("a").sum()], True),
+        ([pl.lit(1).alias("x"), pl.lit(2).alias("y")], True),
+        ([pl.col("a")], False),
+    ],
+)
+def test_projection_height_after_filter(event_for, keep, projection, scalar):
+    frame = source("A", a=[1, 2, 3], p=[keep] * 3)
+    count = frame.filter("p").select(projection).select(out=pl.len())
+    assert count.collect()["out"].to_list() == [1 if scalar else 3 * keep]
+    inputs = facet(event_for(count))["fields"]["out"]["inputFields"]
+    assert {item["field"] for item in inputs} == (set() if scalar else {"*", "p"})
+
+
+def test_optimized_ipc_raw_visitor(tmp_path, validate_event):
+    from polars_lineage import _native
+
+    path = tmp_path / "physical.ipc"
+    pl.DataFrame({"p": [True], "x": [1]}).write_ipc(path)
+    q = pl.scan_ipc(path).filter("p").select("x")
+    visitor = q._ldf.with_optimizations(pl.QueryOptFlags()._pyoptflags).visit()
+    root = visitor.get_node()
+    model = json.loads(_native.extract_lineage_json(visitor, {}))
+    assert list(model["fields"]) == ["x"]
+    assert visitor.get_node() == root
+    event = json.loads(_native.extract_openlineage_json(visitor, {}))
+    validate_event(event)
+    assert visitor.get_node() == root
+
+
+def test_remote_ipc_keeps_local_peer(tmp_path, validate_event, http_files):
+    path = tmp_path / "local.ipc"
+    pl.DataFrame({"x": [2]}).write_ipc(path)
+    sibling = tmp_path / "second.ipc"
+    sibling.write_bytes(path.read_bytes())
+    for suffix in ("part.ipc?token=test", "year=2025/part.ipc", "*.ipc"):
+        remote = pl.scan_ipc(f"{http_files}/{suffix}", hive_partitioning="year=" in suffix)
+        local = pl.concat([pl.scan_ipc(path), pl.scan_ipc(sibling)]).cache()
+        q = pl.concat([local, remote.select("x").cache()])
+        assert q.collect().rows() == [(2,), (2,), (2,)]
+        event = q.lineage.extract()
+        validate_event(event)
+        assert {str(path), str(sibling)} <= {d["name"] for d in event["inputs"]}
+        model = json.loads(q.lineage.to_json())
+        assert {str(path), str(sibling)} <= {d["id"]["name"] for d in model["inputs"]}

@@ -902,6 +902,7 @@ impl Analyzer<'_> {
             .ok_or(LineageError::MissingNode(id))?;
         Ok(match node {
             Scan { .. }
+            | UnresolvedIpcScan { .. }
             | DataFrameScan { .. }
             | PythonScan { .. }
             | EmptySliceScan { .. }
@@ -949,6 +950,8 @@ impl Analyzer<'_> {
         let mut value = match node {
             Scan {
                 paths,
+                hive_columns,
+                physical_schemas,
                 schema,
                 predicate,
                 row_index,
@@ -966,13 +969,40 @@ impl Analyzer<'_> {
                 let generated = row_index
                     .iter()
                     .chain(include_file_paths)
+                    .chain(hive_columns)
                     .map(String::as_str)
                     .collect::<Vec<_>>();
                 let origin = include_file_paths
                     .as_ref()
                     .filter(|_| !paths.is_empty())
                     .map(|name| (name.clone(), Provenance::file_paths(paths, &datasets)));
-                let mut value = self.source(datasets, schema, &generated);
+                let hive = (!hive_columns.is_empty()).then(|| {
+                    Provenance::source(
+                        &datasets,
+                        "*",
+                        Transformation {
+                            r#type: TransformationType::Direct,
+                            subtype: Some(TransformationSubtype::Transformation),
+                            description: "hive partition path".into(),
+                            masking: false,
+                        },
+                    )
+                });
+                let physical = physical_schemas
+                    .iter()
+                    .map(|(path, fields)| {
+                        (
+                            parse_polars_path(path, &format!("scan_{id}")),
+                            fields.as_slice(),
+                        )
+                    })
+                    .collect();
+                let mut value = self.source(datasets, schema, &generated, &physical);
+                if let Some(hive) = hive {
+                    value
+                        .columns
+                        .extend(hive_columns.iter().map(|name| (name.clone(), hive.clone())));
+                }
                 value.columns.extend(origin);
                 self.scan_filter(id, &mut value, predicate.as_ref())?;
                 value
@@ -987,7 +1017,7 @@ impl Analyzer<'_> {
             },
             UnresolvedEmptyScan { scan_id, schema } => {
                 let dataset = parse_dataset_uri(None, &format!("dataframe_{scan_id}"), None);
-                let mut value = self.source(vec![dataset], schema, &[]);
+                let mut value = self.source(vec![dataset], schema, &[], &BTreeMap::new());
                 for column in value.columns.values_mut() {
                     column.mark_inferred();
                 }
@@ -1001,7 +1031,7 @@ impl Analyzer<'_> {
                 selection,
             } => {
                 let dataset = parse_dataset_uri(None, &format!("dataframe_{scan_id}"), None);
-                let mut value = self.source(vec![dataset], schema, &[]);
+                let mut value = self.source(vec![dataset], schema, &[], &BTreeMap::new());
                 self.scan_filter(id, &mut value, selection.as_ref())?;
                 if let Some(projection) = projection {
                     value.columns = project(
@@ -1023,7 +1053,7 @@ impl Analyzer<'_> {
                     source_name.as_deref().unwrap_or(&fallback),
                     Some("polars://python"),
                 );
-                let mut value = self.source(vec![dataset], schema, &[]);
+                let mut value = self.source(vec![dataset], schema, &[], &BTreeMap::new());
                 self.scan_filter(id, &mut value, predicate.as_ref())?;
                 value
             }
@@ -1040,6 +1070,7 @@ impl Analyzer<'_> {
                     )],
                     schema,
                     &[],
+                    &BTreeMap::new(),
                 )
             }
             Join { .. } => self.join(id, node)?,
@@ -1050,13 +1081,25 @@ impl Analyzer<'_> {
             } if inputs.is_empty() && !schema.is_empty() => {
                 // Some scans (for example CSV backed by BytesIO) expose a schema
                 // but no inspectable source handle.
-                let dataset = parse_dataset_uri(None, &format!("scan_{id}"), None);
-                let mut value = self.source(vec![dataset], schema, &[]);
-                let description = format!("inferred: {description}");
-                for column in value.columns.values_mut() {
-                    *column = std::mem::take(column).direct(Transform, &description, false);
-                    column.inferred = true;
-                }
+                self.opaque_scan(id, schema, description, false, (None, None), false)
+            }
+            UnresolvedIpcScan {
+                predicate,
+                possible_hive,
+                row_index,
+                include_file_paths,
+                unknown_options,
+                ..
+            } => {
+                let mut value = self.opaque_scan(
+                    id,
+                    schema,
+                    "ipc scan",
+                    *possible_hive,
+                    (row_index.as_deref(), include_file_paths.as_deref()),
+                    *unknown_options,
+                );
+                self.scan_filter(id, &mut value, predicate.as_ref())?;
                 value
             }
             Opaque {
@@ -2008,12 +2051,27 @@ impl Analyzer<'_> {
                 value
             }
             Sink {
-                input, target_uri, ..
+                input,
+                target_uri,
+                partition_keys,
+                ..
             } => {
                 if let Some(uri) = target_uri {
                     self.sinks.insert(parse_polars_path(uri, "output"));
                 }
-                self.get(*input).as_ref().clone()
+                let upstream = self.get(*input);
+                let mut value = upstream.as_ref().clone();
+                for (name, key) in self.expressions(id, &upstream).named(partition_keys)? {
+                    value.add_dataset_lineage(
+                        key.clone(),
+                        TransformationSubtype::Conditional,
+                        "sink partition key",
+                    );
+                    if schema.iter().any(|f| f.name == name) {
+                        value.columns.insert(name, key);
+                    }
+                }
+                value
             }
             Cache { input, .. } => self.get(*input).as_ref().clone(),
             Slice {
@@ -2452,11 +2510,63 @@ impl Analyzer<'_> {
         Ok(())
     }
 
+    fn opaque_scan(
+        &mut self,
+        id: NodeId,
+        schema: &[FieldSchema],
+        description: &str,
+        possible_hive: bool,
+        (row_index, include_file_paths): (Option<&str>, Option<&str>),
+        unknown_options: bool,
+    ) -> NodeLineage {
+        let dataset = parse_dataset_uri(None, &format!("scan_{id}"), None);
+        let path_origin = |description: &str| {
+            Provenance::source(
+                [&dataset],
+                "*",
+                Transformation {
+                    r#type: TransformationType::Direct,
+                    subtype: Some(Transform),
+                    description: description.into(),
+                    masking: false,
+                },
+            )
+        };
+        let partition = possible_hive.then(|| path_origin("possible hive partition path"));
+        let file_path = path_origin("source file path");
+        let generated: Vec<_> = row_index.into_iter().chain(include_file_paths).collect();
+        let mut value = self.source(vec![dataset], schema, &generated, &BTreeMap::new());
+        let description = format!("inferred: {description}");
+        for field in schema {
+            let column = value.columns.get_mut(&field.name).expect("source schema");
+            if row_index == Some(&field.name) {
+                continue;
+            }
+            if include_file_paths == Some(&field.name) {
+                *column = file_path.clone();
+                column.inferred = true;
+                continue;
+            }
+            // With hidden scan options any String field could be include_file_paths.
+            if unknown_options && field.dtype == "String" {
+                *column = Provenance::merge([std::mem::take(column), file_path.clone()]);
+            }
+            let mut origin = std::mem::take(column);
+            if let Some(partition) = &partition {
+                origin = Provenance::merge([origin, partition.clone()]);
+            }
+            *column = origin.direct(Transform, &description, false);
+            column.inferred = true;
+        }
+        value
+    }
+
     fn source(
         &mut self,
         datasets: Vec<DatasetId>,
         schema: &[FieldSchema],
         generated: &[&str],
+        physical: &BTreeMap<DatasetId, &[FieldSchema]>,
     ) -> NodeLineage {
         let ids: BTreeSet<_> = datasets.into_iter().collect();
         for id in &ids {
@@ -2464,7 +2574,11 @@ impl Analyzer<'_> {
                 .iter()
                 .filter(|f| !generated.contains(&f.name.as_str()));
             let stored = self.inputs.entry(id.clone()).or_default();
-            merge_schema(stored, fields);
+            if let Some(physical_fields) = physical.get(id) {
+                merge_schema(stored, physical_fields.iter());
+            } else {
+                merge_schema(stored, fields);
+            }
         }
         let columns = schema
             .iter()
@@ -2473,7 +2587,11 @@ impl Analyzer<'_> {
                     Provenance::default()
                 } else {
                     Provenance::source(
-                        &ids,
+                        ids.iter().filter(|id| {
+                            physical
+                                .get(id)
+                                .is_none_or(|fields| fields.iter().any(|f| f.name == field.name))
+                        }),
                         &field.name,
                         Transformation {
                             r#type: TransformationType::Direct,

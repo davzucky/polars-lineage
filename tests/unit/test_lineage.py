@@ -402,22 +402,31 @@ def test_file_path_metadata_is_generated_by_the_scan(tmp_path: Path) -> None:
     assert _dependencies(scan, "origin") == set()
 
 
+@pytest.mark.parametrize("fmt", ["parquet", "ipc", "csv", "ndjson"])
 @pytest.mark.parametrize(("include_key", "key_name"), [(False, "key"), (True, "partition")])
 def test_partitioned_sink_uses_written_schema(
-    tmp_path: Path, include_key: bool, key_name: str
+    tmp_path: Path, include_key: bool, key_name: str, fmt: str, validate_event: Any
 ) -> None:
     lf = pl.LazyFrame({"key": [1], "value": [2]})
-    sink = lf.sink_parquet(
+    sink = getattr(lf, f"sink_{fmt}")(
         pl.PartitionBy(tmp_path, key=pl.col("key").alias(key_name), include_key=include_key),
         mkdir=True,
         lazy=True,
     )
     event = sink.lineage.extract()
-    assert not list(tmp_path.rglob("*.parquet"))
+    validate_event(event)
+    [dep] = event["outputs"][0]["facets"]["columnLineage"]["dataset"]
+    assert dep["field"] == "key"
+    assert [(t["type"], t["subtype"]) for t in dep["transformations"]] == [
+        ("INDIRECT", "CONDITIONAL")
+    ]
+    [dependency] = json.loads(sink.lineage.to_json())["dataset_lineage"]
+    assert dependency["field"] == "key"
+    assert not list(tmp_path.rglob("*"))
     sink.collect()
-    (written,) = tmp_path.rglob("*.parquet")
+    (written,) = (path for path in tmp_path.rglob("*") if path.is_file())
     schema = event["outputs"][0]["facets"]["schema"]["fields"]
-    assert [f["name"] for f in schema] == pl.read_parquet_schema(written).names()
+    assert [f["name"] for f in schema] == getattr(pl, f"read_{fmt}")(written).columns
     if include_key:
         assert schema[-1]["type"] == "Int64"
         assert {field for _, field in _dependencies(sink, "partition")} == {"key"}
@@ -676,3 +685,86 @@ def test_ipc_and_explicit_file_uri_have_the_same_identity(
     ):
         validate_event(frame.lineage.extract())
         assert _dependencies(frame, "x") == {(str(path), "x")}
+
+
+@pytest.mark.parametrize("method", ["view_current_node", "view_expression"])
+@pytest.mark.parametrize("error", [RuntimeError, TypeError, ValueError, KeyError, AttributeError])
+def test_visitor_errors_propagate(method: str, error: type[Exception]) -> None:
+    query = pl.LazyFrame({"a": [1]}).select(pl.col("a") + 1)
+    visitor = query._ldf.with_optimizations(pl.QueryOptFlags.none()._pyoptflags).visit()
+
+    class Visitor:
+        def __getattr__(self, name: str) -> Any:
+            if name == method:
+
+                def fail(*args: object) -> NoReturn:
+                    raise error("visitor failure")
+
+                return fail
+            return getattr(visitor, name)
+
+    with pytest.raises(error, match="visitor failure"):
+        _native.extract_lineage_json(Visitor(), {})
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "ipc"])
+def test_hive_scan_schema(fmt: str, tmp_path: Path, validate_event: Any) -> None:
+    directory = tmp_path / "key=one"
+    directory.mkdir()
+    path = directory / f"data.{fmt}"
+    getattr(pl.DataFrame({"a": [1]}), f"write_{fmt}")(path)
+    query = getattr(pl, f"scan_{fmt}")(path, hive_partitioning=True, hive_schema={"key": pl.String})
+    assert query.collect()["key"].to_list() == ["one"]
+    event = query.lineage.extract()
+    validate_event(event)
+    assert [f["name"] for f in event["inputs"][0]["facets"]["schema"]["fields"]] == ["a"]
+    model = json.loads(query.lineage.to_json())
+    assert [f["name"] for f in model["inputs"][0]["schema"]] == ["a"]
+    assert [dep["field"] for dep in model["fields"]["key"]["input_fields"]] == ["*"]
+    assert _dependencies(query, "key") == {(str(path), "*")}
+
+
+def test_ipc_metadata_cycle_under_tagged_cache(tmp_path: Path) -> None:
+    path = tmp_path / "values.ipc"
+    pl.DataFrame({"x": [1]}).write_ipc(path)
+    tagged = pl.LazyFrame({"x": [2]}).lineage.add_source(name="tag")
+    query = pl.concat([pl.scan_ipc(path), tagged])
+    visitor = query._ldf.with_optimizations(pl.QueryOptFlags.none()._pyoptflags).visit()
+    _, cache = visitor.get_inputs()
+    visits = 0
+
+    class Visitor:
+        _ldf = query._ldf
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(visitor, name)
+
+        def get_inputs(self) -> list[int]:
+            nonlocal visits
+            if visitor.get_node() == cache:
+                visits += 1
+                assert visits == 1
+                return [cache]
+            return visitor.get_inputs()
+
+    tags = {_native.read_cache_id(tagged): {"name": "tag"}}
+    model = json.loads(_native.extract_lineage_json(Visitor(), tags))
+    assert visits == 1
+    assert model["fields"]["x"]["confidence"] == "inferred"
+
+
+def test_unsupported_visitor_expression_retains_possible_fields() -> None:
+    query = pl.LazyFrame({"input": [1]}).select(pl.col("input").alias("out"))
+    visitor = query._ldf.with_optimizations(pl.QueryOptFlags.none()._pyoptflags).visit()
+
+    class Visitor:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(visitor, name)
+
+        def view_expression(self, _expr: int) -> NoReturn:
+            raise NotImplementedError("unsupported expression")
+
+    model = json.loads(_native.extract_lineage_json(Visitor(), {}))
+    field = model["fields"]["out"]
+    assert field["confidence"] == "inferred"
+    assert [item["field"] for item in field["input_fields"]] == ["input"]

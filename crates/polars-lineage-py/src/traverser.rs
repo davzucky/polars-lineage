@@ -44,6 +44,15 @@ pub(crate) fn traverser<'py>(frame: &Object<'py>) -> PyResult<Object<'py>> {
         .call_method1("_visit", (frame,))
 }
 
+fn visitor_result<T>(value: PyResult<T>, py: Python<'_>) -> PyResult<PyResult<T>> {
+    match value {
+        Err(error) if !error.is_instance_of::<pyo3::exceptions::PyNotImplementedError>(py) => {
+            Err(error)
+        }
+        supported_or_rejected => Ok(supported_or_rejected),
+    }
+}
+
 fn unoptimized_ldf<'py>(frame: &Object<'py>) -> PyResult<Object<'py>> {
     let flags = frame
         .py()
@@ -83,11 +92,14 @@ pub(crate) fn graph<'py>(
         nodes: BTreeMap::new(),
         exprs: BTreeMap::new(),
         next_synthetic_node: usize::MAX,
-        explain_scope: None,
+        explain_scope: ExplainScope::Plan,
         source_tags: BTreeMap::new(),
         ipc_scans: BTreeMap::new(),
+        physical_ipc_options: BTreeMap::new(),
         join_validations: None,
         row_encoding_orders: None,
+        arena_columns: None,
+        display_tokens: None,
     };
     let result = walker.walk(root, registry);
     let reset = walker.nt.call_method1("set_node", (root,));
@@ -118,6 +130,7 @@ fn normalize_node_ids(plan: &mut PlanGraph, offset: usize) {
         .map(|(id, mut node)| {
             match &mut node {
                 Scan { .. }
+                | UnresolvedIpcScan { .. }
                 | DataFrameScan { .. }
                 | PythonScan { .. }
                 | EmptySliceScan { .. }
@@ -158,6 +171,18 @@ fn normalize_node_ids(plan: &mut PlanGraph, offset: usize) {
         .collect();
 }
 
+#[derive(Clone, Copy)]
+enum ExplainScope {
+    Plan,
+    Operator {
+        label: &'static str,
+        ordinal: usize,
+        expected: usize,
+    },
+    // The display prints only the sink target kind, without its partition keys.
+    PartitionKey,
+}
+
 struct Walker<'a, 'py> {
     nt: Object<'py>,
     root: NodeId,
@@ -168,11 +193,21 @@ struct Walker<'a, 'py> {
     nodes: BTreeMap<NodeId, PlanNode>,
     exprs: BTreeMap<ExprId, ExprNode>,
     next_synthetic_node: NodeId,
-    explain_scope: Option<(&'static str, usize)>,
+    explain_scope: ExplainScope,
     source_tags: BTreeMap<u128, SourceTag>,
     ipc_scans: BTreeMap<NodeId, IpcScan>,
+    physical_ipc_options: BTreeMap<NodeId, scan::PhysicalOptions>,
     join_validations: Option<BTreeMap<NodeId, JoinValidation>>,
     row_encoding_orders: Option<expr::RowEncodingOrders>,
+    arena_columns: Option<BTreeSet<String>>,
+    display_tokens: Option<Vec<(String, String)>>,
+}
+
+#[derive(PartialEq, Eq)]
+enum SerializationStatus {
+    Complete,
+    Unavailable,
+    PickleBlocked,
 }
 
 enum Visit<'py> {
@@ -189,15 +224,91 @@ struct PendingNode<'py> {
 }
 
 impl<'py> Walker<'_, 'py> {
-    fn serialize_plan(&self, method: &str, writer: &Bound<'_, PlanWriter>) -> PyResult<()> {
-        self.nt
+    fn current_node(&self) -> PyResult<PyResult<Object<'py>>> {
+        let node = self
+            .nt
+            .py()
+            .import("polars_lineage._plan_shape")?
+            .call_method1("_metadata_call", (&self.nt, "view_current_node"));
+        // Polars 2.1/2.2 serialize the Sink payload inside the visitor. A
+        // Python file object has no serialized target but still has an input.
+        if let Err(error) = &node {
+            if error.is_instance_of::<PyValueError>(self.nt.py())
+                && matches!(
+                    error.value(self.nt.py()).str()?.to_str()?,
+                    r#"Error("cannot serialize in-memory sink target", line: 0, column: 0)"#
+                        | r#"Error("python: ImportError: plan metadata recovery skips Python pickling", line: 0, column: 0)"#
+                        | r#"Error("python: ModuleNotFoundError: No module named 'cloudpickle'", line: 0, column: 0)"#
+                )
+            {
+                return Ok(node);
+            }
+        }
+        visitor_result(node, self.nt.py())
+    }
+
+    fn serialize_plan(&self, method: &str, writer: &Bound<'_, PlanWriter>) -> PyResult<bool> {
+        Ok(self.serialize_plan_status(method, writer)? == SerializationStatus::Complete)
+    }
+
+    fn serialize_plan_status(
+        &self,
+        method: &str,
+        writer: &Bound<'_, PlanWriter>,
+    ) -> PyResult<SerializationStatus> {
+        if !self.frame.hasattr("_ldf")? {
+            return Ok(SerializationStatus::Unavailable);
+        }
+        let result = self
+            .nt
             .py()
             .import("polars_lineage._plan_shape")?
             .call_method1(
                 "_serialize_plan",
                 (self.frame.getattr("_ldf")?, method, writer),
-            )?;
-        Ok(())
+            );
+        match result {
+            Ok(_) => Ok(SerializationStatus::Complete),
+            Err(err) => {
+                let py = self.nt.py();
+                let compute = py.import("polars.exceptions")?.getattr("ComputeError")?;
+                let is_compute = err.value(py).is_instance(&compute)?;
+                let unsupported = err.is_instance_of::<pyo3::exceptions::PyNotImplementedError>(py);
+                if !is_compute && !unsupported && !err.is_instance_of::<PyValueError>(py) {
+                    return Err(err);
+                }
+                let value = err.value(py).str()?;
+                let message = value.to_str()?;
+                let writer_rejection = writer.borrow().rejected()
+                    && (matches!(
+                        message,
+                        "Polars plan exceeds the serialization byte budget"
+                            | "Polars plan shape exceeds the byte budget"
+                            | "invalid or unsupported Polars plan JSON"
+                            | "invalid plan frame payload"
+                    ) || (is_compute
+                        && message
+                            .starts_with("serialization failed\n\nerror: invalid value write:")));
+                if is_compute && matches!(message, "python: ImportError: plan metadata recovery skips Python pickling"
+                    | "serialization failed\n\nerror: python: ImportError: plan metadata recovery skips Python pickling") {
+                    return Ok(SerializationStatus::PickleBlocked);
+                }
+                if writer_rejection
+                    || (unsupported
+                        && message == "serialization not supported for this 'opaque' function")
+                    || (is_compute
+                        && matches!(
+                            message,
+                            "cannot serialize in-memory sink target"
+                                | "serialization not supported for this 'opaque' function"
+                        ))
+                {
+                    Ok(SerializationStatus::Unavailable)
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 
     fn occurrence_inputs(&self, node: &PyResult<Object<'py>>) -> PyResult<Vec<NodeId>> {
@@ -209,34 +320,57 @@ impl<'py> Walker<'_, 'py> {
         }
     }
 
+    /// Bound the size of the expanded tree while reading each arena node once.
     fn visit_plan_occurrences(
         &self,
         root: NodeId,
-        mut visit: impl FnMut(NodeId, &PyResult<Object<'py>>, &[NodeId]) -> PyResult<bool>,
+        mut visit: impl FnMut(NodeId, &PyResult<Object<'py>>, &[NodeId], usize) -> PyResult<bool>,
     ) -> PyResult<bool> {
         const MAX_PLAN_VISITS: usize = 100_000;
-
         let mut pending = vec![(root, false)];
-        let mut visiting = BTreeSet::new();
-        let mut visits = 0;
+        let mut nodes = BTreeMap::new();
+        let mut postorder = Vec::new();
+        let mut sizes = BTreeMap::new();
         while let Some((id, leaving)) = pending.pop() {
             if leaving {
-                visiting.remove(&id);
-                continue;
+                let (_, inputs): &(_, Vec<NodeId>) = &nodes[&id];
+                let size = inputs
+                    .iter()
+                    .fold(1usize, |n, child| n.saturating_add(sizes[child]));
+                if size > MAX_PLAN_VISITS {
+                    return Ok(false);
+                }
+                sizes.insert(id, size);
+                postorder.push(id);
+            } else if !sizes.contains_key(&id) {
+                if nodes.contains_key(&id) || nodes.len() >= MAX_PLAN_VISITS {
+                    return Ok(false);
+                }
+                self.nt.call_method1("set_node", (id,))?;
+                let node = self.current_node()?;
+                let inputs = self.occurrence_inputs(&node)?;
+                pending.push((id, true));
+                pending.extend(inputs.iter().rev().map(|&child| (child, false)));
+                nodes.insert(id, (node, inputs));
             }
-            visits += 1;
-            if visits > MAX_PLAN_VISITS || !visiting.insert(id) {
-                return Ok(false);
+        }
+        let mut counts = BTreeMap::from([(root, 1usize)]);
+        for &id in postorder.iter().rev() {
+            let count = counts[&id];
+            for child in &nodes[&id].1 {
+                *counts.entry(*child).or_default() += count;
             }
-            self.nt.call_method1("set_node", (id,))?;
-            let node = self.nt.call_method0("view_current_node");
-            let inputs = self.occurrence_inputs(&node)?;
-            if !visit(id, &node, &inputs)? {
-                return Ok(false);
+        }
+        // Preserve first-occurrence order for aligning serialized metadata.
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            if let Some((node, inputs)) = nodes.remove(&id) {
+                self.nt.call_method1("set_node", (id,))?;
+                if !visit(id, &node, &inputs, counts[&id])? {
+                    return Ok(false);
+                }
+                pending.extend(inputs.into_iter().rev());
             }
-            // The DSL serializes each occurrence, including shared subplans in caches.
-            pending.push((id, true));
-            pending.extend(inputs.into_iter().rev().map(|input| (input, false)));
         }
         Ok(true)
     }
@@ -256,7 +390,7 @@ impl<'py> Walker<'_, 'py> {
 
                     self.nt.call_method1("set_node", (id,))?;
                     let schema = node_schema(&self.nt)?;
-                    let node = self.nt.call_method0("view_current_node");
+                    let node = self.current_node()?;
                     let mut explain_scope = None;
                     if let Ok(node) = &node {
                         let kind = kind(node)?;
@@ -325,7 +459,7 @@ impl<'py> Walker<'_, 'py> {
 
         // Opaque expressions can refer to the whole explain plan. Find all
         // tagged cache boundaries before matching expressions by position.
-        self.ipc_scans = self.read_ipc_scans(root, &postorder).unwrap_or_default();
+        self.ipc_scans = self.read_ipc_scans(root, &postorder)?;
         let mut empty_scans = BTreeSet::new();
         for pending in &postorder {
             if let Ok(node) = &pending.node {
@@ -343,7 +477,7 @@ impl<'py> Walker<'_, 'py> {
         let scan_origins = if empty_scans.is_empty() {
             BTreeMap::new()
         } else {
-            self.zero_slice_scans().unwrap_or_default()
+            self.zero_slice_scans()?
         };
         for PendingNode {
             id,
@@ -353,7 +487,13 @@ impl<'py> Walker<'_, 'py> {
             explain_scope,
         } in postorder
         {
-            self.explain_scope = explain_scope;
+            self.explain_scope = explain_scope.map_or(ExplainScope::Plan, |(label, ordinal)| {
+                ExplainScope::Operator {
+                    label,
+                    ordinal,
+                    expected: occurrences[label],
+                }
+            });
             self.nt.call_method1("set_node", (id,))?;
             let plan = match node {
                 Ok(_)
@@ -452,9 +592,22 @@ impl<'py> Walker<'_, 'py> {
             "Scan" => {
                 let file_options = node.getattr("file_options")?;
                 let row_index: Option<(String, u32)> = opt_attr(&file_options, "row_index")?;
+                let paths = attr::<Vec<String>>(node, "paths")?;
+                let hive_columns = scan::hive_columns(node)?;
+                let scan_type: String = item(&node.getattr("scan_type")?, 0)?;
                 PlanNode::Scan {
-                    paths: attr(node, "paths")?,
-                    scan_type: item(&node.getattr("scan_type")?, 0)?,
+                    physical_schemas: scan::physical_schemas(
+                        node.py(),
+                        &scan_type,
+                        &paths,
+                        !hive_columns.is_empty()
+                            || opt_attr::<String>(&file_options, "missing_columns_policy")?
+                                .as_deref()
+                                == Some("insert"),
+                    )?,
+                    paths,
+                    hive_columns,
+                    scan_type,
                     predicate: self.optional_expr(node, "predicate", &schema)?,
                     row_index: row_index.map(|(name, _)| name),
                     include_file_paths: opt_attr(&file_options, "include_file_paths")?,
@@ -605,7 +758,8 @@ impl<'py> Walker<'_, 'py> {
         node: &Object<'py>,
         mut schema: Vec<FieldSchema>,
     ) -> PyResult<PlanNode> {
-        let mut input = attr(node, "input")?;
+        let input = attr(node, "input")?;
+        let mut partition_keys = Vec::new();
         let payload: String = attr(node, "payload")?;
         let payload: Value = serde_json::from_str(&payload).map_err(|error| {
             PyValueError::new_err(format!("invalid Polars sink payload: {error}"))
@@ -620,12 +774,12 @@ impl<'py> Walker<'_, 'py> {
             payload["Partitioned"]["partition_strategy"]["Keyed"]["include_keys"].as_bool()
         {
             let keys: Vec<Object<'py>> = self.nt.call_method0("get_exprs")?.extract()?;
-            if include {
-                let mut exprs = Vec::with_capacity(keys.len());
-                self.nt.call_method1("set_node", (input,))?;
-                for key in keys {
+            self.nt.call_method1("set_node", (input,))?;
+            self.explain_scope = ExplainScope::PartitionKey;
+            for key in keys {
+                let expr = self.named_expr(&key, &input_schema)?;
+                if include {
                     let raw: ExprId = attr(&key, "node")?;
-                    let expr = self.named_expr(&key, &input_schema)?;
                     let dtype = self.nt.call_method1("get_dtype", (raw,))?;
                     let field = field_schema(expr.output_name.clone(), &dtype)?;
                     if let Some(slot) = schema.iter_mut().find(|slot| slot.name == field.name) {
@@ -633,25 +787,17 @@ impl<'py> Walker<'_, 'py> {
                     } else {
                         schema.push(field);
                     }
-                    exprs.push(expr);
+                } else {
+                    schema.retain(|field| field.name != expr.output_name);
                 }
-                self.nt.call_method1("set_node", (id,))?;
-                input = self.synthetic_node(PlanNode::HStack {
-                    input,
-                    exprs,
-                    schema: schema.clone(),
-                });
-            } else {
-                let names = keys
-                    .iter()
-                    .map(|key| attr::<String>(key, "output_name"))
-                    .collect::<PyResult<BTreeSet<_>>>()?;
-                schema.retain(|field| !names.contains(&field.name));
+                partition_keys.push(expr);
             }
+            self.nt.call_method1("set_node", (id,))?;
         }
         Ok(PlanNode::Sink {
             input,
             target_uri,
+            partition_keys,
             format,
             schema,
         })

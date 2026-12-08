@@ -102,19 +102,25 @@ Polars 2.1 and 2.2 resolve selectors before exposing a plan through `visit`, `de
 | 13 | `Scan` | File / cloud / catalog scan (`scan_parquet`, `scan_csv`, `scan_ndjson`, `scan_ipc`, `scan_delta`, `scan_iceberg`, S3/GCS/ABFS/local paths) | Auto-detects OpenLineage `namespace` and `name` directly from scan source paths/URIs (e.g., `s3://bucket`, `file`); works on any `LazyFrame` with zero manual registration; handles `row_index`, `include_file_paths`, and pushed predicates. |
 | 14 | `Select` | Projection (`.select(...)`) | Evaluates each output expression against the upstream schema; replaces the active column set with only the projected columns (`DIRECT` / `IDENTITY`, `TRANSFORMATION`, or `AGGREGATION`, plus expression-scoped `INDIRECT`). |
 | 15 | `SimpleProjection` | Pure column subset/reordering (e.g., `.select("a", "b")`, `.drop(...)`) | Retains only listed columns with `DIRECT` / `IDENTITY` lineage from the upstream node. |
-| 16 | `Sink` | Lazy output sink (`sink_parquet`, `sink_csv`, `sink_ipc`, `sink_ndjson`, partitioned/cloud/file destinations) | Automatically sets the OpenLineage output dataset `namespace` and `name` from the sink target URI (unless overridden by `set_destination(...)` or `output_*`) and transparently forwards lineage from its child plan. |
+| 16 | `Sink` | Lazy output sink (`sink_parquet`, `sink_csv`, `sink_ipc`, `sink_ndjson`, partitioned/cloud/file destinations) | Automatically sets the OpenLineage output dataset `namespace` and `name` from the sink target URI (unless overridden by `set_destination(...)` or `output_*`) and forwards child lineage. Keyed partition sinks record dataset-level conditional dependencies with either key-inclusion setting. An included key expression supplies the written field’s dependencies. |
 | 17 | `Slice` | Offset/limit slicing (`.slice(...)`, `.head(...)`, `.tail(...)`) | Transparent column passthrough (`DIRECT` / `IDENTITY`); preserves all upstream direct and indirect lineage. |
 | 18 | `Sort` | Row ordering (`.sort(...)`, `.top_k(...)`, `.bottom_k(...)`) | Transparent column passthrough (`DIRECT` / `IDENTITY`); records sort key columns as dataset-level `INDIRECT` / `SORT`. |
 | 19 | `Union` | Vertical concatenation (`pl.concat` with `how="vertical"`, `"vertical_relaxed"`, `"diagonal"`, `"diagonal_relaxed"`) | Merges per-column lineage across all input branches by column name (deduplicated union of `InputField` dependencies for each output column). |
+
+IPC path recovery counts expanded occurrences using memoized subtree sizes and abandons cyclic plans or expansions above 4,096 nodes. The IPC JSON reader accepts up to 1 MiB. Local glob expansion uses Polars path resolution. Hidden buffers, unresolved cloud globs and ambiguous scan alignment can leave the scan opaque. The ordinary unoptimized plan retains filters and projections above the IPC scan.
+
+Hive partition columns use path-derived dataset provenance (`*`). For local IPC and Parquet files the bridge checks the footer for physical fields with the same name. For remote files, Polars 2.1 and 2.2 do not expose a separate physical reader schema in the visitor. For resolved remote Parquet inputs, the input schema facet omits unverified Hive fields without fetching remote footers. An opaque remote IPC input can retain the Hive field in its synthetic schema. Key expressions on `PartitionBy` sinks contribute dataset-level `INDIRECT / CONDITIONAL` dependencies under either key-inclusion setting. Included keys also contribute written column values. When a callback hides the inclusion setting, the output schema omits the unverified key. HTTP(S) names preserve repeated and trailing path slashes after the authority separator.
+
+Projections with provably scalar expressions, including scalar reductions, establish a one-row frame. A subsequent row count has no field dependencies. Polars 2.1 and 2.2 expose a Python expression UDF as an opaque `anonymousfunction`. Its dtype and display omit the `RETURNS_SCALAR` flag, and the visitor supplies no original `Expr` on which to query `meta.is_scalar`. The analyzer conservatively retains operand and row-membership dependencies with inferred confidence for a subsequent count. Extraction never calls or pickles the UDF to determine its height. Full-height projections retain input height and row-membership dependencies. Visitor rejections reported as `NotImplementedError` can produce inferred lineage. Unexpected visitor errors propagate to the caller.
+
+The analyzer treats `set_sorted` as a passthrough hint. Function expressions for `null_count`, `product`, `skew`, `kurtosis`, `arg_min`, `arg_max`, `any` and `all` use aggregation semantics. In `top_k_by` and `bottom_k_by` expressions, ranking keys add field-level `INDIRECT / SORT` dependencies and a varying limit adds `INDIRECT / FILTER`. Frame-level sorting records the keys on the dataset. Exploding a column can make a later row count depend on its list lengths. Unnesting with a separator preserves known struct member provenance. When a struct operation discards member information, affected field dependencies carry inferred confidence.
 
 ### Graceful Fallback for Opaque Python UDFs
 
 Polars allows arbitrary Python callables inside both IR-level and expression-level nodes where static inspection of Python bytecode cannot reliably prove which inputs map to which outputs:
 
-- **Plan-level `map_batches` / `map_groups` (`PlanNode::Opaque`)**: When Polars cannot expose an inspectable IR payload (e.g., `opaque python mapfunction` -> `opaque_udf:map_batches`, `apply inside GroupBy` -> `opaque_udf:map_groups`, or in-memory file-like sink targets), `polars-lineage` never crashes or drops lineage. Using the resolved input and output schemas from `NodeTraverser`:
-  - Output columns whose names match upstream columns inherit conservative `DIRECT` / `TRANSFORMATION` dependencies annotated with the opaque description and marked `Confidence::Inferred` in canonical JSON/Markdown exports.
-  - Newly synthesized or schema-rewritten output columns conservatively link to all upstream input columns as `DIRECT` / `TRANSFORMATION` (`Confidence::Inferred`) so downstream impact analysis remains sound rather than silently incomplete.
-- **Expression-level `map_elements` / `map_batches` (`ExprNode::Opaque` / `ExprNode::Function`)**: Polars' expression AST still exposes the exact input sub-expressions passed into the UDF (e.g., `pl.col("price").map_elements(fn, return_dtype=...)` or `pl.struct(["a", "b"]).map_elements(fn, return_dtype=...)`). The walker extracts all referenced columns from the operand sub-expression(s) and classifies the edge as `DIRECT` / `TRANSFORMATION`.
+- Plan-level `map_batches` and `map_groups` can change or swap values even when the schema stays the same. Each output conservatively depends on the possible inputs with inferred confidence. File-like sinks are a separate case. Polars raises a specific serialization error for their targets, and the bridge retains their input lineage and written schema.
+- For expression-level `map_elements` and `map_batches`, the visitor can omit operands. The bridge matches the expression in its resolved plan scope to recover referenced columns. Ambiguous matches retain conservative dependencies.
 - **Nested expression evaluation (`list.eval` / `arr.eval`)**: Inside `.list.eval(inner_expr)` (and `.arr.eval(inner_expr)`), Polars binds `pl.element()` (or the anonymous root column `""`) to the enclosing list/array column. The expression walker binds the inner anonymous element reference back to the outer target expression's input column(s) and classifies the result as `DIRECT` / `TRANSFORMATION`, falling back cleanly to the outer expression's input columns if an unknown inner operator is encountered.
 
 ---
@@ -135,7 +141,7 @@ In v1, propagating metadata attached via `lf.lineage.add_source(...)` across Pol
    `polars_lineage` does the following under a thread-safe lock (`_lock`):
    - Clones `self._lazyframe` and calls `frame.cache()` (which wraps the underlying Rust `_ldf` logical plan in a Polars `IR::Cache { input, id }` node with a unique `u128` cache ID).
    - Reads the newly created node's `Cache.id_` via `_native.read_cache_id(cached)` (lightweight `NodeTraverser` root inspection).
-   - Stores `cache_id -> SourceTagRecord(name, uri, namespace, destination)` in the process-local `_sources: dict[int, SourceTagRecord]` registry (clearable via `polars_lineage.namespace.clear_registry()`).
+   - Stores `cache_id -> SourceTagRecord(name, uri, namespace, destination)` in the process-local `_sources: dict[int, SourceTagRecord]` registry (clearable via `polars_lineage.clear_registry()`).
    - Swaps `self._lazyframe._ldf = cached._ldf` (retrying if another thread concurrently updated `_ldf`) and returns `self._lazyframe` so both in-place and fluent chained calls embed the `Cache(id_)` node directly inside the underlying Polars plan.
 
 2. **Why It Survives Every Polars Operation**:
@@ -211,7 +217,8 @@ Every Polars IR operator and expression form maps to canonical OpenLineage `Colu
 
 | Polars Operator / Expression | Facet Placement | `type` | `subtype` | `masking` | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Column passthrough (`select("a")`, `SimpleProjection`, `HStack` unmodified cols, `Slice`, untagged `Cache`, `Sink`) | `fields[out]` | `DIRECT` | `IDENTITY` | `false` | Preserves upstream transformation chain. |
+| Column passthrough (`select("a")`, `SimpleProjection`, `HStack` unmodified cols, `Slice`, untagged `Cache`, unmodified sink fields) | `fields[out]` | `DIRECT` | `IDENTITY` | `false` | Preserves upstream transformation chain. |
+| Keyed `PartitionBy` sink | `dataset` | `INDIRECT` | `CONDITIONAL` | `false` | Partition keys govern file placement with either setting of `include_key`. When included, their expressions replace the corresponding output field dependencies. |
 | Column rename / alias (`.alias("b")`, `.rename({"a": "b"})`) | `fields[out]` | `DIRECT` | `IDENTITY` | `false` | Value unchanged; only field identifier changes. |
 | Vertical / horizontal concat (`Union`, `HConcat`, `MergeSorted` data cols) | `fields[out]` | `DIRECT` | `IDENTITY` | `false` | `Union` / `MergeSorted` union dependencies across branches by column name. |
 | Arithmetic, string, temporal, binary, unary, cast, fill_null, clip, round, struct/list ops | `fields[out]` | `DIRECT` | `TRANSFORMATION` | `false` | Multi-operand expressions emit one `InputField` per contributing source column. |
@@ -234,8 +241,8 @@ Every Polars IR operator and expression form maps to canonical OpenLineage `Colu
 Polars 2.1 and 2.2 lower zero-length frame slices into empty DataFrame scans.
 The bridge resolves schema callbacks once in a private plan and reads the same
 cached IR for traversal and opaque expression display. When it finds an empty
-scan, it checks the resolved arena, including inputs left behind by folded
-slices, before streaming the original DSL. The writer discards DataFrame
+scan in the private unoptimized visitor, it checks live arena entries, including inputs left behind by folded
+slices, before streaming the original DSL. For a caller-supplied visitor the bridge checks only nodes reachable from its root. The writer discards DataFrame
 payloads and bounds retained plan metadata. Serialization stops at Python
 callbacks without pickling them. The bridge removes empty-slice sources where
 the DSL and IR agree and reports unmatched empty scans with inferred confidence.

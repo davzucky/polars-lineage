@@ -150,11 +150,26 @@ pub enum PlanNode {
         /// Physical scan paths as emitted by the reader, including literal file names.
         paths: Vec<String>,
         scan_type: String,
+        #[serde(default)]
+        hive_columns: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        physical_schemas: BTreeMap<String, Vec<FieldSchema>>,
         schema: Vec<FieldSchema>,
         predicate: Option<NamedExpr>,
         row_index: Option<String>,
         #[serde(default)]
         include_file_paths: Option<String>,
+    },
+    UnresolvedIpcScan {
+        schema: Vec<FieldSchema>,
+        predicate: Option<NamedExpr>,
+        possible_hive: bool,
+        #[serde(default)]
+        row_index: Option<String>,
+        #[serde(default)]
+        include_file_paths: Option<String>,
+        #[serde(default)]
+        unknown_options: bool,
     },
     /// A literal zero slice lowered to a scan by Polars before traversal.
     EmptySliceScan {
@@ -280,6 +295,8 @@ pub enum PlanNode {
     Sink {
         input: NodeId,
         target_uri: Option<String>,
+        #[serde(default)]
+        partition_keys: Vec<NamedExpr>,
         format: Option<String>,
         schema: Vec<FieldSchema>,
     },
@@ -296,6 +313,7 @@ impl PlanNode {
         match self {
             Self::Scan { schema, .. }
             | Self::DataFrameScan { schema, .. }
+            | Self::UnresolvedIpcScan { schema, .. }
             | Self::EmptySliceScan { schema, .. }
             | Self::UnresolvedEmptyScan { schema, .. }
             | Self::PythonScan { schema, .. }

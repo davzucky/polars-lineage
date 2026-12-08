@@ -200,6 +200,16 @@ assert {inp["name"] for inp in sql_event["inputs"]} == {
 
 ---
 
+## Reading lineage
+
+File scans use the resolved paths as input datasets. A local IPC glob can contribute several files. When Polars hides an IPC source and the bridge cannot verify its paths, canonical JSON reports inferred lineage. Hive partition fields come from directory names and reference the file dataset through `*`. They appear in the scan output schema. HTTP dataset names retain trailing and repeated path slashes.
+
+A keyed `pl.PartitionBy` sink records the key expression as dataset-level indirect conditional lineage. With `include_key=False`, the key still determines the destination partition. When Polars exposes the sink payload, the output schema describes the columns written. A Python file-path callback can hide the payload. In that case the bridge omits unverified key fields from the written schema, retains their dataset-level placement dependencies, and uses the destination when Polars exposes it before the callback in the bounded plan metadata. When the visitor identifies every expression in a `select` as scalar, a subsequent `pl.len()` has no input fields, even after a filter. Polars 2.1 and 2.2 hide the `returns_scalar` flag of `map_batches` in a resolved plan. A count after that UDF retains possible row dependencies with `inferred` confidence.
+
+For `x.top_k_by("score", k)`, `x` supplies the values, `score` controls their order, and a column used for `k` controls selection. An `explode` can change a downstream row count. A `set_sorted` hint passes column lineage through. Reductions such as `product`, `null_count`, and Boolean `any` and `all` are classified as aggregations.
+
+The bridge inspects Polars' resolved plan. Unsupported visitor nodes and expressions can produce inferred dependencies. Metadata recovery has bounded work and serialization budgets (256 KiB for join validation, 1 MiB for IPC JSON and 2 MiB for plan shape). Use `polars_lineage.clear_registry()` to forget process-wide source tags for future exports.
+
 ## Export Formats
 
 Every export method is available both on the `LazyFrame.lineage` namespace (`lf.lineage.<method>(...)`) and as a top-level function (`polars_lineage.<method>(lf, ...)`).

@@ -93,7 +93,14 @@ fn from_url(url: &Url, raw: &str) -> (String, String) {
             decode_file_path(url.path()).unwrap_or_else(|| url.path().to_owned()),
         ),
         "s3" | "gs" => (namespace, object_key()),
-        "http" | "https" => (namespace, url.path().trim_start_matches('/').to_owned()),
+        "http" | "https" => (
+            namespace,
+            match url.path() {
+                path if path.bytes().all(|b| b == b'/') => path,
+                path => path.strip_prefix('/').unwrap_or(path),
+            }
+            .to_owned(),
+        ),
         "abfs" | "abfss" if !url.username().is_empty() => (
             format!("{scheme}://{}@{authority}", url.username()),
             object_key(),
@@ -139,4 +146,21 @@ pub fn decode_file_path(path: &str) -> Option<String> {
         });
     }
     Some(path.into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_preserves_path_slashes() {
+        for (url, name) in [
+            ("http://example.com/a//b/", "a//b/"),
+            ("https://example.com//a/", "/a/"),
+            ("https://example.com/", "/"),
+            ("https://example.com//", "//"),
+        ] {
+            assert_eq!(parse_dataset_uri(Some(url), "unknown", None).name, name);
+        }
+    }
 }
