@@ -1389,6 +1389,12 @@ impl Analyzer<'_> {
                                 && sibling_height.is_none()
                                 && !may_broadcast_input
                                 && (retains_input || value.exact_height == upstream.exact_height));
+                        column.struct_endpoint =
+                            if !can_broadcast && height.preserves_input_height() {
+                                expressions.projected_struct_endpoint(expr.expr)?
+                            } else {
+                                None
+                            };
                         if can_broadcast {
                             column.unique_values = false;
                             column.invalidate_positional_nulls();
@@ -1474,6 +1480,7 @@ impl Analyzer<'_> {
                 }
                 if may_broadcast_input {
                     for column in value.columns.values_mut() {
+                        column.struct_endpoint = None;
                         column.unique_values = false;
                         column.invalidate_positional_nulls();
                         column.clear_multiset_facts();
@@ -2143,6 +2150,14 @@ impl Analyzer<'_> {
             value.rows = RowSources::default();
             for column in value.columns.values_mut() {
                 *column = Provenance::default();
+            }
+        }
+        if !matches!(
+            node,
+            Select { .. } | HStack { .. } | SimpleProjection { .. } | Cache { .. } | Sink { .. }
+        ) {
+            for column in value.columns.values_mut() {
+                column.struct_endpoint = None;
             }
         }
         if matches!(node, Sort { .. }) {

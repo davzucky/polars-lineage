@@ -82,6 +82,8 @@ pub(super) struct Provenance {
     // A single-file path is constant until a union combines it with another value.
     file_origin: FileOrigin,
     pub members: Option<Rc<Columns>>,
+    // Endpoint provenance for a sorted struct materialized by a projection.
+    pub struct_endpoint: Option<Rc<Self>>,
     // Uncertainty about the container can affect any extracted member.
     struct_container_inferred: bool,
     // An opaque choice can contribute to any field, even one introduced later.

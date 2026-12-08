@@ -282,9 +282,13 @@ enum DtypeSource<'a> {
     Field(&'a FieldSchema),
 }
 
+enum StructSortSource {
+    Inline { sorted: ExprId, receiver: ExprId },
+    Projected(Rc<Provenance>),
+}
+
 struct StructSort<'a> {
-    sorted: ExprId,
-    receiver: ExprId,
+    source: StructSortSource,
     path: Vec<&'a str>,
 }
 
@@ -3127,6 +3131,14 @@ impl<'a> Expressions<'a> {
                     Agg { name, args } if is_endpoint(name) && args.len() == 1 => {
                         DtypeSource::Expr(args[0])
                     }
+                    // A null arm contributes outer validity. The other arm
+                    // supplies the field order of the resolved struct.
+                    Ternary { truthy, falsy, .. } if self.is_null_literal(*falsy) => {
+                        DtypeSource::Expr(*truthy)
+                    }
+                    Ternary { truthy, falsy, .. } if self.is_null_literal(*truthy) => {
+                        DtypeSource::Expr(*falsy)
+                    }
                     Struct { fields } if !path.is_empty() => {
                         let name = path.pop()?;
                         DtypeSource::Expr(fields.iter().find(|f| f.output_name == name)?.expr)
@@ -3178,15 +3190,20 @@ impl<'a> Expressions<'a> {
             path.push(name.as_str());
             sorted = *expr;
         }
-        let ExprNode::Sort { expr: receiver, .. } = self.unaliased(sorted).ok()? else {
-            return None;
+        let source = match self.unaliased(sorted).ok()? {
+            ExprNode::Sort { expr, .. } => {
+                self.get(*expr).members.as_ref()?;
+                StructSortSource::Inline {
+                    sorted,
+                    receiver: *expr,
+                }
+            }
+            ExprNode::Column(name) if !self.scoped_rows && !self.nonempty_group => {
+                StructSortSource::Projected(self.columns.get(name)?.struct_endpoint.clone()?)
+            }
+            _ => return None,
         };
-        self.get(*receiver).members.as_ref()?;
-        Some(StructSort {
-            sorted,
-            receiver: *receiver,
-            path,
-        })
+        Some(StructSort { source, path })
     }
 
     fn refine_struct_endpoint(
@@ -3256,12 +3273,13 @@ impl<'a> Expressions<'a> {
                         field_has_exact_dtype(field, 0, ExactDtype::TieSafeOrder)
                     }
                 };
-                if !tie_safe {
+                if !tie_safe || source.members.is_some() {
+                    // An unrefined nested key retains every member.
                     // The full key can break ties between observably different
                     // representations, including across enclosing structs.
                     member.defer_row_order(full_order());
                 } else if !member.is_frame_constant_scalar || !original.outer_non_null {
-                    member.clear_row_order();
+                    member.clear_local_row_order();
                     let alignment = RowSources::paired_order(scopes.iter().map(Rc::as_ref));
                     member.defer_row_order(Provenance::merge(
                         std::iter::once(prefix.clone()).chain(alignment),
@@ -3280,39 +3298,55 @@ impl<'a> Expressions<'a> {
     }
 
     fn sorted_struct_endpoint(&self, sort: StructSort<'_>) -> Result<Provenance, LineageError> {
-        let mut value = self.get(sort.sorted);
-        let source = self.get(sort.receiver);
-        if let Some(fields) = self
-            .struct_dtype_fields(DtypeSource::Expr(sort.receiver))
-            .filter(|fields| {
-                source.members.as_ref().is_some_and(|m| {
-                    m.len() == fields.len() && fields.iter().all(|(name, _)| m.contains_key(*name))
-                })
-            })
-        {
-            let scope = self.alignment_scope(sort.receiver)?.map(Rc::new);
-            let full_order = Provenance::merge(
-                scope
-                    .iter()
-                    .map(|rows| rows.ordering.clone())
-                    .chain(value.row_order.as_deref().cloned()),
-            );
-            self.refine_struct_endpoint(
-                &mut value,
-                &source,
-                fields,
-                StructRank {
-                    scope,
-                    preceding: &[],
-                    prefix: Provenance::default(),
-                    full_order,
-                },
-            );
-        }
+        let mut value = match sort.source {
+            StructSortSource::Inline { sorted, receiver } => {
+                let mut value = self.get(sorted);
+                let source = self.get(receiver);
+                if let Some(fields) = self
+                    .struct_dtype_fields(DtypeSource::Expr(receiver))
+                    .filter(|fields| {
+                        source.members.as_ref().is_some_and(|m| {
+                            m.len() == fields.len()
+                                && fields.iter().all(|(name, _)| m.contains_key(*name))
+                        })
+                    })
+                {
+                    let scope = self.alignment_scope(receiver)?.map(Rc::new);
+                    let full_order = Provenance::merge(
+                        scope
+                            .iter()
+                            .map(|rows| rows.ordering.clone())
+                            .chain(value.row_order.as_deref().cloned()),
+                    );
+                    self.refine_struct_endpoint(
+                        &mut value,
+                        &source,
+                        fields,
+                        StructRank {
+                            scope,
+                            preceding: &[],
+                            prefix: Provenance::default(),
+                            full_order,
+                        },
+                    );
+                }
+                value
+            }
+            StructSortSource::Projected(endpoint) => endpoint.as_ref().clone(),
+        };
         for name in sort.path.into_iter().rev() {
             value = value.struct_field(name, &format!("StructFunction.FieldByName({name})"));
         }
         Ok(value)
+    }
+
+    pub(super) fn projected_struct_endpoint(
+        &self,
+        id: ExprId,
+    ) -> Result<Option<Rc<Provenance>>, LineageError> {
+        self.struct_sort_receiver(id, "first")
+            .map(|sort| self.sorted_struct_endpoint(sort).map(Rc::new))
+            .transpose()
     }
 
     fn select_values(
@@ -4088,9 +4122,6 @@ impl<'a> Expressions<'a> {
             .flatten()
             .map(|&(name, _, _)| name)
             .collect();
-        let connective = matches!(self.unaliased(id)?,
-            ExprNode::BinaryExpr { op, .. }
-                if matches!(boolean_connective(op), Some(BooleanConnective::And | BooleanConnective::Or)));
         let mut test_root = id;
         while let ExprNode::Function { name, args, .. } = self.unaliased(test_root)? {
             if name != "BooleanFunction.Not" || args.len() != 1 {
@@ -4098,6 +4129,9 @@ impl<'a> Expressions<'a> {
             }
             test_root = args[0];
         }
+        let connective = matches!(self.unaliased(test_root)?,
+            ExprNode::BinaryExpr { op, .. }
+                if matches!(boolean_connective(op), Some(BooleanConnective::And | BooleanConnective::Or)));
         let strict_leaf = match self.unaliased(test_root)? {
             ExprNode::BinaryExpr { op, .. } => is_comparison(op) && !is_missing_comparison(op),
             ExprNode::Function { name, .. } => name == "BooleanFunction.IsBetween",
@@ -4189,7 +4223,10 @@ impl<'a> Expressions<'a> {
                 (args[0], PadTruth::NULL, false)
             }
             ExprNode::BinaryExpr { left, op, right }
-                if is_comparison(op) && !is_missing_comparison(op) =>
+                if is_comparison(op)
+                    && !is_missing_comparison(op)
+                    && self.known_scalar(*left)?
+                    && self.known_scalar(*right)? =>
             {
                 return self.null_propagating_columns([*left, *right], PadTruth::NULL);
             }

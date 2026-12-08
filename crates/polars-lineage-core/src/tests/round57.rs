@@ -298,3 +298,108 @@ fn projected_singleton_keeps_both_distinct_endpoints() {
     .unwrap();
     assert_fields(&out, "out", &["*"]);
 }
+
+#[test]
+fn negation_uses_kleene_truth_of_the_entire_comparison_tree() {
+    for (connective, expected) in [("Or", &[][..]), ("And", &["*", "x", "y", "z"][..])] {
+        let out = analyze(&plan(
+            [
+                memory(0, &["x", "y", "z"]),
+                filter(0, 6, &["x", "y", "z"]),
+                select(1, &[("out", 7)]),
+            ],
+            [
+                col("x"),
+                col("y"),
+                col("z"),
+                binary(0, "Lt", 1),
+                binary(1, "Lt", 2),
+                binary(3, connective, 4),
+                function("BooleanFunction.Not", vec![5], FunctionHeight::Elementwise),
+                agg("null_count", 2),
+            ],
+        ))
+        .unwrap();
+        assert_fields(&out, "out", expected);
+    }
+}
+
+#[test]
+fn materialized_struct_endpoints_retain_only_the_lexicographic_prefix() {
+    let out = analyze(&plan(
+        [
+            memory(0, &["x", "y", "z"]),
+            select(0, &[("w", 5)]),
+            select(1, &[("x", 10), ("y", 11), ("z", 13)]),
+        ],
+        [
+            col("x"),
+            col("y"),
+            col("z"),
+            ExprNode::Struct {
+                fields: vec![named("y", 1), named("z", 2)],
+            },
+            ExprNode::Struct {
+                fields: vec![named("x", 0), named("n", 3)],
+            },
+            ExprNode::Sort {
+                expr: 4,
+                descending: false,
+                nulls_last: Some(false),
+            },
+            col("w"),
+            field(6, "x"),
+            field(6, "n"),
+            field(8, "y"),
+            agg("first", 7),
+            agg("last", 9),
+            field(8, "z"),
+            agg("first", 12),
+        ],
+    ))
+    .unwrap();
+    assert_fields(&out, "x", &["x"]);
+    assert_fields(&out, "y", &["x", "y"]);
+    assert_fields(&out, "z", &["x", "y", "z"]);
+}
+
+#[test]
+fn nullable_struct_endpoints_preserve_the_condition_and_preceding_keys() {
+    let out = analyze(&plan(
+        [memory(0, &["p", "x", "y", "z"]), select(0, &[("out", 11)])],
+        [
+            col("p"),
+            col("x"),
+            col("y"),
+            col("z"),
+            ExprNode::Struct {
+                fields: vec![named("x", 1), named("y", 2)],
+            },
+            ExprNode::Literal {
+                dtype: "Null".into(),
+                value: "null".into(),
+                is_series: false,
+                known_len: None,
+                non_null: Some(false),
+            },
+            ExprNode::Ternary {
+                predicate: 0,
+                truthy: 4,
+                falsy: 5,
+            },
+            ExprNode::Struct {
+                fields: vec![named("n", 6), named("z", 3)],
+            },
+            ExprNode::Sort {
+                expr: 7,
+                descending: false,
+                nulls_last: Some(true),
+            },
+            agg("last", 8),
+            field(9, "n"),
+            field(10, "y"),
+        ],
+    ))
+    .unwrap();
+    assert_fields(&out, "out", &["p", "x", "y"]);
+}
