@@ -73,6 +73,14 @@ pub(super) fn map_columns(
                         Provenance::merge_choices(elements)
                     }
                     .project_value("explode")
+                } else if container.element.is_some() {
+                    container
+                        .selected_element(
+                            None,
+                            &Provenance::default(),
+                            container.fixed_list_len.is_some_and(|n| n > 0),
+                        )
+                        .project_value("explode")
                 } else {
                     container.explode()
                 };

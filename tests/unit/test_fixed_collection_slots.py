@@ -273,3 +273,118 @@ def test_empty_gather_preserves_only_outer_shape(validate_event: Any) -> None:
         validate_event,
     )
     check(frame.select(out=gathered.list.first()), [None, None, None], set(), validate_event)
+
+
+def test_different_width_positions(validate_event: Any) -> None:
+    frame = source(v=[1, 2], w=[3, 4], i=[5, 6], p=[True, False])
+    value = pl.when("p").then(pl.concat_list("v")).otherwise(pl.concat_list("w", "i"))
+    for expr, values, fields in [
+        (value.list.first(), [1, 4], {"A.p", "A.v", "A.w"}),
+        (value.list.last(), [1, 6], {"A.p", "A.v", "A.i"}),
+        (value.list.get(1, null_on_oob=True), [None, 6], {"A.p", "A.i"}),
+        (value.list.len(), [1, 2], {"A.p"}),
+    ]:
+        check(frame.select(out=expr), values, fields, validate_event)
+
+
+@pytest.mark.parametrize("count", [0, 1, 3])
+@pytest.mark.parametrize("struct", [True, False])
+def test_exploded_repeat_preserves_nested_selection(count, struct, validate_event):
+    frame = source(u=[1, 2], v=[3, 4])
+    item = pl.struct("u", "v") if struct else pl.concat_list("u", "v")
+    x = pl.col("x")
+    expr = x.struct.field("u") if struct else x.list.first()
+    query = frame.select(x=item.repeat_by(count)).explode("x").select(out=expr)
+    check(
+        query,
+        [1] * count + [2] * count,
+        {"A.u"} if count else set(),
+        validate_event,
+    )
+
+
+@pytest.mark.parametrize("array", [False, True])
+def test_struct_fallback_member_length_and_validity(array, validate_event):
+    frame = source(p=[True, False], q=[False, False], u=[2, 3], v=[5, 6])
+    pair = pl.concat_arr if array else pl.concat_list
+    items = pair("u", "v")
+    a = pl.when("p").then(pl.struct(items=items))
+    for fallback, expected, deps in [
+        (pl.struct(items=pair("v", "u")), [2, 2], set()),
+        (pl.when("q").then(pl.struct(items=items)), [2, None], {"A.p", "A.q"}),
+        (pl.struct(items=pl.when("q").then(items)), [2, None], {"A.p", "A.q"}),
+    ]:
+        member = a.fill_null(fallback).struct.field("items")
+        check(
+            frame.select(out=(member.arr if array else member.list).len()),
+            expected,
+            deps,
+            validate_event,
+        )
+
+
+def test_coalesce_member_requires_agreement_across_every_arm(validate_event):
+    frame = source(p=[True, False, False], q=[False, True, False], v=[1, 2, 3])
+    v = pl.col("v")
+    for middle, expected, deps in [
+        (v + 1, [2, 3, 4], {"A.v"}),
+        (v + 2, [2, 4, 4], {"A.p", "A.q", "A.v"}),
+        (pl.lit(None, dtype=pl.Int64), [2, None, 4], {"A.p", "A.q", "A.v"}),
+    ]:
+        s = pl.struct(x=v + 1)
+        field = pl.coalesce(pl.when("p").then(s), pl.when("q").then(pl.struct(x=middle)), s)
+        check(frame.select(out=field.struct.field("x")), expected, deps, validate_event)
+
+
+def test_recursive_constant_null_projections(validate_event):
+    frame = source(p=[True, False], v=[4, 5])
+    null = pl.lit(None, dtype=pl.Int64)
+    nested = pl.struct(items=pl.struct(x=null))
+    missing = pl.struct(items=pl.lit(None, dtype=pl.List(pl.Int64)))
+    nulls = pl.struct(items=pl.concat_list(null, null))
+    for x in [
+        pl.when("p").then(nested).fill_null(nested).struct.field("items").struct.field("x"),
+        pl.when("p").then(missing).fill_null(nulls).struct.field("items").list.first(),
+    ]:
+        check(frame.select(out=x), [None, None], set(), validate_event)
+    fallback = pl.struct(items=pl.concat_list("v"))
+    x = pl.when("p").then(missing).fill_null(fallback).struct.field("items").list.first()
+    check(frame.select(out=x), [None, 5], {"A.v", "A.p"}, validate_event)
+
+
+def test_explode_different_width_struct_members(validate_event):
+    frame = source(v=[2], w=[5], i=[7])
+    items = pl.concat_list(
+        pl.struct(xs=pl.concat_list("v")), pl.struct(xs=pl.concat_list("w", "i"))
+    )
+    query = frame.select(x=items).explode("x")
+    xs = pl.col("x").struct.field("xs")
+    for expr, expected, refs in [
+        (xs.list.first(), [2, 5], {"A.v", "A.w"}),
+        (xs.list.last(), [2, 7], {"A.v", "A.i"}),
+        (xs.list.get(1, null_on_oob=True), [None, 7], {"A.i"}),
+    ]:
+        check(query.select(out=expr), expected, refs, validate_event)
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_shared_prefix_across_different_widths(fallback, validate_event):
+    frame = source(v=[4, 5], p=[True, False])
+    a = pl.when("p").then(pl.concat_list("v"))
+    b = pl.concat_list("v", "v")
+    xs = a.fill_null(b) if fallback else a.otherwise(b)
+    check(frame.select(out=xs.list.first()), [4, 5], {"A.v"}, validate_event)
+    check(
+        frame.select(out=xs.list.get(1, null_on_oob=True)),
+        [None, 5],
+        {"A.p", "A.v"},
+        validate_event,
+    )
+    check(frame.select(out=xs.list.len()), [1, 2], {"A.p"}, validate_event)
+
+
+def test_different_width_position_is_null_in_every_arm(validate_event):
+    frame = source(v=[1, 2], p=[True, False])
+    null = pl.lit(None, dtype=pl.Int64)
+    xs = pl.when("p").then(pl.concat_list("v")).otherwise(pl.concat_list("v", null))
+    check(frame.select(out=xs.list.get(1, null_on_oob=True)), [None, None], set(), validate_event)

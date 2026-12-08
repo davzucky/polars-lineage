@@ -6229,3 +6229,35 @@ fn reversing_then_selecting_preserves_the_order_of_operations() {
         .collect();
     assert!(history.ends_with(&["ListFunction.Reverse", "ListFunction.Get"]));
 }
+
+#[test]
+fn shared_consumer_follows_both_branch_producers() {
+    let binary = |left, op: &str, right| ExprNode::BinaryExpr {
+        left,
+        op: op.into(),
+        right,
+    };
+    let out = expressions([
+        col("a"),
+        literal(),
+        binary(0, "Operator.Plus", 1),
+        function("abs", vec![2], FunctionHeight::Elementwise),
+        binary(0, "Operator.Multiply", 1),
+        function("abs", vec![4], FunctionHeight::Elementwise),
+        binary(3, "Operator.Minus", 5),
+    ]);
+    let input = &deps(&out, "out")[0];
+    assert_eq!(
+        input
+            .transformations
+            .iter()
+            .map(|s| s.description.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Operator.Plus",
+            "Operator.Multiply",
+            "abs",
+            "Operator.Minus"
+        ]
+    );
+}

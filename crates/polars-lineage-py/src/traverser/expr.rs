@@ -1534,7 +1534,7 @@ fn recover_fixed_list_eval(
         }
         "element().first()" | "element().last()" | "element().min()" | "element().max()"
         | "element().sum()" | "element().mean()"
-            if agg =>
+            if agg || matches!(body, "element().first()" | "element().last()") =>
         {
             nodes.push(ExprNode::Agg {
                 name: body.strip_prefix("element().")?.strip_suffix("()")?.into(),
@@ -1597,6 +1597,14 @@ fn recover_fixed_list_eval(
             null_inputs: Some(vec![name.clone()]),
         });
     }
+    if !agg && matches!(body, "element().first()" | "element().last()") {
+        nodes.push(ExprNode::Function {
+            name: "ListEvalSingleton".into(),
+            args: vec![input, nodes.len() - 1],
+            options: None,
+            height: FunctionHeight::Elementwise,
+        });
+    }
     Some(nodes.len() - 1)
 }
 
@@ -1614,6 +1622,19 @@ fn recover_collection(
     if let Some(name) = displayed_column(display) {
         let dtype = scope.iter().find(|field| field.name == name)?.dtype.clone();
         nodes.push(ExprNode::Column(name));
+        return Some((nodes.len() - 1, dtype));
+    }
+    if let Some(receiver) = display.strip_suffix(".list.eval(element().reverse())") {
+        let (input, dtype) = recover_collection(receiver, scope, nodes, depth + 1)?;
+        if !dtype.starts_with("List(") || matches!(nodes[input], ExprNode::Column(_)) {
+            return None;
+        }
+        nodes.push(ExprNode::Function {
+            name: "ListFunction.Reverse".into(),
+            args: vec![input],
+            options: None,
+            height: FunctionHeight::Elementwise,
+        });
         return Some((nodes.len() - 1, dtype));
     }
     if let Some(mask) = display.strip_prefix("when(") {
@@ -2198,7 +2219,7 @@ fn named_columns(mut expr: &str) -> Vec<String> {
             break;
         };
         expr = &expr[pos + len..];
-        if is_column && expr.starts_with(')') && !name.is_empty() {
+        if is_column && expr.starts_with(')') {
             columns.push(name);
         }
     }

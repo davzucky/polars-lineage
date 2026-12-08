@@ -90,6 +90,8 @@ pub(super) struct Provenance {
     pub members: Option<Rc<Columns>>,
     pub element: Option<Rc<Self>>,
     pub list_elements: Option<Rc<Vec<Self>>>,
+    // Signed positions across alternatives of different fixed widths.
+    pub alternative_slots: Option<Rc<BTreeMap<i64, Self>>>,
     // Endpoint provenance for a sorted struct materialized by a projection.
     pub struct_endpoint: Option<StructEndpoint>,
     // Uncertainty about the container can affect any extracted member.
@@ -287,6 +289,7 @@ impl Provenance {
         self.file_origin = flat.file_origin;
         self.members = None;
         self.opaque_members = None;
+        self.alternative_slots = None;
         self.element = Some(Rc::new(element));
         self
     }
@@ -324,6 +327,11 @@ impl Provenance {
         self.element = self
             .element
             .map(|element| Rc::new((*element).clone().nullable_selection(controls)));
+        if let Some(slots) = &mut self.alternative_slots {
+            for slot in Rc::make_mut(slots).values_mut() {
+                *slot = std::mem::take(slot).nullable_selection(controls);
+            }
+        }
         if let Some(slots) = &mut self.list_elements {
             for slot in Rc::make_mut(slots) {
                 *slot = std::mem::take(slot).nullable_selection(controls);
@@ -542,11 +550,7 @@ impl Provenance {
                 {
                     if previous.transforms != origin.transforms {
                         let previous = Rc::make_mut(previous);
-                        for step in &origin.transforms {
-                            if !previous.transforms.contains(step) {
-                                previous.transforms.push(step.clone());
-                            }
-                        }
+                        append_steps(&mut previous.transforms, origin.transforms.iter().cloned());
                     }
                 }
                 (FileOrigin::Single(_), FileOrigin::Single(_)) => {
@@ -683,6 +687,37 @@ impl Provenance {
                     )
                 })
         });
+        let alternatives = if width.is_none()
+            && !parts.is_empty()
+            && parts.iter().all(|p| {
+                p.list_elements
+                    .as_ref()
+                    .is_some_and(|slots| Some(slots.len()) == p.fixed_list_len)
+            }) {
+            let max = parts
+                .iter()
+                .filter_map(|p| p.list_elements.as_ref())
+                .map(|s| s.len())
+                .max()
+                .unwrap_or(0) as i64;
+            let positions = (-max..max)
+                .map(|k| {
+                    let choices = parts.iter().map(|p| {
+                        let slots = p.list_elements.as_ref().unwrap();
+                        let i = if k < 0 { slots.len() as i64 + k } else { k };
+                        if (0..slots.len() as i64).contains(&i) {
+                            p.selected_element(Some(i as usize), &Self::default(), true)
+                        } else {
+                            Self::all_null()
+                        }
+                    });
+                    (k, Self::merge_choices(choices))
+                })
+                .collect();
+            Some(Rc::new(positions))
+        } else {
+            None
+        };
         let element = slots
             .as_ref()
             .and_then(|slots: &Rc<Vec<Self>>| match slots.as_slice() {
@@ -690,7 +725,20 @@ impl Provenance {
                 [only] => Some(Rc::new(only.clone())),
                 slots => Some(Rc::new(Self::merge_choices(slots.iter().cloned()))),
             });
+        let element = element.or_else(|| {
+            let mut present = parts.iter().filter(|p| !p.outer_all_null);
+            let first = present.next()?.element.as_deref()?.clone();
+            let others = present
+                .map(|p| p.element.as_deref().cloned())
+                .collect::<Option<Vec<_>>>()?;
+            Some(Rc::new(if others.is_empty() {
+                first
+            } else {
+                Self::merge_choices(std::iter::once(first).chain(others))
+            }))
+        });
         let mut value = Self::merge_values(parts, union).with_list_length(length);
+        value.alternative_slots = alternatives;
         value.list_elements = slots;
         value.element = element;
         if !common_order {
@@ -1379,6 +1427,14 @@ impl Provenance {
         description: &str,
     ) -> Self {
         let project = |field: Self| field.project_with_subtype(subtype.clone(), description);
+        let alternatives = self.alternative_slots.take().map(|slots| {
+            Rc::new(
+                slots
+                    .iter()
+                    .map(|(k, v)| (*k, project(v.clone())))
+                    .collect(),
+            )
+        });
         let slots = self
             .list_elements
             .take()
@@ -1390,9 +1446,12 @@ impl Provenance {
         self.map_members(project);
         let members = self.members.take();
         let opaque = self.opaque_members.take();
+        let bounds = self.integer_bounds;
         let mut value = self.transform_values(subtype, description);
+        value.integer_bounds = bounds;
         value.members = members;
         value.opaque_members = opaque;
+        value.alternative_slots = alternatives;
         value.list_elements = slots;
         value.element = element;
         value
@@ -1444,6 +1503,7 @@ impl Provenance {
         if control.is_empty() && control.file_origin == FileOrigin::None {
             return self;
         }
+        let alternatives = self.alternative_slots.take();
         let slots = self.list_elements.take();
         let element = self.element.take();
         let members = self.members.take();
@@ -1484,6 +1544,14 @@ impl Provenance {
         value.mask_identity = mask_identity;
         value.outer_non_null = outer_non_null;
         value.outer_all_null = outer_all_null;
+        value.alternative_slots = alternatives.map(|slots| {
+            Rc::new(
+                slots
+                    .iter()
+                    .map(|(k, v)| (*k, v.clone().with_control(control)))
+                    .collect(),
+            )
+        });
         value.list_elements = slots.map(|slots| {
             Rc::new(
                 slots
@@ -1513,6 +1581,24 @@ impl Provenance {
         value.with_list_length(
             length.map(|length| Self::merge([length.as_ref().clone(), control.clone()])),
         )
+    }
+
+    // Selection between struct constructors cannot affect an always-null
+    // leaf or the length of a guaranteed present, fixed-width member.
+    pub fn restore_constant_members(&mut self, present: bool) {
+        if let Some(fields) = &mut self.members {
+            for field in Rc::make_mut(fields).values_mut() {
+                if field.outer_all_null {
+                    *field = Self::all_null();
+                } else {
+                    let present = present && field.outer_non_null;
+                    if present && field.fixed_list_len.is_some() {
+                        field.list_length = Some(Rc::default());
+                    }
+                    field.restore_constant_members(present);
+                }
+            }
+        }
     }
 
     // Whole-value dependencies need not affect the shape or individual struct fields.
@@ -1586,6 +1672,7 @@ impl Provenance {
     ) -> Self {
         self.window_order_keys = None;
         self.invalidate_positional_nulls();
+        self.alternative_slots = None;
         self.list_elements = None;
         self.element = None;
         self.flatten_members();
@@ -1634,11 +1721,21 @@ fn append_steps(
     history: &mut Vec<Transformation>,
     steps: impl IntoIterator<Item = Transformation>,
 ) {
+    // Insert new predecessors before their next shared successor. When two
+    // paths order shared labels differently, the existing order wins.
+    let mut pending = Vec::new();
+    let mut cursor = 0;
     for step in steps {
-        if !history.contains(&step) {
-            history.push(step);
+        if let Some(i) = history.iter().position(|s| s == &step) {
+            if i >= cursor {
+                cursor = i + pending.len() + 1;
+                history.splice(i..i, pending.drain(..));
+            }
+        } else if !pending.contains(&step) {
+            pending.push(step);
         }
     }
+    history.extend(pending);
 }
 
 /// Combine occurrences of the same source field, retaining its distinct roles.

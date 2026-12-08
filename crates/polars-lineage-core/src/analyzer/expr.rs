@@ -801,7 +801,11 @@ impl<'a> Expressions<'a> {
                     let (general, mut aggregation) =
                         inner.list_agg_result(function, receiver.clone())?;
                     let fixed = inner.fixed_list_body(function, &receiver)?;
-                    aggregation.fixed_result = fixed.is_some();
+                    aggregation.fixed_result = fixed.is_some()
+                        || (receiver.list_elements.is_some()
+                            && matches!(inner.expression(function)?, ExprNode::Agg { name, args }
+                            if matches!(name.as_str(), "sum" | "min" | "max" | "mean")
+                            && matches!(args.as_slice(), [arg] if matches!(inner.expression(*arg)?, ExprNode::Element))));
                     let value = fixed.unwrap_or(general);
                     let key = (expr, self.nonempty_group);
                     self.list_aggregations.insert(key, aggregation);
@@ -4223,9 +4227,12 @@ impl<'a> Expressions<'a> {
         &self,
         value: &mut Provenance,
         arms: &[ExprId],
+        projection: Option<&str>,
     ) -> Result<(), LineageError> {
-        let (Some(slots), Some((&first, rest))) = (&mut value.list_elements, arms.split_first())
-        else {
+        if value.list_elements.is_none() && value.alternative_slots.is_none() {
+            return Ok(());
+        }
+        let Some((&first, rest)) = arms.split_first() else {
             return Ok(());
         };
         let Some(a) = self.scalar_concat_args(first)? else {
@@ -4236,10 +4243,17 @@ impl<'a> Expressions<'a> {
             let Some(b) = self.scalar_concat_args(id)? else {
                 return Ok(());
             };
-            // Siblings affect the concat supertype; their values may differ.
-            if b.len() != a.len() || !a.iter().zip(b).all(|(&a, &b)| self.same_slot_dtype(a, b)) {
+            let same_type = if a.len() == b.len() {
+                a.iter().zip(b).all(|(&x, &y)| self.same_slot_dtype(x, y))
+            } else {
+                // Extra siblings may coerce a shared slot to a different type.
+                a.first()
+                    .is_some_and(|&x| a.iter().chain(b).all(|&y| self.same_slot_dtype(x, y)))
+            };
+            if !same_type {
                 return Ok(());
             }
+            shared.truncate(b.len());
             for ((shared, &a), &b) in shared.iter_mut().zip(a).zip(b) {
                 *shared &= self.identical_slot(a, b);
             }
@@ -4247,8 +4261,44 @@ impl<'a> Expressions<'a> {
         let source = self.get(first);
         for (i, shared) in shared.into_iter().enumerate() {
             if shared {
-                Rc::make_mut(slots)[i] =
-                    source.selected_element(Some(i), &Provenance::default(), true);
+                let mut slot = source.selected_element(Some(i), &Provenance::default(), true);
+                if let Some(description) = projection {
+                    slot = slot.project_value(description);
+                }
+                if let Some(slots) = &mut value.list_elements {
+                    Rc::make_mut(slots)[i] = slot;
+                } else if let Some(slots) = &mut value.alternative_slots {
+                    Rc::make_mut(slots).insert(i as i64, slot);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_common_members(
+        &self,
+        value: &mut Provenance,
+        choices: &[ExprId],
+    ) -> Result<(), LineageError> {
+        let Some((&first, rest)) = choices.split_first() else {
+            return Ok(());
+        };
+        if !value.outer_non_null {
+            return Ok(());
+        }
+        let ExprNode::Struct { fields } = self.unaliased(first)? else {
+            return Ok(());
+        };
+        let source = self.get(first);
+        let (Some(members), Some(original)) = (&mut value.members, &source.members) else {
+            return Ok(());
+        };
+        for field in fields {
+            let name = &field.output_name;
+            if rest.iter().all(|&id| {
+                matches!(self.unaliased(id), Ok(ExprNode::Struct { fields }) if fields.iter().any(|f| f.output_name == *name && self.identical_slot(field.expr, f.expr)))
+            }) {
+                Rc::make_mut(members).insert(name.clone(), original[name].clone());
             }
         }
         Ok(())
@@ -5236,15 +5286,16 @@ impl<'a> Expressions<'a> {
                     }
                 }))
                 .with_control(&self.paired_control(shape_operands, false)?);
+                let construction = if array {
+                    "ArrayFunction.Concat"
+                } else {
+                    "ListFunction.Concat"
+                };
                 let mut value = Provenance::merge_choices(
                     args.iter()
                         .map(|&arg| self.get(arg).without_list_length().observe_nulls()),
                 )
-                .transform_struct(if array {
-                    "ArrayFunction.Concat"
-                } else {
-                    "ListFunction.Concat"
-                })
+                .transform_struct(construction)
                 .with_list_length(Some(length));
                 let elements = args
                     .iter()
@@ -5279,12 +5330,22 @@ impl<'a> Expressions<'a> {
                         }
                         true
                     });
-                    value.list_elements = exact.then(|| Rc::new(slots));
-                    value.element = Some(Rc::new(if items.len() == 1 {
-                        items[0].clone()
-                    } else {
-                        Provenance::merge_choices(items)
-                    }));
+                    value.list_elements = exact.then(|| {
+                        Rc::new(
+                            slots
+                                .into_iter()
+                                .map(|s| s.project_value(construction))
+                                .collect(),
+                        )
+                    });
+                    value.element = Some(Rc::new(
+                        if items.len() == 1 {
+                            items[0].clone()
+                        } else {
+                            Provenance::merge_choices(items)
+                        }
+                        .project_value(construction),
+                    ));
                 }
                 value.outer_all_null = false;
                 value.renew_list_order();
@@ -5304,6 +5365,19 @@ impl<'a> Expressions<'a> {
                 height,
                 options,
             } => match (name.as_str(), args.as_slice()) {
+                ("ListEvalSingleton", [list, item]) => {
+                    let container = self.get(*list);
+                    let item = self.get(*item);
+                    let mut result = Provenance::default()
+                        .replace_container_value(item.output_value(), item.clone());
+                    result.list_elements = Some(Rc::new(vec![item]));
+                    result.fixed_list_len = Some(1);
+                    result.outer_non_null = container.outer_non_null;
+                    result.outer_all_null = container.outer_all_null;
+                    let nulls = container.outer_null_sources();
+                    result.outer_nulls = Some(Rc::new(nulls.clone()));
+                    result.with_list_length(Some(nulls))
+                }
                 ("ListFunction.Length" | "ArrayFunction.Length", [expr]) => {
                     let receiver = self.get(*expr);
                     let mut length = receiver.list_length().observe_nulls();
@@ -5326,7 +5400,15 @@ impl<'a> Expressions<'a> {
                         && self.singleton_concat_input(*list, name)?.is_some() =>
                 {
                     let source = self.singleton_concat_input(*list, name)?.unwrap();
-                    let mut value = self.get(source).project_value(name);
+                    let construction = if name == "ListFunction.Get" {
+                        "ListFunction.Concat"
+                    } else {
+                        "ArrayFunction.Concat"
+                    };
+                    let mut value = self
+                        .get(source)
+                        .project_value(construction)
+                        .project_value(name);
                     self.preserve_mask(source, &mut value);
                     value
                 }
@@ -5338,7 +5420,10 @@ impl<'a> Expressions<'a> {
                         unreachable!()
                     };
                     let control = self.paired_control(args.iter().copied(), false)?;
-                    let last = self.get(*args.last().unwrap()).with_control(&control);
+                    let last = self
+                        .get(*args.last().unwrap())
+                        .project_value("ListFunction.Concat")
+                        .with_control(&control);
                     let container = self.get(*list);
                     if container.outer_non_null {
                         last.project_value(name)
@@ -5358,6 +5443,25 @@ impl<'a> Expressions<'a> {
                         [] => Some(0),
                         _ => None,
                     };
+                    if let Some(selected) = position.and_then(|k| {
+                        container
+                            .alternative_slots
+                            .as_ref()?
+                            .get(&i64::try_from(k).ok()?)
+                    }) {
+                        // The position already includes nulls from shorter alternatives.
+                        if selected.outer_all_null {
+                            return Ok(Rc::new(Provenance::all_null()));
+                        }
+                        let mut view = container
+                            .clone()
+                            .with_list_length(Some(Provenance::default()));
+                        view.element = Some(Rc::new(selected.clone()));
+                        return Ok(Rc::new(
+                            view.selected_element(None, &self.many(rest), true)
+                                .project_value(name),
+                        ));
+                    }
                     let slot = position
                         .zip(container.fixed_list_len)
                         .and_then(|(k, len)| collection_slot(k, len));
@@ -5489,7 +5593,7 @@ impl<'a> Expressions<'a> {
                         list.fixed_list_len = self
                             .integer_literal(count_value)?
                             .and_then(|n| usize::try_from(n).ok());
-                        list.element = Some(Rc::new(element));
+                        list.element = Some(Rc::new(element.project_value(name)));
                         list
                     }
                 }
@@ -5596,8 +5700,12 @@ impl<'a> Expressions<'a> {
                     value.set_outer_non_null(args.iter().any(|&arg| self.get(arg).outer_non_null));
                     if value.fixed_list_len.is_some() && value.outer_non_null {
                         value.list_length = Some(Rc::default());
-                        self.restore_common_slots(&mut value, &choices)?;
                     }
+                    if value.outer_non_null {
+                        self.restore_common_slots(&mut value, &choices, None)?;
+                    }
+                    value.restore_constant_members(value.outer_non_null);
+                    self.restore_common_members(&mut value, &choices)?;
                     value.project_value(name)
                 }
                 ("ListFunction.Concat", _) => {
@@ -5915,6 +6023,17 @@ impl<'a> Expressions<'a> {
                         );
                         (non_null, sources)
                     });
+                    let subtype = if matches!(
+                        name.as_str(),
+                        "ListFunction.Sum"
+                            | "ListFunction.Min"
+                            | "ListFunction.Max"
+                            | "ListFunction.Mean"
+                    ) {
+                        Aggregation
+                    } else {
+                        Transformation
+                    };
                     let mut values = if length.is_some() {
                         Provenance::merge([first, self.many(&args[1..])])
                     } else {
@@ -5923,7 +6042,7 @@ impl<'a> Expressions<'a> {
                             self.many(args.get(1..).unwrap_or_default()),
                         ])
                     }
-                    .direct(Transformation, name, is_masking(name))
+                    .direct(subtype, name, is_masking(name))
                     .with_list_length(length);
                     values.list_order = list_order;
                     if matches!(operation, Some("Reverse" | "DropNulls")) {
@@ -6438,8 +6557,15 @@ impl<'a> Expressions<'a> {
                     && left.fixed_list_len == right.fixed_list_len
                 {
                     value.list_length = Some(Rc::default());
-                    self.restore_common_slots(&mut value, &[*truthy, *falsy])?;
                 }
+                if left.outer_non_null && right.outer_non_null {
+                    self.restore_common_slots(
+                        &mut value,
+                        &[*truthy, *falsy],
+                        Some("conditional value"),
+                    )?;
+                }
+                value.restore_constant_members(left.outer_non_null && right.outer_non_null);
                 if shared_mask {
                     value.padding_base_non_null = true;
                     value.outer_nulls = Some(Rc::new(Provenance::default()));

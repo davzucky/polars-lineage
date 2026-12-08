@@ -247,7 +247,7 @@ When composing transformations across multiple stages in a DAG (from source leaf
 1. **Directness precedence**: Applying an `INDIRECT` hop to an upstream dependency produces an `INDIRECT` step (preserving any upstream `INDIRECT` control dependencies). Applying a `DIRECT` hop only advances paths that already carry a `DIRECT` step; upstream `INDIRECT` control dependencies remain `INDIRECT` and cannot become `DIRECT` downstream.
 2. **Identity replacement & multi-stage preservation**: When a non-identity `DIRECT` step (`TRANSFORMATION` or `AGGREGATION`) is applied over an `IDENTITY` step, `IDENTITY` is replaced by the concrete step. Chained non-identity `DIRECT` steps (for example, `TRANSFORMATION` followed by `AGGREGATION`) retain each distinct transformation entry on the `InputField`.
 3. **Masking monotonicity**: Once a path passes through a masking transformation such as `hash` or `count`, later steps on that path inherit `masking: true`. When masked and unmasked paths converge, each keeps its own masking state.
-4. **Multi-path deduplication**: `normalize` groups dependencies by `(dataset, field)` and deduplicates transformation steps by `(type, subtype, description, masking)` in traversal order, preserving the order of operations along each individual path.
+4. **Multi-path deduplication**: `normalize` groups dependencies by `(dataset, field)` and deduplicates transformation steps by `(type, subtype, description, masking)` by inserting new predecessors before their next shared successor. Independent steps keep traversal order. When deduplication makes two paths impose opposite orders on shared steps, the first path determines their order.
 
 ---
 

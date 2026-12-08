@@ -1126,3 +1126,73 @@ def test_fixed_list_reductions_classify_every_value_input(reduction, event_for):
                 and step["description"] == reduction
                 for step in item["transformations"]
             )
+
+
+@pytest.mark.parametrize("endpoint", ["first", "last"])
+def test_eval_endpoint_on_renamed_empty_column(endpoint, event_for):
+    frame = source("A", u=[2, None], v=[7, 1]).rename({"u": ""})
+    pair = pl.concat_list(pl.col(""), "v")
+    singleton = pair.list.eval(getattr(pl.element(), endpoint)())
+    data, field = ([2, None], "u") if endpoint == "first" else ([7, 1], "v")
+    for flags in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+        assert frame.select(singleton).collect(optimizations=flags).to_series().to_list() == [
+            [v] for v in data
+        ]
+        query = frame.select(out=singleton.list.first())
+        query = pl.LazyFrame._from_pyldf(query._ldf.with_optimizations(flags._pyoptflags))
+        assert query.collect()["out"].to_list() == data
+        (dep,) = facet(event_for(query))["fields"]["out"]["inputFields"]
+        assert dep["field"] == field
+        assert json.loads(query.lineage.to_json())["fields"]["out"]["confidence"] == "exact"
+        assert [s["description"] for s in dep["transformations"]] == [
+            "ListFunction.Concat",
+            endpoint,
+            "ListFunction.Get",
+        ]
+    # A changing-height body uses opaque recovery. Both inputs may affect it.
+    query = frame.select(out=pair.list.eval(pl.element().filter(pl.element() > 2)))
+    assert {d["field"] for d in facet(event_for(query))["fields"]["out"]["inputFields"]} == {
+        "u",
+        "v",
+    }
+
+
+@pytest.mark.parametrize("reduction", ["sum", "min", "max", "mean"])
+@pytest.mark.parametrize("use_agg", [True, False])
+def test_projected_reduction_history(reduction, use_agg, event_for):
+    frame = source("A", u=[1], v=[3]).select(xs=pl.concat_list("v", "u"))
+    xs = pl.col("xs").list
+    expr = xs.agg(getattr(pl.element(), reduction)()) if use_agg else getattr(xs, reduction)()
+    query = frame.select(out=expr)
+    for flags in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+        configured = pl.LazyFrame._from_pyldf(query._ldf.with_optimizations(flags._pyoptflags))
+        assert json.loads(configured.lineage.to_json())["fields"]["out"]["confidence"] == "exact"
+        deps = facet(event_for(configured))["fields"]["out"]["inputFields"]
+        assert [d["field"] for d in deps] == ["u", "v"]
+        for d in deps:
+            assert [(s["type"], s["subtype"], s["masking"]) for s in d["transformations"]] == [
+                ("DIRECT", "TRANSFORMATION", False),
+                ("DIRECT", "AGGREGATION", False),
+            ]
+            assert [s["description"] for s in d["transformations"]] == [
+                "ListFunction.Concat",
+                reduction if use_agg else f"ListFunction.{reduction.title()}",
+            ]
+
+
+@pytest.mark.parametrize("double", [False, True])
+def test_reverse_chain_history(double, event_for):
+    frame = source("A", u=[1], v=[3])
+    reversed_pair = pl.concat_list("v", "u").list.reverse()
+    result = reversed_pair.list.reverse() if double else reversed_pair.list.gather([0])
+    query = frame.select(out=result.list.first())
+    for flags in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+        q = pl.LazyFrame._from_pyldf(query._ldf.with_optimizations(flags._pyoptflags))
+        assert q.collect()["out"].to_list() == ([3] if double else [1])
+        assert json.loads(q.lineage.to_json())["fields"]["out"]["confidence"] == "exact"
+        (dep,) = facet(event_for(q))["fields"]["out"]["inputFields"]
+        assert dep["field"] == ("v" if double else "u")
+        expected = ["ListFunction.Concat", "ListFunction.Reverse"]
+        if not double:
+            expected.append("ListFunction.Gather")
+        assert [s["description"] for s in dep["transformations"]] == [*expected, "ListFunction.Get"]
