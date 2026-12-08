@@ -7,7 +7,8 @@ use pyo3::{prelude::*, types::PyString};
 use super::{
     attr,
     join_validation::{
-        charge_dictionaries, charge_frame_payload, charge_literal, json_string_bytes,
+        charge_dictionaries, charge_frame_payload, charge_literal, charge_metadata,
+        charge_node_metadata, json_string_bytes,
     },
     kind,
     plan_json::PlanWriter,
@@ -59,7 +60,10 @@ impl Walker<'_, '_> {
         })? {
             return Ok(false);
         }
-        let mut frame_bytes = 0usize;
+        let mut frame_bytes = self.explain_plan.as_deref().map_or(0, json_string_bytes);
+        if frame_bytes > budget {
+            return Ok(false);
+        }
         let mut last_expr: Option<ExprId> = None;
         for id in 0..=last {
             self.nt.call_method1("set_node", (id,))?;
@@ -74,52 +78,64 @@ impl Walker<'_, '_> {
                     return Ok(false);
                 }
             }
-            if let Ok(node) = self.nt.call_method0("view_current_node") {
-                match kind(&node)?.as_str() {
-                    "DataFrameScan" => {
-                        let frame = node.getattr("df")?;
-                        let names = frame.call_method0("columns")?;
-                        frame_bytes = frame_bytes
-                            .saturating_add(names.len()?.saturating_add(1).saturating_mul(4096));
-                        for name in names.try_iter()? {
-                            let name = name?.cast_into::<PyString>()?;
-                            frame_bytes =
-                                frame_bytes.saturating_add(name.to_str()?.len().saturating_mul(6));
-                        }
-                        if frame_bytes > budget {
-                            return Ok(false);
-                        }
-                        // The binary estimate can size reachable frames. Charge the
-                        // hidden rows before Polars serializes their folded inputs,
-                        // and budget four JSON bytes per byte of the IPC payload.
-                        let mut payload = 0;
-                        if !charge_frame_payload(
-                            &frame,
-                            &mut payload,
-                            budget.saturating_sub(frame_bytes) / frame_scale,
-                            !reachable.contains(&id),
-                        )? {
-                            return Ok(false);
-                        }
-                        frame_bytes =
-                            frame_bytes.saturating_add(payload.saturating_mul(frame_scale));
-                        if !charge_dictionaries(
-                            frame.call_method0("dtypes")?.extract::<Vec<_>>()?,
-                            &mut frame_bytes,
-                            budget,
-                            true,
-                        )? {
-                            return Ok(false);
-                        }
+            let node = match self.nt.call_method0("view_current_node") {
+                Ok(node) => node,
+                Err(error) => {
+                    frame_bytes = frame_bytes.saturating_add(json_string_bytes(
+                        error.value(self.nt.py()).str()?.to_str()?,
+                    ));
+                    if frame_bytes > budget {
+                        return Ok(false);
                     }
-                    "Join" => {
-                        let predicate = node.getattr("predicate")?;
-                        if !predicate.is_none() {
-                            last_expr = last_expr.max(Some(attr(&predicate, "node")?));
-                        }
-                    }
-                    _ => {}
+                    continue;
                 }
+            };
+            if !charge_node_metadata(&node, &mut frame_bytes, budget)? {
+                return Ok(false);
+            }
+            match kind(&node)?.as_str() {
+                "DataFrameScan" => {
+                    let frame = node.getattr("df")?;
+                    let names = frame.call_method0("columns")?;
+                    frame_bytes = frame_bytes
+                        .saturating_add(names.len()?.saturating_add(1).saturating_mul(4096));
+                    for name in names.try_iter()? {
+                        let name = name?.cast_into::<PyString>()?;
+                        frame_bytes =
+                            frame_bytes.saturating_add(name.to_str()?.len().saturating_mul(6));
+                    }
+                    if frame_bytes > budget {
+                        return Ok(false);
+                    }
+                    // The binary estimate can size reachable frames. Charge the
+                    // hidden rows before Polars serializes their folded inputs,
+                    // and budget four JSON bytes per byte of the IPC payload.
+                    let mut payload = 0;
+                    if !charge_frame_payload(
+                        &frame,
+                        &mut payload,
+                        budget.saturating_sub(frame_bytes) / frame_scale,
+                        !reachable.contains(&id),
+                    )? {
+                        return Ok(false);
+                    }
+                    frame_bytes = frame_bytes.saturating_add(payload.saturating_mul(frame_scale));
+                    if !charge_dictionaries(
+                        frame.call_method0("dtypes")?.extract::<Vec<_>>()?,
+                        &mut frame_bytes,
+                        budget,
+                        true,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                "Join" => {
+                    let predicate = node.getattr("predicate")?;
+                    if !predicate.is_none() {
+                        last_expr = last_expr.max(Some(attr(&predicate, "node")?));
+                    }
+                }
+                _ => {}
             }
         }
         // Literals under an opaque expression are still allocated before
@@ -146,6 +162,15 @@ impl Walker<'_, '_> {
                         let name = expr.getattr("name")?.cast_into::<PyString>()?;
                         literal_bytes =
                             literal_bytes.saturating_add(json_string_bytes(name.to_str()?));
+                    }
+                    if kind == "Function"
+                        && !charge_metadata(
+                            expr.getattr("function_data")?,
+                            &mut literal_bytes,
+                            budget,
+                        )?
+                    {
+                        return Ok(false);
                     }
                     if kind == "Literal"
                         && !charge_literal(expr.getattr("value")?, &mut literal_bytes, budget)?

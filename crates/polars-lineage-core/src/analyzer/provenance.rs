@@ -58,13 +58,13 @@ pub(super) struct DistinctFlags {
     pub multiset: Rc<Provenance>,
     pub ordered: bool,
     pub value_set_rows: Option<Rc<Provenance>>,
-    pub end: Option<DistinctEnd>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum DistinctEnd {
-    First,
-    Last,
+// A nonempty sequence has value one at the specified endpoints.
+#[derive(Clone, Copy, Default)]
+pub(super) struct DistinctEnds {
+    pub first: bool,
+    pub last: bool,
 }
 
 #[derive(Clone)]
@@ -120,6 +120,7 @@ pub(super) struct Provenance {
     pub unique_values: bool,
     pub integer_bounds: Option<(i128, i128)>,
     pub distinct_flags: Option<DistinctFlags>,
+    pub distinct_ends: DistinctEnds,
     // Row selection controls on the side of an outer join that retains every value.
     pub value_set_rows: Option<Rc<Provenance>>,
     // A self-sort with representation-independent ties exposes value-set endpoints.
@@ -288,7 +289,7 @@ impl Provenance {
         self
     }
 
-    pub fn clear_row_order(&mut self) {
+    pub fn clear_local_row_order(&mut self) {
         self.window_order_keys = None;
         self.row_order = None;
         if !self.has_positional_null_mask {
@@ -296,6 +297,10 @@ impl Provenance {
                 Rc::make_mut(mask).row_order = None;
             }
         }
+    }
+
+    pub fn clear_row_order(&mut self) {
+        self.clear_local_row_order();
         if let Some(members) = &mut self.members {
             for member in Rc::make_mut(members).values_mut() {
                 member.clear_row_order();
@@ -1099,15 +1104,14 @@ impl Provenance {
     }
 
     pub fn forget_multiset_order(&mut self) {
-        if let Some(flags) = &mut self.distinct_flags {
-            flags.end = None;
-        }
+        self.distinct_ends = DistinctEnds::default();
         if let Some(counts) = &mut self.union_null_counts {
             Rc::make_mut(counts).null_end = None;
         }
     }
 
     pub fn clear_multiset_facts(&mut self) {
+        self.distinct_ends = DistinctEnds::default();
         self.distinct_flags = None;
         self.value_set_rows = None;
         self.sorted_value_set = false;
@@ -1289,6 +1293,7 @@ impl Provenance {
         let unique = self.unique_values;
         let integer_bounds = self.integer_bounds;
         let distinct_flags = self.distinct_flags.take();
+        let distinct_ends = self.distinct_ends;
         let value_set_rows = self.value_set_rows.take();
         let sorted_value_set = self.sorted_value_set;
         let union_null_counts = self.union_null_counts.take();
@@ -1303,6 +1308,7 @@ impl Provenance {
         value.unique_values = unique;
         value.integer_bounds = integer_bounds;
         value.distinct_flags = distinct_flags;
+        value.distinct_ends = distinct_ends;
         value.value_set_rows = value_set_rows;
         value.sorted_value_set = sorted_value_set;
         value.union_null_counts = union_null_counts;

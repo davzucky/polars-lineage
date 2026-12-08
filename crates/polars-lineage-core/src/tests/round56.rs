@@ -167,9 +167,9 @@ fn projected_mask_identity_does_not_cross_a_different_shift_or_permutation() {
 
 #[test]
 fn self_sort_and_reverse_keep_validity_contiguous() {
-    let sort_by = |key| ExprNode::SortBy {
+    let sort_by = |by| ExprNode::SortBy {
         expr: 8,
-        by: vec![key],
+        by,
         stable: None,
     };
     let get = |expr| ExprNode::Gather {
@@ -192,10 +192,10 @@ fn self_sort_and_reverse_keep_validity_contiguous() {
             function("fill_null", vec![0, 4], Elementwise),
             function("shift", vec![6, 5], Preserving),
             window(7, 1, vec![2], false),
-            sort_by(8),
+            sort_by(vec![8, 3]),
             sort(8),
             function("reverse", vec![10], Preserving),
-            sort_by(3),
+            sort_by(vec![3, 8]),
             get(9),
             agg("count", 13),
             get(11),

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use super::{
     attr,
@@ -96,6 +96,9 @@ impl Walker<'_, '_> {
             match node {
                 Ok(node) => {
                     visit(id, node)?;
+                    if !charge_node_metadata(node, &mut bytes, byte_budget)? {
+                        return Ok(false);
+                    }
                     match kind(node)?.as_str() {
                         "DataFrameScan" => {
                             let frame = node.getattr("df")?;
@@ -146,6 +149,7 @@ impl Walker<'_, '_> {
                 Err(error) => {
                     let description = error.value(self.nt.py()).str()?;
                     let description = description.to_str()?;
+                    bytes = bytes.saturating_add(json_string_bytes(description));
                     if description.contains("opaque python mapfunction")
                         || description.starts_with("apply inside GroupBy")
                     {
@@ -251,7 +255,10 @@ impl Walker<'_, '_> {
                 Ok(expr) => expr,
                 Err(error) => {
                     if let Some(allowed) = allowed_opaque_expr {
-                        if error.value(self.nt.py()).str()?.to_str()? == allowed {
+                        let display = error.value(self.nt.py()).str()?;
+                        let display = display.to_str()?;
+                        *bytes = bytes.saturating_add(json_string_bytes(display));
+                        if display == allowed && *bytes <= SCAN_BYTE_BUDGET {
                             continue;
                         }
                     }
@@ -282,19 +289,14 @@ impl Walker<'_, '_> {
                     }
                     continue;
                 }
-                "Function" => {
-                    let mut data = vec![expr.getattr("function_data")?];
-                    while let Some(item) = data.pop() {
-                        if item.is_instance_of::<PyTuple>() || item.is_instance_of::<PyList>() {
-                            for child in item.try_iter()? {
-                                data.push(child?);
-                            }
-                        } else if item.hasattr("base_type")?
-                            && !charge_dtype_payloads([item], bytes)?
-                        {
-                            return Ok(false);
-                        }
-                    }
+                "Function"
+                    if !charge_metadata(
+                        expr.getattr("function_data")?,
+                        bytes,
+                        SCAN_BYTE_BUDGET,
+                    )? =>
+                {
+                    return Ok(false);
                 }
                 _ => {}
             }
@@ -309,6 +311,63 @@ impl Walker<'_, '_> {
 
 fn expression_roots(exprs: &Object<'_>) -> PyResult<Vec<ExprId>> {
     exprs.try_iter()?.map(|expr| attr(&expr?, "node")).collect()
+}
+
+pub(super) fn charge_node_metadata(
+    node: &Object<'_>,
+    bytes: &mut usize,
+    budget: usize,
+) -> PyResult<bool> {
+    let attr = match kind(node)?.as_str() {
+        "Join" => "options",
+        "MapFunction" => "function",
+        _ => return Ok(true),
+    };
+    charge_metadata(node.getattr(attr)?, bytes, budget)
+}
+
+pub(super) fn charge_metadata(
+    item: Object<'_>,
+    bytes: &mut usize,
+    budget: usize,
+) -> PyResult<bool> {
+    let mut pending = vec![item];
+    while let Some(item) = pending.pop() {
+        // Metadata tags, including options and array entries, take space too.
+        *bytes = bytes.saturating_add(1);
+        let remaining = budget.saturating_sub(bytes.saturating_add(pending.len()));
+        if let Ok(value) = item.cast::<PyString>() {
+            *bytes = bytes.saturating_add(json_string_bytes(value.to_str()?));
+        } else if let Ok(value) = item.cast::<PyBytes>() {
+            *bytes = bytes.saturating_add(value.as_bytes().len().saturating_mul(4));
+        } else if item.is_instance_of::<PyTuple>() || item.is_instance_of::<PyList>() {
+            if item.len()? > remaining {
+                return Ok(false);
+            }
+            for entry in item.try_iter()? {
+                pending.push(entry?);
+            }
+        } else if let Ok(dict) = item.cast::<PyDict>() {
+            if dict.len().saturating_mul(2) > remaining {
+                return Ok(false);
+            }
+            for (key, value) in dict.iter() {
+                pending.extend([key, value]);
+            }
+        } else if item.is_instance_of::<PyInt>() || item.is_instance_of::<PyFloat>() {
+            *bytes = bytes.saturating_add(json_string_bytes(item.str()?.to_str()?));
+        } else if matches!(kind(&item)?.as_str(), "PySeries" | "Series") {
+            if !charge_literal(item, bytes, budget)? {
+                return Ok(false);
+            }
+        } else if item.hasattr("base_type")? && !charge_dictionaries([item], bytes, budget, true)? {
+            return Ok(false);
+        }
+        if *bytes > budget {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn charge_dtype_payloads<'py>(
@@ -554,6 +613,10 @@ fn charge_nested_columns(
                     .call_method0("sum")?
                     .extract()?
             }
+            "Extension" => {
+                columns.push(column.call_method0("ext_storage")?);
+                continue;
+            }
             base if is_plain_dtype(base) => continue,
             _ => return Ok(false),
         };
@@ -566,7 +629,7 @@ fn charge_nested_columns(
         }
         let inner = string(&dtype.getattr("inner")?.call_method0("base_type")?)?;
         match inner.as_str() {
-            "List" | "Array" | "Struct" | "Map" | "Categorical" => {
+            "List" | "Array" | "Struct" | "Map" | "Categorical" | "Extension" => {
                 // Nested scalars come back as Series backed by slices of the child arrays.
                 for index in (0..height).rev() {
                     let child = column.call_method1("get_index", (index,))?;

@@ -85,6 +85,7 @@ struct NodeLineage {
     // Exploding a complete collection of disjoint groups emits one row per input row.
     collected_heights: CollectedHeights,
     sort_domain: SortDomain,
+    row_layout: NodeId,
 }
 
 // Non-singleton operands determine the length of a successful broadcast.
@@ -1269,6 +1270,7 @@ impl Analyzer<'_> {
                         ..NodeLineage::default()
                     }
                 };
+                value.row_layout = id;
                 let mut sibling_height = None;
                 let mut fixed_height = false;
                 let mut anchors_frame = retains_input;
@@ -1349,6 +1351,11 @@ impl Analyzer<'_> {
                     } else {
                         value.rows.reverse_domain = ReverseDomain::Frame(id);
                     }
+                    // HStack keeps the original row positions unless its
+                    // input can broadcast. A Select must also anchor them.
+                    if !may_broadcast_input && (retains_input || height.preserves_input_height()) {
+                        value.row_layout = upstream.row_layout;
+                    }
                 }
                 if matches!(node, Reduce { .. }) {
                     value.exact_height = expressions
@@ -1385,7 +1392,10 @@ impl Analyzer<'_> {
                         if can_broadcast {
                             column.unique_values = false;
                             column.invalidate_positional_nulls();
+                            let ends = column.distinct_ends;
                             column.clear_multiset_facts();
+                            // Broadcasting a singleton repeats its value.
+                            column.distinct_ends = ends;
                         }
                         let mut rows = expressions.projected_rows(expr.expr)?;
                         let separate_fixed_scope = fixed_height
@@ -2117,7 +2127,10 @@ impl Analyzer<'_> {
                     | MapFunctionKind::Rechunk,
                 ..
             } => {}
-            _ => value.rows.reverse_domain = ReverseDomain::Frame(id),
+            _ => {
+                value.rows.reverse_domain = ReverseDomain::Frame(id);
+                value.row_layout = id;
+            }
         }
         value
             .sort_domain
@@ -2205,6 +2218,7 @@ impl Analyzer<'_> {
             &self.sort_interner,
         )
         .with_input_height(input.exact_height, input.nonempty)
+        .with_row_layout(input.row_layout)
         .with_collected_heights(&input.collected_heights)
     }
 
