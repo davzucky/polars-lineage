@@ -318,6 +318,17 @@ impl Provenance {
         }
         let nulls = self.outer_null_sources().with_control(controls);
         self.map_members(|field| field.nullable_selection(controls));
+        self.list_length = self
+            .list_length
+            .map(|length| Rc::new((*length).clone().with_control(controls)));
+        self.element = self
+            .element
+            .map(|element| Rc::new((*element).clone().nullable_selection(controls)));
+        if let Some(slots) = &mut self.list_elements {
+            for slot in Rc::make_mut(slots) {
+                *slot = std::mem::take(slot).nullable_selection(controls);
+            }
+        }
         self.with_value_control(controls.clone().without_covered_row_counts(&self));
         self.invalidate_positional_nulls();
         self.outer_non_null = false;

@@ -19,6 +19,8 @@ use super::{
     CollectedHeights, ElementOrder, OrderEpoch, ReverseDomain, RowSources, SortDomain,
 };
 
+const MAX_COLLECTION_SLOTS: usize = 4096;
+
 #[derive(Default)]
 pub(super) struct ProjectionHeight {
     pub(super) inherits_input: bool,
@@ -1278,6 +1280,49 @@ impl<'a> Expressions<'a> {
         } else {
             Ok(None)
         }
+    }
+
+    fn literal_gather_indices(
+        &self,
+        id: ExprId,
+    ) -> Result<Option<Vec<Option<i128>>>, LineageError> {
+        if let Some(index) = self.integer_literal(id)? {
+            return Ok(Some(vec![Some(index)]));
+        }
+        let ExprNode::Literal {
+            value,
+            dtype,
+            known_len: Some(width),
+            is_series: false,
+            ..
+        } = self.unaliased(id)?
+        else {
+            return Ok(None);
+        };
+        // The typed visitor represents a scalar list by its Python list repr.
+        if *width > MAX_COLLECTION_SLOTS
+            || !(dtype.starts_with("List(Int")
+                || dtype.starts_with("List(UInt")
+                || dtype.starts_with("Array(Int")
+                || dtype.starts_with("Array(UInt"))
+        {
+            return Ok(None);
+        }
+        let items = value
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| {
+                if s.is_empty() {
+                    return Some(Vec::new());
+                }
+                s.split(',')
+                    .map(|item| match item.trim() {
+                        "None" => Some(None),
+                        item => item.parse().ok().map(Some),
+                    })
+                    .collect::<Option<Vec<_>>>()
+            });
+        Ok(items.filter(|items| items.len() == *width))
     }
 
     fn literal_slice_bounds(
@@ -4963,9 +5008,30 @@ impl<'a> Expressions<'a> {
                     })
                     .collect::<Option<Vec<_>>>();
                 if let Some(items) = elements {
-                    if length_args.is_empty() && (2..=32).contains(&items.len()) {
-                        value.list_elements = Some(Rc::new(items.clone()));
-                    }
+                    let mut slots = Vec::new();
+                    let exact = args.iter().all(|arg| {
+                        let input = self.get(*arg);
+                        if length_args.contains(arg) {
+                            let Some(nested) = &input.list_elements else {
+                                return false;
+                            };
+                            if !input.outer_non_null
+                                || slots.len() + nested.len() > MAX_COLLECTION_SLOTS
+                            {
+                                return false;
+                            }
+                            slots.extend((0..nested.len()).map(|i| {
+                                input.selected_element(Some(i), &Provenance::default(), true)
+                            }));
+                        } else {
+                            if slots.len() == MAX_COLLECTION_SLOTS {
+                                return false;
+                            }
+                            slots.push(input);
+                        }
+                        true
+                    });
+                    value.list_elements = exact.then(|| Rc::new(slots));
                     value.element = Some(Rc::new(if items.len() == 1 {
                         items[0].clone()
                     } else {
@@ -5001,12 +5067,17 @@ impl<'a> Expressions<'a> {
                     length.outer_nulls = Some(Rc::new(receiver.outer_null_sources()));
                     length
                 }
+                ("ListFunction.Get" | "ArrayFunction.Get" | "ListFunction.Gather", [_, index])
+                    if self.get(*index).outer_all_null =>
+                {
+                    Provenance::all_null()
+                }
                 ("ListFunction.Get" | "ArrayFunction.Get", [list, index])
                     if matches!(self.integer_literal(*index)?, Some(-1 | 0))
                         && self.singleton_concat_input(*list, name)?.is_some() =>
                 {
                     let source = self.singleton_concat_input(*list, name)?.unwrap();
-                    let mut value = self.get(source).transform_struct(name);
+                    let mut value = self.get(source).project_value(name);
                     self.preserve_mask(source, &mut value);
                     value
                 }
@@ -5021,10 +5092,9 @@ impl<'a> Expressions<'a> {
                         [] => Some(0),
                         _ => None,
                     };
-                    let slot = position.zip(container.fixed_list_len).and_then(|(k, len)| {
-                        let index = if k < 0 { len as i128 + k } else { k };
-                        usize::try_from(index).ok().filter(|&index| index < len)
-                    });
+                    let slot = position
+                        .zip(container.fixed_list_len)
+                        .and_then(|(k, len)| collection_slot(k, len));
                     if position.is_some()
                         && container.fixed_list_len.is_some()
                         && slot.is_none()
@@ -5041,8 +5111,42 @@ impl<'a> Expressions<'a> {
                     // Gather returns a list with the shape of the indices. An invalid
                     // index nullifies its element, while a null input list nullifies the result.
                     let container = self.get(*list);
+                    let slots = if let Some(source_slots) = container
+                        .list_elements
+                        .as_ref()
+                        .filter(|_| container.outer_non_null)
+                    {
+                        self.literal_gather_indices(*indices)?
+                            .and_then(|positions| {
+                                positions
+                                    .into_iter()
+                                    .map(|position| {
+                                        let Some(k) = position else {
+                                            return Some(Provenance::all_null());
+                                        };
+                                        match collection_slot(k, source_slots.len()) {
+                                            Some(i) => Some(container.selected_element(
+                                                Some(i),
+                                                &Provenance::default(),
+                                                true,
+                                            )),
+                                            None if options.as_deref() == Some("null_on_oob") => {
+                                                Some(Provenance::all_null())
+                                            }
+                                            None => None,
+                                        }
+                                    })
+                                    .collect::<Option<Vec<_>>>()
+                            })
+                    } else {
+                        None
+                    };
                     let indices = self.get(*indices);
-                    let element = container.selected_element(None, &indices.output_value(), false);
+                    let element = match slots.as_deref() {
+                        Some([only]) => only.clone(),
+                        Some(items) => Provenance::merge_choices(items.iter().cloned()),
+                        None => container.selected_element(None, &indices.output_value(), false),
+                    };
                     let nulls = Provenance::merge([
                         container.outer_null_sources(),
                         indices.outer_null_sources(),
@@ -5055,7 +5159,8 @@ impl<'a> Expressions<'a> {
                     result.element = Some(Rc::new(element));
                     result.outer_non_null = container.outer_non_null && indices.outer_non_null;
                     result.outer_nulls = Some(Rc::new(nulls));
-                    result.fixed_list_len = indices.fixed_list_len;
+                    result.fixed_list_len = slots.as_ref().map(Vec::len).or(indices.fixed_list_len);
+                    result.list_elements = slots.map(Rc::new);
                     result
                 }
                 ("ListFunction.SetOperation", [left, right]) => {
@@ -5309,7 +5414,7 @@ impl<'a> Expressions<'a> {
                     value
                 }
                 ("shift" | "shift_and_fill", [input, amount, fill @ ..])
-                    if self.get(*input).members.is_some() =>
+                    if self.get(*input).members.is_some() || self.get(*input).element.is_some() =>
                 {
                     let source = self.get(*input);
                     if self.integer_literal(*amount)? == Some(0) {
@@ -7112,6 +7217,15 @@ pub(super) fn column<'a>(
             node,
             column: name.to_owned(),
         })
+}
+
+fn collection_slot(index: i128, width: usize) -> Option<usize> {
+    let index = if index < 0 {
+        width as i128 + index
+    } else {
+        index
+    };
+    usize::try_from(index).ok().filter(|&i| i < width)
 }
 
 fn int_range_step(options: &str) -> Option<i64> {

@@ -1079,3 +1079,72 @@ fn singleton_struct_cast_only_needs_a_fill_after_shifting() {
         assert_fields(&out, "filled", &filled);
     }
 }
+
+#[test]
+fn nested_list_shape_and_fixed_slot_selection() {
+    let op = |name, args| function(name, args, FunctionHeight::Elementwise);
+    let concat = |args, length_args| ExprNode::ConcatList { args, length_args };
+    let graph = plan(
+        [
+            memory(0, &["u", "v", "i"]),
+            select(
+                0,
+                &[
+                    ("size", 8),
+                    ("first", 12),
+                    ("gather", 14),
+                    ("last", 15),
+                    ("null", 17),
+                    ("wide", 19),
+                ],
+            ),
+        ],
+        [
+            col("u"),
+            col("v"),
+            col("i"),
+            concat(vec![0, 1], vec![]),
+            ExprNode::Struct {
+                fields: vec![named("items", 3)],
+            },
+            concat(vec![4], vec![]),
+            op("ListFunction.Get", vec![5, 2]),
+            field(6, "items"),
+            op("ListFunction.Length", vec![7]),
+            concat(vec![0], vec![]),
+            concat(vec![1], vec![]),
+            concat(vec![9, 10], vec![9, 10]),
+            op("ListFunction.First", vec![11]),
+            ExprNode::Literal {
+                value: "[-1, None]".into(),
+                dtype: "List(Int64)".into(),
+                is_series: false,
+                known_len: Some(2),
+                non_null: Some(true),
+            },
+            op("ListFunction.Gather", vec![3, 13]),
+            op("ListFunction.Last", vec![14]),
+            ExprNode::Literal {
+                value: "None".into(),
+                dtype: "Int64".into(),
+                is_series: false,
+                known_len: None,
+                non_null: Some(false),
+            },
+            op("ListFunction.Get", vec![3, 16]),
+            concat([vec![0], vec![1; 63]].concat(), vec![]),
+            op("ListFunction.First", vec![18]),
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    for (name, fields) in [
+        ("size", &["i"][..]),
+        ("first", &["u"]),
+        ("gather", &["v"]),
+        ("last", &[]),
+        ("null", &[]),
+        ("wide", &["u"]),
+    ] {
+        assert_fields(&result, name, fields);
+    }
+}

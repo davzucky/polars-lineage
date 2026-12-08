@@ -987,7 +987,11 @@ fn function_options(name: &str, data: &Object<'_>, expr: &Object<'_>) -> PyResul
             return Ok(None);
         }
     }
-    if matches!(name, "ListFunction.Get" | "ArrayFunction.Get") && tuple.len() == 2 {
+    if matches!(
+        name,
+        "ListFunction.Get" | "ArrayFunction.Get" | "ListFunction.Gather"
+    ) && tuple.len() == 2
+    {
         return Ok(Some(
             if item::<bool>(data, 1)? {
                 "null_on_oob"
