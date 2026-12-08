@@ -49,20 +49,23 @@ def _visit_resolved(frame: pl.LazyFrame) -> tuple[Any, Any, int]:
     return visitor, resolved, int(needs_schema_pipe)
 
 
-def _serialize(ldf: Any, method: str, writer: Any) -> None:
-    getattr(ldf, method)(writer)
+def _import_without_pickling(name: str, *args: Any, **kwargs: Any) -> Any:
+    if name in ("pickle", "cloudpickle"):
+        raise ImportError("plan metadata recovery skips Python pickling")
+    return builtins.__import__(name, *args, **kwargs)
+
+
+def _call(obj: Any, method: str, *args: Any) -> Any:
+    return getattr(obj, method)(*args)
+
+
+# PyImport_Import consults the calling frame's builtins. This guard also
+# covers Sink.payload, which Polars serializes inside view_current_node().
+_metadata_call = FunctionType(
+    _call.__code__,
+    {"__builtins__": dict(vars(builtins), __import__=_import_without_pickling)},
+)
 
 
 def _serialize_plan(ldf: Any, method: str, writer: Any) -> None:
-    # PyImport_Import uses the calling frame's builtins. Keep this import
-    # override local to serialization, including while Polars releases the GIL.
-    def import_without_pickling(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name in ("pickle", "cloudpickle"):
-            raise ImportError("plan metadata recovery skips Python pickling")
-        return builtins.__import__(name, *args, **kwargs)
-
-    serializer = FunctionType(
-        _serialize.__code__,
-        {"__builtins__": dict(vars(builtins), __import__=import_without_pickling)},
-    )
-    serializer(ldf, method, writer)
+    _metadata_call(ldf, method, writer)

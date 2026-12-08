@@ -118,6 +118,10 @@ impl PlanWriter {
         Ok(())
     }
 
+    pub(super) fn rejected(&self) -> bool {
+        self.failed
+    }
+
     fn budget(&self) -> usize {
         self.byte_budget.unwrap_or(if self.parser.read_scans {
             IPC_BYTE_BUDGET
@@ -136,6 +140,13 @@ impl PlanWriter {
         }
         let binary = self.buffer.as_deref().unwrap_or_default();
         BinaryPlan::fits(binary, self.budget(), self.byte_budget.map(|_| frame_scale))
+    }
+
+    pub(super) fn sink_target_prefix(&self) -> Option<(String, Option<String>)> {
+        if self.failed {
+            return None;
+        }
+        BinaryPlan::sink_target_prefix(self.buffer.as_deref()?)
     }
 
     pub(super) fn buffered_json(&self) -> Option<serde_json::Value> {
@@ -402,6 +413,59 @@ impl<'a> BinaryPlan<'a> {
             return None;
         }
         plan.plans.get(root).copied()
+    }
+
+    // Polars writes the sink target before its Python credential or path
+    // provider. Only accept a target at the declared root plan table slot.
+    fn sink_target_prefix(binary: &'a [u8]) -> Option<(String, Option<String>)> {
+        let (mut plan, root) = Self::new(binary)?;
+        for _ in 0..plan.container_len(false)? {
+            plan.slot_size(usize::MAX)?;
+            plan.frames.push(0);
+        }
+        plan.read(b"\xa9dsl_plans")?;
+        if root >= plan.container_len(false)? {
+            return None;
+        }
+        for _ in 0..root {
+            plan.slot_size(usize::MAX)?;
+            plan.plans.push(0);
+        }
+        plan.read(b"\x82\xa5value\x81\xa4Sink\x82\xa5input")?;
+        if plan.reference()? >= root {
+            return None;
+        }
+        plan.read(b"\xa7payload\x81")?;
+        let file = if plan.read(b"\xa4File").is_some() {
+            true
+        } else {
+            plan.read(b"\xabPartitioned")?;
+            false
+        };
+        plan.container_len(true)?;
+        plan.read(if file {
+            b"\xa6target"
+        } else {
+            b"\xa9base_path"
+        })?;
+        if plan.remaining.starts_with(b"\x81") {
+            plan.read(b"\x81\xa5inner")?;
+        }
+        let marker = plan.byte()?;
+        let target = std::str::from_utf8(plan.string(marker)?).ok()?.to_owned();
+        let format = (|| {
+            plan.read(b"\xabfile_format")?;
+            if plan.remaining.starts_with(b"\x81") {
+                plan.byte()?;
+            }
+            let marker = plan.byte()?;
+            Some(
+                std::str::from_utf8(plan.string(marker)?)
+                    .ok()?
+                    .to_ascii_lowercase(),
+            )
+        })();
+        Some((target, format))
     }
 
     fn shape(binary: &'a [u8]) -> Option<PlanShape> {

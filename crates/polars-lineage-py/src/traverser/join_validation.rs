@@ -13,7 +13,7 @@ use super::{
 
 pub(super) const SCAN_BYTE_BUDGET: usize = 256 * 1024;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct JoinOptions {
     pub how: String,
     pub suffix: String,
@@ -36,22 +36,45 @@ impl Walker<'_, '_> {
 
     fn read_join_validations(&self) -> PyResult<BTreeMap<NodeId, JoinValidation>> {
         // Polars 2.1 and 2.2 omit validation from the Join visitor's options.
-        let mut outer_joins = Vec::new();
-        let complete =
-            self.plan_serialization_preflight(false, None, SCAN_BYTE_BUDGET, |id, node| {
-                if kind(node)? == "Join" {
-                    let options = node.getattr("options")?;
-                    if let Ok(how) = item::<String>(&options, 0) {
-                        if matches!(how.as_str(), "Left" | "Right") {
-                            let suffix = item(&options, 3)?;
-                            outer_joins.push((id, JoinOptions { how, suffix }));
+        let mut edges = BTreeMap::new();
+        let mut options = BTreeMap::new();
+        let complete = self.plan_serialization_preflight(
+            false,
+            None,
+            SCAN_BYTE_BUDGET,
+            |id, node, inputs| {
+                edges.insert(id, inputs.to_vec());
+                if let Ok(node) = node {
+                    if kind(node)? == "Join" {
+                        let opts = node.getattr("options")?;
+                        let how = opts.get_item(0)?;
+                        if !how.is_instance_of::<PyTuple>() {
+                            let how: String = how.extract()?;
+                            if matches!(how.as_str(), "Left" | "Right") {
+                                options.insert(
+                                    id,
+                                    JoinOptions {
+                                        how,
+                                        suffix: item(&opts, 3)?,
+                                    },
+                                );
+                            }
                         }
                     }
                 }
                 Ok(())
-            })?;
-        if !complete || outer_joins.is_empty() {
+            },
+        )?;
+        if !complete || options.is_empty() {
             return Ok(BTreeMap::new());
+        }
+        let mut pending = vec![self.root];
+        let mut outer_joins = Vec::new();
+        while let Some(id) = pending.pop() {
+            if let Some(opts) = options.get(&id) {
+                outer_joins.push((id, opts));
+            }
+            pending.extend(edges[&id].iter().rev());
         }
 
         let py = self.nt.py();
@@ -67,7 +90,7 @@ impl Walker<'_, '_> {
         }
         let mut result = BTreeMap::new();
         for ((id, ir), (dsl, validation)) in outer_joins.into_iter().zip(joins) {
-            if ir != dsl {
+            if *ir != dsl {
                 return Ok(BTreeMap::new());
             }
             result
@@ -87,126 +110,140 @@ impl Walker<'_, '_> {
         ipc_recovery: bool,
         allowed_opaque_expr: Option<&str>,
         byte_budget: usize,
-        mut visit: impl FnMut(NodeId, &Object<'_>) -> PyResult<()>,
+        mut visit: impl FnMut(NodeId, &PyResult<Object<'_>>, &[NodeId]) -> PyResult<()>,
     ) -> PyResult<bool> {
         let mut bytes = 0usize;
         let mut frame_bytes = 0usize;
         let mut has_ipc = false;
-        let complete = self.visit_plan_occurrences(self.root, |id, node, inputs| {
-            match node {
-                Ok(node) => {
-                    visit(id, node)?;
-                    if !charge_node_metadata(node, &mut bytes, byte_budget)? {
-                        return Ok(false);
-                    }
-                    match kind(node)?.as_str() {
-                        "DataFrameScan" => {
-                            let frame = node.getattr("df")?;
-                            if !charge_frame_payload(
-                                &frame,
-                                &mut frame_bytes,
-                                byte_budget.saturating_sub(bytes),
-                                true,
-                            )? || !charge_dtype_payloads(
-                                frame.call_method0("dtypes")?.extract::<Vec<_>>()?,
-                                &mut bytes,
-                            )? {
+        let complete =
+            self.visit_plan_occurrences(self.root, |id, node, inputs, occurrences| {
+                let before = (bytes, frame_bytes);
+                let fits = (|| {
+                    visit(id, node, inputs)?;
+                    match node {
+                        Ok(node) => {
+                            if !charge_node_metadata(node, &mut bytes, byte_budget)? {
                                 return Ok(false);
                             }
-                        }
-                        // Serializing an IO plugin would invoke Python pickling.
-                        "PythonScan" => return Ok(false),
-                        "Scan" => {
-                            // Scan options include overrides but no footer schema.
-                            let options = node.getattr("scan_type")?.get_item(1)?;
-                            bytes = bytes.saturating_add(options.len()?);
-                            if frame_bytes.saturating_add(bytes) > byte_budget {
-                                return Ok(false);
-                            }
-                            let hive = node.getattr("file_options")?.getattr("hive_options")?;
-                            if !hive.is_none() {
-                                let schema = hive.get_item("schema")?;
-                                if let Ok(schema) = schema.cast::<PyDict>() {
-                                    if !charge_dtype_payloads(
-                                        schema.iter().map(|(_, dtype)| dtype),
+                            match kind(node)?.as_str() {
+                                "DataFrameScan" => {
+                                    let frame = node.getattr("df")?;
+                                    if !charge_frame_payload(
+                                        &frame,
+                                        &mut frame_bytes,
+                                        byte_budget.saturating_sub(bytes),
+                                        true,
+                                    )? || !charge_dtype_payloads(
+                                        frame.call_method0("dtypes")?.extract::<Vec<_>>()?,
                                         &mut bytes,
                                     )? {
                                         return Ok(false);
                                     }
                                 }
+                                // Serializing an IO plugin would invoke Python pickling.
+                                "PythonScan" => return Ok(false),
+                                "Scan" => {
+                                    // Scan options include overrides but no footer schema.
+                                    let options = node.getattr("scan_type")?.get_item(1)?;
+                                    bytes = bytes.saturating_add(options.len()?);
+                                    if frame_bytes.saturating_add(bytes) > byte_budget {
+                                        return Ok(false);
+                                    }
+                                    let hive =
+                                        node.getattr("file_options")?.getattr("hive_options")?;
+                                    if !hive.is_none() {
+                                        let schema = hive.get_item("schema")?;
+                                        if let Ok(schema) = schema.cast::<PyDict>() {
+                                            if !charge_dtype_payloads(
+                                                schema.iter().map(|(_, dtype)| dtype),
+                                                &mut bytes,
+                                            )? {
+                                                return Ok(false);
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
-                        _ => {}
-                    }
-                }
-                // Byte-backed and other opaque leaves cannot be sized by the visitor.
-                Err(error) if inputs.is_empty() => {
-                    if error.value(self.nt.py()).str()?.to_str()? != "ipc scan" {
-                        return Ok(false);
-                    }
-                    has_ipc = true;
-                }
-                Err(error) => {
-                    let description = error.value(self.nt.py()).str()?;
-                    let description = description.to_str()?;
-                    bytes = bytes.saturating_add(json_string_bytes(description));
-                    if description.contains("opaque python mapfunction")
-                        || description.starts_with("apply inside GroupBy")
-                    {
-                        return Ok(false);
-                    }
-                }
-            }
-            if let Ok(node) = node {
-                if kind(node)? == "Join" {
-                    let predicate = node.getattr("predicate")?;
-                    if !predicate.is_none()
-                        && !self.charge_exprs(
-                            vec![attr(&predicate, "node")?],
-                            None,
-                            &mut bytes,
-                            allowed_opaque_expr,
-                        )?
-                    {
-                        return Ok(false);
-                    }
-                    for side in ["left_on", "right_on"] {
-                        let roots = expression_roots(&node.getattr(side)?)?;
-                        if !self.charge_exprs(roots, None, &mut bytes, allowed_opaque_expr)? {
-                            return Ok(false);
+                        // Byte-backed and other opaque leaves cannot be sized by the visitor.
+                        Err(error) if inputs.is_empty() => {
+                            if error.value(self.nt.py()).str()?.to_str()? != "ipc scan" {
+                                return Ok(false);
+                            }
+                            has_ipc = true;
+                        }
+                        Err(error) => {
+                            let description = error.value(self.nt.py()).str()?;
+                            let description = description.to_str()?;
+                            bytes = bytes.saturating_add(json_string_bytes(description));
+                            if description.contains("opaque python mapfunction")
+                                || description.starts_with("apply inside GroupBy")
+                            {
+                                return Ok(false);
+                            }
                         }
                     }
-                    return Ok(true);
-                }
-            }
-            let roots = expression_roots(&self.nt.call_method0("get_exprs")?)?;
-            let projection_schema = if let (Ok(node), [input]) = (node, inputs) {
-                let kind = kind(node)?;
-                let overwrite = kind == "HStack";
-                // In Polars 2.1/2.2, a cast simplified to a bare Select column
-                // leaves a gap between roots. Plain columns allocate one ID each.
-                let gap = roots
-                    .windows(2)
-                    .any(|ids| ids[1] > ids[0].saturating_add(1));
-                if overwrite || (kind == "Select" && gap) {
-                    self.nt.call_method1("set_node", (input,))?;
-                    Some((
-                        self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?,
-                        overwrite,
-                    ))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            self.charge_exprs(
-                roots,
-                projection_schema.as_ref(),
-                &mut bytes,
-                allowed_opaque_expr,
-            )
-        })?;
+                    if let Ok(node) = node {
+                        if kind(node)? == "Join" {
+                            let predicate = node.getattr("predicate")?;
+                            if !predicate.is_none()
+                                && !self.charge_exprs(
+                                    vec![attr(&predicate, "node")?],
+                                    None,
+                                    &mut bytes,
+                                    allowed_opaque_expr,
+                                )?
+                            {
+                                return Ok(false);
+                            }
+                            for side in ["left_on", "right_on"] {
+                                let roots = expression_roots(&node.getattr(side)?)?;
+                                if !self.charge_exprs(
+                                    roots,
+                                    None,
+                                    &mut bytes,
+                                    allowed_opaque_expr,
+                                )? {
+                                    return Ok(false);
+                                }
+                            }
+                            return Ok(true);
+                        }
+                    }
+                    let roots = expression_roots(&self.nt.call_method0("get_exprs")?)?;
+                    let projection_schema = if let (Ok(node), [input]) = (node, inputs) {
+                        let kind = kind(node)?;
+                        let overwrite = kind == "HStack";
+                        // In Polars 2.1/2.2, a cast simplified to a bare Select column
+                        // leaves a gap between roots. Plain columns allocate one ID each.
+                        let gap = roots
+                            .windows(2)
+                            .any(|ids| ids[1] > ids[0].saturating_add(1));
+                        if overwrite || (kind == "Select" && gap) {
+                            self.nt.call_method1("set_node", (input,))?;
+                            Some((
+                                self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?,
+                                overwrite,
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    self.charge_exprs(
+                        roots,
+                        projection_schema.as_ref(),
+                        &mut bytes,
+                        allowed_opaque_expr,
+                    )
+                })()?;
+                bytes = bytes.saturating_add((bytes - before.0).saturating_mul(occurrences - 1));
+                frame_bytes = frame_bytes
+                    .saturating_add((frame_bytes - before.1).saturating_mul(occurrences - 1));
+                Ok(fits && bytes.saturating_add(frame_bytes) <= byte_budget)
+            })?;
         if !complete || frame_bytes.saturating_add(bytes) > byte_budget {
             return Ok(false);
         }
@@ -222,7 +259,7 @@ impl Walker<'_, '_> {
         let py = self.nt.py();
         let writer = Py::new(py, PlanWriter::buffered(ipc_recovery))?;
         let result = self.serialize_plan("serialize_binary", writer.bind(py));
-        Ok(result.is_ok() && writer.borrow(py).binary_fits_budget(4))
+        Ok(result? && writer.borrow(py).binary_fits_budget(4))
     }
 
     fn charge_exprs(

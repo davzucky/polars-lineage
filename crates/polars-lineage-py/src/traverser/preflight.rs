@@ -40,9 +40,7 @@ impl Walker<'_, '_> {
         // establish a bound on the JSON serializer's work.
         let py = self.nt.py();
         let binary = Py::new(py, PlanWriter::for_shape_preflight(budget))?;
-        if self
-            .serialize_plan("serialize_binary", binary.bind(py))
-            .is_err()
+        if !self.serialize_plan("serialize_binary", binary.bind(py))?
             || !binary.borrow(py).binary_fits_budget(frame_scale)
         {
             return Ok(false);
@@ -55,7 +53,7 @@ impl Walker<'_, '_> {
             None => return Ok(false),
             Some(false) => {}
         }
-        Ok(self.serialize_plan("serialize_json", writer).is_ok())
+        self.serialize_plan("serialize_json", writer)
     }
 
     fn charge_schema_fields(
@@ -108,28 +106,50 @@ impl Walker<'_, '_> {
     }
 
     pub(super) fn folded_plan_ir_fits(&self, budget: usize, frame_scale: usize) -> PyResult<bool> {
-        // Conversion allocates the input before replacing a zero slice with
-        // an empty scan. Include disconnected arena entries in the budget.
         const MAX_NODES: usize = 100_000;
-        let mut last = self.root;
         let mut reachable = BTreeSet::new();
-        // Polars lowers selectors before visit, describe_plan, or to_dot.
-        // An excluded name of any length can resolve to the same column as
-        // select("k"). Charge observable IR here and raw DSL in the writer.
-        if !self.visit_plan_occurrences(self.root, |id, _, _| {
-            last = last.max(id);
-            reachable.insert(id);
-            Ok(last < MAX_NODES)
-        })? {
-            return Ok(false);
+        let mut pending = vec![self.root];
+        while let Some(id) = pending.pop() {
+            if !reachable.insert(id) {
+                continue;
+            }
+            if reachable.len() > MAX_NODES {
+                return Ok(false);
+            }
+            self.nt.call_method1("set_node", (id,))?;
+            pending.extend(
+                self.nt
+                    .call_method0("get_inputs")?
+                    .extract::<Vec<usize>>()?,
+            );
         }
         let mut frame_bytes = self.explain_plan.as_deref().map_or(0, json_string_bytes);
         if frame_bytes > budget {
             return Ok(false);
         }
         let mut last_expr: Option<ExprId> = None;
-        for id in 0..=last {
+        // Only the private, optimization-disabled arena has a known layout.
+        // A zero slice disconnects its input there. Audit those slots before
+        // serializing the original DSL, which still contains their payloads.
+        let last = *reachable.last().expect("the root is reachable");
+        if last >= MAX_NODES && self.resolved.is_some() {
+            return Ok(false);
+        }
+        let candidates: Box<dyn Iterator<Item = usize>> = if self.resolved.is_some() {
+            Box::new(0..=last)
+        } else {
+            Box::new(reachable.iter().copied())
+        };
+        for id in candidates {
             self.nt.call_method1("set_node", (id,))?;
+            let view = self.current_node()?;
+            // view_current_node reports Invalid as a supported visitor rejection.
+            // Other methods assume a live slot and can panic on this sentinel.
+            if let Err(error) = &view {
+                if error.value(self.nt.py()).str()?.to_str()? == "Invalid" {
+                    continue;
+                }
+            }
             for expr in self.nt.call_method0("get_exprs")?.try_iter()? {
                 let expr = expr?;
                 let id = attr(&expr, "node")?;
@@ -141,7 +161,6 @@ impl Walker<'_, '_> {
                     return Ok(false);
                 }
             }
-            let view = self.current_node()?;
             let node_kind = view.as_ref().ok().map(kind).transpose()?;
             if !self.charge_schema_fields(
                 id,

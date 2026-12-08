@@ -1526,3 +1526,78 @@ def test_projection_height_after_filter(event_for, keep, projection, scalar):
     assert count.collect()["out"].to_list() == [1 if scalar else 3 * keep]
     inputs = facet(event_for(count))["fields"]["out"]["inputFields"]
     assert {item["field"] for item in inputs} == (set() if scalar else {"*", "p"})
+
+
+def test_optimized_ipc_raw_visitor(tmp_path, validate_event):
+    from polars_lineage import _native
+
+    path = tmp_path / "physical.ipc"
+    pl.DataFrame({"p": [True], "x": [1]}).write_ipc(path)
+    q = pl.scan_ipc(path).filter("p").select("x")
+    visitor = q._ldf.with_optimizations(pl.QueryOptFlags()._pyoptflags).visit()
+    root = visitor.get_node()
+    model = json.loads(_native.extract_lineage_json(visitor, {}))
+    assert list(model["fields"]) == ["x"]
+    assert visitor.get_node() == root
+    event = json.loads(_native.extract_openlineage_json(visitor, {}))
+    validate_event(event)
+    assert visitor.get_node() == root
+
+
+def test_remote_ipc_keeps_local_peer(tmp_path, validate_event):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    path = tmp_path / "local.ipc"
+    pl.DataFrame({"x": [2]}).write_ipc(path)
+    data = path.read_bytes()
+    sibling = tmp_path / "second.ipc"
+    sibling.write_bytes(data)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.serve_data(False)
+
+        def do_GET(self):
+            self.serve_data(True)
+
+        def serve_data(self, include_body):
+            start, stop = 0, len(data)
+            byte_range = self.headers.get("Range")
+            if byte_range:
+                lo, hi = byte_range.removeprefix("bytes=").split("-")
+                if lo:
+                    start = int(lo)
+                    if hi:
+                        stop = min(int(hi) + 1, stop)
+                else:
+                    start = max(0, stop - int(hi))
+            self.send_response(206 if byte_range else 200)
+            self.send_header("Content-Length", str(stop - start))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", '"ipc"')
+            self.send_header("Last-Modified", "Sun, 06 Nov 1994 08:49:37 GMT")
+            if byte_range:
+                self.send_header("Content-Range", f"bytes {start}-{stop - 1}/{len(data)}")
+            self.end_headers()
+            if include_body:
+                self.wfile.write(data[start:stop])
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            for suffix in ("part.ipc?token=test", "year=2025/part.ipc", "*.ipc"):
+                url = f"http://127.0.0.1:{server.server_port}/{suffix}"
+                remote = pl.scan_ipc(url, hive_partitioning="year=" in suffix)
+                local = pl.concat([pl.scan_ipc(path), pl.scan_ipc(sibling)]).cache()
+                q = pl.concat([local, remote.select("x").cache()])
+                assert q.collect().rows() == [(2,), (2,), (2,)]
+                event = q.lineage.extract()
+                validate_event(event)
+                assert {str(path), str(sibling)} <= {d["name"] for d in event["inputs"]}
+                model = json.loads(q.lineage.to_json())
+                assert {str(path), str(sibling)} <= {d["id"]["name"] for d in model["inputs"]}
+        finally:
+            server.shutdown()
+            thread.join()

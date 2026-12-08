@@ -152,6 +152,8 @@ pub enum PlanNode {
         scan_type: String,
         #[serde(default)]
         hive_columns: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        physical_schemas: BTreeMap<String, Vec<FieldSchema>>,
         schema: Vec<FieldSchema>,
         predicate: Option<NamedExpr>,
         row_index: Option<String>,

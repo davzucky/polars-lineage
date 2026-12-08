@@ -386,7 +386,7 @@ impl<'py> Walker<'_, 'py> {
             // The private schema-cached frame owns the same resolved plan
             // supplied to the visitor. Displaying it cannot resolve callbacks again.
             let current: NodeId = self.nt.call_method0("get_node")?.extract()?;
-            let fits = self.visit_plan_occurrences(self.root, |_, _, _| Ok(true))?;
+            let fits = self.visit_plan_occurrences(self.root, |_, _, _, _| Ok(true))?;
             self.nt.call_method1("set_node", (current,))?;
             self.explain_plan = Some(
                 self.resolved
@@ -418,16 +418,23 @@ impl<'py> Walker<'_, 'py> {
             ],
             _ => &[],
         };
+        let display_scope = if error == "anonymousfunction" {
+            self.udf_display_scope(scope)?
+        } else {
+            Some(std::borrow::Cow::Borrowed(scope))
+        };
         let plan = self.explain_plan.as_deref().unwrap_or_default();
-        let recovered = explained_operands(
-            plan,
-            self.explain_scope,
-            &self.source_tags,
-            output_name,
-            markers,
-            scope,
-            (ids.len(), whole_expression),
-        );
+        let recovered = display_scope.as_deref().and_then(|fields| {
+            explained_operands(
+                plan,
+                self.explain_scope,
+                &self.source_tags,
+                output_name,
+                markers,
+                fields,
+                (ids.len(), whole_expression),
+            )
+        });
         for (i, id) in ids.into_iter().enumerate() {
             let (marker, referenced_columns, display) = match recovered.as_ref() {
                 Some(operands) => operands[i].clone(),
@@ -496,6 +503,60 @@ impl<'py> Walker<'_, 'py> {
         Ok(())
     }
 
+    /// Column names in the display are unescaped. When a physical name spells
+    /// multiple column calls, use the typed arena to rule out interpretations.
+    /// If both are possible, keep the ordinary conservative opaque fallback.
+    fn udf_display_scope<'s>(
+        &mut self,
+        scope: &'s [FieldSchema],
+    ) -> PyResult<Option<std::borrow::Cow<'s, [FieldSchema]>>> {
+        let compound =
+            |field: &FieldSchema| field.name.contains("\")") && field.name.contains("col(\"");
+        if !scope.iter().any(compound) {
+            return Ok(Some(std::borrow::Cow::Borrowed(scope)));
+        }
+        if self.resolved.is_none() {
+            return Ok(None);
+        }
+        if self.arena_columns.is_none() {
+            // An empty insertion returns the arena length without adding a node.
+            let (_, size): (Vec<usize>, usize) = self
+                .nt
+                .call_method1("add_expressions", (Vec::<usize>::new(),))?
+                .extract()?;
+            let mut columns = BTreeSet::new();
+            if size <= 100_000 {
+                for id in 0..size {
+                    if let Ok(expr) = visitor_result(
+                        self.nt.call_method1("view_expression", (id,)),
+                        self.nt.py(),
+                    )? {
+                        if kind(&expr)? == "Column" {
+                            columns.insert(attr::<String>(&expr, "name")?);
+                        }
+                    }
+                }
+            }
+            self.arena_columns = Some(columns);
+        }
+        let columns = self.arena_columns.as_ref().unwrap();
+        if columns.is_empty() {
+            return Ok(None);
+        }
+        let fields: Vec<_> = scope
+            .iter()
+            .filter(|f| columns.contains(&f.name))
+            .cloned()
+            .collect();
+        for field in fields.iter().filter(|f| compound(f)) {
+            let names = named_columns(&format!("col(\"{}\")", field.name));
+            if names.len() < 2 || names.iter().all(|n| columns.contains(n)) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(std::borrow::Cow::Owned(fields)))
+    }
+
     fn recover_row_encoding(
         &mut self,
         display: &str,
@@ -561,7 +622,7 @@ impl<'py> Walker<'_, 'py> {
                 false,
                 Some("row_encode"),
                 super::join_validation::SCAN_BYTE_BUDGET,
-                |_, _| Ok(()),
+                |_, _, _| Ok(()),
             )
             .and_then(|fits| {
                 if fits {
@@ -576,18 +637,13 @@ impl<'py> Walker<'_, 'py> {
         }
         let py = self.frame.py();
         let binary = Py::new(py, PlanWriter::buffered(false))?;
-        if self
-            .serialize_plan("serialize_binary", binary.bind(py))
-            .is_err()
+        if !self.serialize_plan("serialize_binary", binary.bind(py))?
             || !binary.borrow(py).binary_fits_budget(4)
         {
             return Ok(None);
         }
         let writer = Py::new(py, PlanWriter::buffered(false))?;
-        if self
-            .serialize_plan("serialize_json", writer.bind(py))
-            .is_err()
-        {
+        if !self.serialize_plan("serialize_json", writer.bind(py))? {
             return Ok(None);
         }
         let plan = writer.borrow(py).buffered_json();

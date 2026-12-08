@@ -97,6 +97,7 @@ pub(crate) fn graph<'py>(
         ipc_scans: BTreeMap::new(),
         join_validations: None,
         row_encoding_orders: None,
+        arena_columns: None,
     };
     let result = walker.walk(root, registry);
     let reset = walker.nt.call_method1("set_node", (root,));
@@ -182,6 +183,7 @@ struct Walker<'a, 'py> {
     ipc_scans: BTreeMap<NodeId, IpcScan>,
     join_validations: Option<BTreeMap<NodeId, JoinValidation>>,
     row_encoding_orders: Option<expr::RowEncodingOrders>,
+    arena_columns: Option<BTreeSet<String>>,
 }
 
 enum Visit<'py> {
@@ -199,13 +201,21 @@ struct PendingNode<'py> {
 
 impl<'py> Walker<'_, 'py> {
     fn current_node(&self) -> PyResult<PyResult<Object<'py>>> {
-        let node = self.nt.call_method0("view_current_node");
+        let node = self
+            .nt
+            .py()
+            .import("polars_lineage._plan_shape")?
+            .call_method1("_metadata_call", (&self.nt, "view_current_node"));
         // Polars 2.1/2.2 serialize the Sink payload inside the visitor. A
         // Python file object has no serialized target but still has an input.
         if let Err(error) = &node {
             if error.is_instance_of::<PyValueError>(self.nt.py())
-                && error.value(self.nt.py()).str()?.to_str()?
-                    == r#"Error("cannot serialize in-memory sink target", line: 0, column: 0)"#
+                && matches!(
+                    error.value(self.nt.py()).str()?.to_str()?,
+                    r#"Error("cannot serialize in-memory sink target", line: 0, column: 0)"#
+                        | r#"Error("python: ImportError: plan metadata recovery skips Python pickling", line: 0, column: 0)"#
+                        | r#"Error("python: ModuleNotFoundError: No module named 'cloudpickle'", line: 0, column: 0)"#
+                )
             {
                 return Ok(node);
             }
@@ -213,15 +223,57 @@ impl<'py> Walker<'_, 'py> {
         visitor_result(node, self.nt.py())
     }
 
-    fn serialize_plan(&self, method: &str, writer: &Bound<'_, PlanWriter>) -> PyResult<()> {
-        self.nt
+    fn serialize_plan(&self, method: &str, writer: &Bound<'_, PlanWriter>) -> PyResult<bool> {
+        if !self.frame.hasattr("_ldf")? {
+            return Ok(false);
+        }
+        let result = self
+            .nt
             .py()
             .import("polars_lineage._plan_shape")?
             .call_method1(
                 "_serialize_plan",
                 (self.frame.getattr("_ldf")?, method, writer),
-            )?;
-        Ok(())
+            );
+        match result {
+            Ok(_) => Ok(true),
+            Err(err) => {
+                let py = self.nt.py();
+                let compute = py.import("polars.exceptions")?.getattr("ComputeError")?;
+                let is_compute = err.value(py).is_instance(&compute)?;
+                let unsupported = err.is_instance_of::<pyo3::exceptions::PyNotImplementedError>(py);
+                if !is_compute && !unsupported && !err.is_instance_of::<PyValueError>(py) {
+                    return Err(err);
+                }
+                let value = err.value(py).str()?;
+                let message = value.to_str()?;
+                let writer_rejection = writer.borrow().rejected()
+                    && (matches!(
+                        message,
+                        "Polars plan exceeds the serialization byte budget"
+                            | "Polars plan shape exceeds the byte budget"
+                            | "invalid or unsupported Polars plan JSON"
+                            | "invalid plan frame payload"
+                    ) || (is_compute
+                        && message
+                            .starts_with("serialization failed\n\nerror: invalid value write:")));
+                if writer_rejection
+                    || (unsupported && message == "serialization not supported for this 'opaque' function")
+                    || (is_compute
+                        && matches!(
+                            message,
+                            "python: ImportError: plan metadata recovery skips Python pickling"
+                                | "serialization failed\n\nerror: python: ImportError: plan metadata recovery skips Python pickling"
+                                | "cannot serialize in-memory sink target"
+                                | "serialization not supported for this 'opaque' function"
+                        ))
+                {
+                    Ok(false)
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 
     fn occurrence_inputs(&self, node: &PyResult<Object<'py>>) -> PyResult<Vec<NodeId>> {
@@ -233,34 +285,57 @@ impl<'py> Walker<'_, 'py> {
         }
     }
 
+    /// Bound the size of the expanded tree while reading each arena node once.
     fn visit_plan_occurrences(
         &self,
         root: NodeId,
-        mut visit: impl FnMut(NodeId, &PyResult<Object<'py>>, &[NodeId]) -> PyResult<bool>,
+        mut visit: impl FnMut(NodeId, &PyResult<Object<'py>>, &[NodeId], usize) -> PyResult<bool>,
     ) -> PyResult<bool> {
         const MAX_PLAN_VISITS: usize = 100_000;
-
         let mut pending = vec![(root, false)];
-        let mut visiting = BTreeSet::new();
-        let mut visits = 0;
+        let mut nodes = BTreeMap::new();
+        let mut postorder = Vec::new();
+        let mut sizes = BTreeMap::new();
         while let Some((id, leaving)) = pending.pop() {
             if leaving {
-                visiting.remove(&id);
-                continue;
+                let (_, inputs): &(_, Vec<NodeId>) = &nodes[&id];
+                let size = inputs
+                    .iter()
+                    .fold(1usize, |n, child| n.saturating_add(sizes[child]));
+                if size > MAX_PLAN_VISITS {
+                    return Ok(false);
+                }
+                sizes.insert(id, size);
+                postorder.push(id);
+            } else if !sizes.contains_key(&id) {
+                if nodes.contains_key(&id) || nodes.len() >= MAX_PLAN_VISITS {
+                    return Ok(false);
+                }
+                self.nt.call_method1("set_node", (id,))?;
+                let node = self.current_node()?;
+                let inputs = self.occurrence_inputs(&node)?;
+                pending.push((id, true));
+                pending.extend(inputs.iter().rev().map(|&child| (child, false)));
+                nodes.insert(id, (node, inputs));
             }
-            visits += 1;
-            if visits > MAX_PLAN_VISITS || !visiting.insert(id) {
-                return Ok(false);
+        }
+        let mut counts = BTreeMap::from([(root, 1usize)]);
+        for &id in postorder.iter().rev() {
+            let count = counts[&id];
+            for child in &nodes[&id].1 {
+                *counts.entry(*child).or_default() += count;
             }
-            self.nt.call_method1("set_node", (id,))?;
-            let node = self.current_node()?;
-            let inputs = self.occurrence_inputs(&node)?;
-            if !visit(id, &node, &inputs)? {
-                return Ok(false);
+        }
+        // Preserve first-occurrence order for aligning serialized metadata.
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            if let Some((node, inputs)) = nodes.remove(&id) {
+                self.nt.call_method1("set_node", (id,))?;
+                if !visit(id, &node, &inputs, counts[&id])? {
+                    return Ok(false);
+                }
+                pending.extend(inputs.into_iter().rev());
             }
-            // The DSL serializes each occurrence, including shared subplans in caches.
-            pending.push((id, true));
-            pending.extend(inputs.into_iter().rev().map(|input| (input, false)));
         }
         Ok(true)
     }
@@ -476,10 +551,19 @@ impl<'py> Walker<'_, 'py> {
             "Scan" => {
                 let file_options = node.getattr("file_options")?;
                 let row_index: Option<(String, u32)> = opt_attr(&file_options, "row_index")?;
+                let paths = attr::<Vec<String>>(node, "paths")?;
+                let hive_columns = scan::hive_columns(node)?;
+                let scan_type: String = item(&node.getattr("scan_type")?, 0)?;
                 PlanNode::Scan {
-                    paths: attr(node, "paths")?,
-                    hive_columns: scan::hive_columns(node)?,
-                    scan_type: item(&node.getattr("scan_type")?, 0)?,
+                    physical_schemas: scan::physical_schemas(
+                        node.py(),
+                        &scan_type,
+                        &paths,
+                        &hive_columns,
+                    )?,
+                    paths,
+                    hive_columns,
+                    scan_type,
                     predicate: self.optional_expr(node, "predicate", &schema)?,
                     row_index: row_index.map(|(name, _)| name),
                     include_file_paths: opt_attr(&file_options, "include_file_paths")?,
