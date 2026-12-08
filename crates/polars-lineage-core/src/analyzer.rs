@@ -902,6 +902,7 @@ impl Analyzer<'_> {
             .ok_or(LineageError::MissingNode(id))?;
         Ok(match node {
             Scan { .. }
+            | UnresolvedIpcScan { .. }
             | DataFrameScan { .. }
             | PythonScan { .. }
             | EmptySliceScan { .. }
@@ -1080,13 +1081,15 @@ impl Analyzer<'_> {
             } if inputs.is_empty() && !schema.is_empty() => {
                 // Some scans (for example CSV backed by BytesIO) expose a schema
                 // but no inspectable source handle.
-                let dataset = parse_dataset_uri(None, &format!("scan_{id}"), None);
-                let mut value = self.source(vec![dataset], schema, &[], &BTreeMap::new());
-                let description = format!("inferred: {description}");
-                for column in value.columns.values_mut() {
-                    *column = std::mem::take(column).direct(Transform, &description, false);
-                    column.inferred = true;
-                }
+                self.opaque_scan(id, schema, description, false)
+            }
+            UnresolvedIpcScan {
+                predicate,
+                possible_hive,
+                ..
+            } => {
+                let mut value = self.opaque_scan(id, schema, "ipc scan", *possible_hive);
+                self.scan_filter(id, &mut value, predicate.as_ref())?;
                 value
             }
             Opaque {
@@ -2497,6 +2500,39 @@ impl Analyzer<'_> {
         Ok(())
     }
 
+    fn opaque_scan(
+        &mut self,
+        id: NodeId,
+        schema: &[FieldSchema],
+        description: &str,
+        possible_hive: bool,
+    ) -> NodeLineage {
+        let dataset = parse_dataset_uri(None, &format!("scan_{id}"), None);
+        let partition = possible_hive.then(|| {
+            Provenance::source(
+                [&dataset],
+                "*",
+                Transformation {
+                    r#type: TransformationType::Direct,
+                    subtype: Some(Transform),
+                    description: "possible hive partition path".into(),
+                    masking: false,
+                },
+            )
+        });
+        let mut value = self.source(vec![dataset], schema, &[], &BTreeMap::new());
+        let description = format!("inferred: {description}");
+        for column in value.columns.values_mut() {
+            let mut origin = std::mem::take(column);
+            if let Some(partition) = &partition {
+                origin = Provenance::merge([origin, partition.clone()]);
+            }
+            *column = origin.direct(Transform, &description, false);
+            column.inferred = true;
+        }
+        value
+    }
+
     fn source(
         &mut self,
         datasets: Vec<DatasetId>,
@@ -2523,7 +2559,11 @@ impl Analyzer<'_> {
                     Provenance::default()
                 } else {
                     Provenance::source(
-                        &ids,
+                        ids.iter().filter(|id| {
+                            physical
+                                .get(id)
+                                .is_none_or(|fields| fields.iter().any(|f| f.name == field.name))
+                        }),
                         &field.name,
                         Transformation {
                             r#type: TransformationType::Direct,

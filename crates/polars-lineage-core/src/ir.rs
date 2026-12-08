@@ -160,6 +160,11 @@ pub enum PlanNode {
         #[serde(default)]
         include_file_paths: Option<String>,
     },
+    UnresolvedIpcScan {
+        schema: Vec<FieldSchema>,
+        predicate: Option<NamedExpr>,
+        possible_hive: bool,
+    },
     /// A literal zero slice lowered to a scan by Polars before traversal.
     EmptySliceScan {
         scan_id: usize,
@@ -302,6 +307,7 @@ impl PlanNode {
         match self {
             Self::Scan { schema, .. }
             | Self::DataFrameScan { schema, .. }
+            | Self::UnresolvedIpcScan { schema, .. }
             | Self::EmptySliceScan { schema, .. }
             | Self::UnresolvedEmptyScan { schema, .. }
             | Self::PythonScan { schema, .. }

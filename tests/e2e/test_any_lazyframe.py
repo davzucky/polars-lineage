@@ -1544,60 +1544,18 @@ def test_optimized_ipc_raw_visitor(tmp_path, validate_event):
     assert visitor.get_node() == root
 
 
-def test_remote_ipc_keeps_local_peer(tmp_path, validate_event):
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from threading import Thread
-
+def test_remote_ipc_keeps_local_peer(tmp_path, validate_event, http_files):
     path = tmp_path / "local.ipc"
     pl.DataFrame({"x": [2]}).write_ipc(path)
-    data = path.read_bytes()
     sibling = tmp_path / "second.ipc"
-    sibling.write_bytes(data)
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_HEAD(self):
-            self.serve_data(False)
-
-        def do_GET(self):
-            self.serve_data(True)
-
-        def serve_data(self, include_body):
-            start, stop = 0, len(data)
-            byte_range = self.headers.get("Range")
-            if byte_range:
-                lo, hi = byte_range.removeprefix("bytes=").split("-")
-                if lo:
-                    start = int(lo)
-                    if hi:
-                        stop = min(int(hi) + 1, stop)
-                else:
-                    start = max(0, stop - int(hi))
-            self.send_response(206 if byte_range else 200)
-            self.send_header("Content-Length", str(stop - start))
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("ETag", '"ipc"')
-            self.send_header("Last-Modified", "Sun, 06 Nov 1994 08:49:37 GMT")
-            if byte_range:
-                self.send_header("Content-Range", f"bytes {start}-{stop - 1}/{len(data)}")
-            self.end_headers()
-            if include_body:
-                self.wfile.write(data[start:stop])
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = Thread(target=server.serve_forever)
-        thread.start()
-        try:
-            for suffix in ("part.ipc?token=test", "year=2025/part.ipc", "*.ipc"):
-                url = f"http://127.0.0.1:{server.server_port}/{suffix}"
-                remote = pl.scan_ipc(url, hive_partitioning="year=" in suffix)
-                local = pl.concat([pl.scan_ipc(path), pl.scan_ipc(sibling)]).cache()
-                q = pl.concat([local, remote.select("x").cache()])
-                assert q.collect().rows() == [(2,), (2,), (2,)]
-                event = q.lineage.extract()
-                validate_event(event)
-                assert {str(path), str(sibling)} <= {d["name"] for d in event["inputs"]}
-                model = json.loads(q.lineage.to_json())
-                assert {str(path), str(sibling)} <= {d["id"]["name"] for d in model["inputs"]}
-        finally:
-            server.shutdown()
-            thread.join()
+    sibling.write_bytes(path.read_bytes())
+    for suffix in ("part.ipc?token=test", "year=2025/part.ipc", "*.ipc"):
+        remote = pl.scan_ipc(f"{http_files}/{suffix}", hive_partitioning="year=" in suffix)
+        local = pl.concat([pl.scan_ipc(path), pl.scan_ipc(sibling)]).cache()
+        q = pl.concat([local, remote.select("x").cache()])
+        assert q.collect().rows() == [(2,), (2,), (2,)]
+        event = q.lineage.extract()
+        validate_event(event)
+        assert {str(path), str(sibling)} <= {d["name"] for d in event["inputs"]}
+        model = json.loads(q.lineage.to_json())
+        assert {str(path), str(sibling)} <= {d["id"]["name"] for d in model["inputs"]}

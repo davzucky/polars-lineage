@@ -3348,7 +3348,7 @@ fn validated_outer_join_preserves_payload_on_the_unique_match_side() {
 #[test]
 fn hive_values_are_path_derived_even_in_files_with_physical_keys() {
     let paths = vec!["s3://b/a".to_string(), "s3://b/b".to_string()];
-    let mut physical = schema(&["year", "x"]);
+    let mut physical = schema(&["year", "x", "price"]);
     physical[0].dtype = "String".into();
     let out = analyze(&plan(
         [PlanNode::Scan {
@@ -3360,7 +3360,7 @@ fn hive_values_are_path_derived_even_in_files_with_physical_keys() {
             paths,
             hive_columns: vec!["year".into()],
             scan_type: "parquet".into(),
-            schema: schema(&["x", "year"]),
+            schema: schema(&["x", "year", "price"]),
             predicate: None,
             row_index: None,
             include_file_paths: None,
@@ -3368,6 +3368,7 @@ fn hive_values_are_path_derived_even_in_files_with_physical_keys() {
         [],
     ))
     .unwrap();
+    assert_eq!(refs(deps(&out, "price")), [("a", "price")]);
     assert_eq!(out.inputs[0].schema, physical);
     assert_eq!(out.inputs[1].schema, schema(&["x"]));
     assert_eq!(refs(deps(&out, "year")), [("a", "*"), ("b", "*")]);

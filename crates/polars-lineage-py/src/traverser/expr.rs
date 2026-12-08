@@ -316,7 +316,20 @@ impl<'py> Walker<'_, 'py> {
     }
 
     fn expression_dtype(&self, id: ExprId) -> PyResult<Option<Object<'py>>> {
-        Ok(visitor_result(self.nt.call_method1("get_dtype", (id,)), self.nt.py())?.ok())
+        let method = self.nt.getattr("get_dtype")?;
+        match method.call1((id,)) {
+            Ok(dtype) => Ok(Some(dtype)),
+            Err(error)
+                if error
+                    .is_instance_of::<pyo3::exceptions::PyNotImplementedError>(self.nt.py())
+                    && method.is_instance_of::<pyo3::types::PyCFunction>()
+                    && kind(&method.getattr("__self__")?)? == "NodeTraverser"
+                    && attr::<String>(&method, "__name__")? == "get_dtype" =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn struct_members(
@@ -504,14 +517,13 @@ impl<'py> Walker<'_, 'py> {
     }
 
     /// Column names in the display are unescaped. When a physical name spells
-    /// multiple column calls, use the typed arena to rule out interpretations.
+    /// a column call followed by expression syntax, use the typed arena to rule out interpretations.
     /// If both are possible, keep the ordinary conservative opaque fallback.
     fn udf_display_scope<'s>(
         &mut self,
         scope: &'s [FieldSchema],
     ) -> PyResult<Option<std::borrow::Cow<'s, [FieldSchema]>>> {
-        let compound =
-            |field: &FieldSchema| field.name.contains("\")") && field.name.contains("col(\"");
+        let compound = |field: &FieldSchema| field.name.contains("\")");
         if !scope.iter().any(compound) {
             return Ok(Some(std::borrow::Cow::Borrowed(scope)));
         }

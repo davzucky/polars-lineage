@@ -24,7 +24,17 @@ pub(super) struct IpcScan {
 
 impl IpcScan {
     fn has_glob_pattern(&self) -> bool {
-        self.paths.iter().any(|path| path.contains(['*', '?', '[']))
+        self.paths.iter().any(|path| match path.split_once("://") {
+            Some((scheme, rest))
+                if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+            {
+                let authority_path = rest.split(['?', '#']).next().unwrap_or_default();
+                authority_path
+                    .split_once('/')
+                    .is_some_and(|(_, path)| path.contains(['*', '[']))
+            }
+            _ => path.contains(['*', '?', '[']),
+        })
     }
 
     fn has_local_directory(&self) -> bool {
@@ -86,10 +96,10 @@ pub(super) fn physical_schemas(
     py: Python<'_>,
     format: &str,
     paths: &[String],
-    hive: &[String],
+    inspect_files: bool,
 ) -> PyResult<BTreeMap<String, Vec<FieldSchema>>> {
     let mut result = BTreeMap::new();
-    if hive.is_empty() || !matches!(format, "parquet" | "ipc") {
+    if !inspect_files || !matches!(format, "parquet" | "ipc") {
         return Ok(result);
     }
     let reader = py
@@ -139,23 +149,42 @@ impl<'py> Walker<'_, 'py> {
     ) -> PyResult<PlanNode> {
         let description = error.value(self.nt.py()).str()?.to_str()?.to_owned();
         if description == "ipc scan" {
-            if let Some(scan) = self.ipc_scans.remove(&id) {
+            let exprs = self.nt.call_method0("get_exprs")?;
+            let predicate = exprs
+                .try_iter()?
+                .next()
+                .transpose()?
+                .map(|expr| self.named_expr(&expr, &schema))
+                .transpose()?;
+            let scan = self.ipc_scans.remove(&id);
+            let possible_hive = scan.as_ref().is_some_and(|s| {
+                s.hive_enabled == Some(true) && s.paths.iter().any(|p| is_cloud_uri(p))
+            });
+            if let Some(scan) = scan.filter(|s| {
+                !possible_hive
+                    && !(s.glob && s.has_glob_pattern() && s.paths.iter().any(|p| is_cloud_uri(p)))
+            }) {
                 return Ok(PlanNode::Scan {
                     physical_schemas: physical_schemas(
                         self.nt.py(),
                         "ipc",
                         &scan.paths,
-                        &scan.hive_columns,
+                        !scan.hive_columns.is_empty(),
                     )?,
                     paths: scan.paths,
                     hive_columns: scan.hive_columns,
                     scan_type: "ipc".into(),
                     schema,
-                    predicate: None,
+                    predicate,
                     row_index: scan.row_index,
                     include_file_paths: scan.include_file_paths,
                 });
             }
+            return Ok(PlanNode::UnresolvedIpcScan {
+                schema,
+                predicate,
+                possible_hive,
+            });
         }
         if let (true, [input]) = (
             error.is_instance_of::<pyo3::exceptions::PyValueError>(self.nt.py()),
@@ -181,10 +210,15 @@ impl<'py> Walker<'_, 'py> {
                 }
                 self.nt.call_method1("set_node", (id,))?;
             }
-            let schema = self.input_schema(&inputs);
+            let mut schema = self.input_schema(&inputs);
             let keys = self.nt.call_method0("get_exprs")?;
             self.nt.call_method1("set_node", (*input,))?;
             let partition_keys = self.named_exprs(&keys, &schema)?;
+            schema.retain(|field| {
+                !partition_keys
+                    .iter()
+                    .any(|key| key.output_name == field.name)
+            });
             self.nt.call_method1("set_node", (id,))?;
             return Ok(PlanNode::Sink {
                 input: *input,
@@ -267,6 +301,7 @@ impl<'py> Walker<'_, 'py> {
         };
         // The binary plan can intern shared scans while JSON expands their
         // occurrences. Use cached child edges to match the latter representation.
+        let unique_ids = ids.clone();
         if ids.len() != serialized.len() {
             let leaves: std::collections::BTreeSet<_> = ids.drain(..).collect();
             let mut pending = vec![root];
@@ -297,10 +332,10 @@ impl<'py> Walker<'_, 'py> {
                     .collect();
             }
         }
-        if unresolved.len() == serialized.len() {
+        if unresolved.len() == serialized.len() && ids.len() != serialized.len() {
             return Ok(BTreeMap::new());
         }
-        if !align && unresolved.is_empty() {
+        if (!align && unresolved.is_empty()) || unresolved.len() == serialized.len() {
             return Ok(consistent_scans(
                 ids.into_iter().zip(serialized.into_iter().map(Some)),
             ));
@@ -312,6 +347,9 @@ impl<'py> Walker<'_, 'py> {
         };
         let plan: String = ldf.call_method0("describe_optimized_plan")?.extract()?;
         let mut scans = described_ipc_scans(&plan);
+        if unique_ids.len() == scans.len() {
+            ids = unique_ids;
+        }
         if ids.len() != scans.len() {
             return Ok(BTreeMap::new());
         }
@@ -331,9 +369,23 @@ impl<'py> Walker<'_, 'py> {
         }
 
         if !unresolved.is_empty() {
+            // Consume candidates in display order, including remote Hive leaves.
+            // Equal URLs can belong to scans with different Hive settings.
+            if let Some(aligned) = align_ipc_scans(&scans, &serialized) {
+                return Ok(consistent_scans(
+                    ids.into_iter().zip(aligned.into_iter().map(Some)),
+                ));
+            }
             // A remote pattern or Hive scan can be impossible to expand here.
             // Validate each known peer against its own displayed occurrence.
             let verified = scans.iter().map(|description| {
+                if let Some(scan) = unresolved
+                    .iter()
+                    .map(|&i| &serialized[i])
+                    .find(|scan| scan.paths.iter().any(|path| path == description.display))
+                {
+                    return (scan.hive_enabled == Some(true)).then(|| scan.clone());
+                }
                 let mut matches = (0..serialized.len()).filter_map(|start| {
                     let mut candidates = serialized[start..]
                         .iter()
@@ -522,7 +574,8 @@ fn align_ipc_occurrence<'a>(
             }
         }
         next = serialized.next()?;
-        if next.hive_columns != first.hive_columns
+        if next.hive_enabled != first.hive_enabled
+            || next.hive_columns != first.hive_columns
             || next.row_index != first.row_index
             || next.include_file_paths != first.include_file_paths
         {

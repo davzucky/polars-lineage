@@ -128,6 +128,7 @@ fn normalize_node_ids(plan: &mut PlanGraph, offset: usize) {
         .map(|(id, mut node)| {
             match &mut node {
                 Scan { .. }
+                | UnresolvedIpcScan { .. }
                 | DataFrameScan { .. }
                 | PythonScan { .. }
                 | EmptySliceScan { .. }
@@ -559,7 +560,11 @@ impl<'py> Walker<'_, 'py> {
                         node.py(),
                         &scan_type,
                         &paths,
-                        &hive_columns,
+                        !hive_columns.is_empty()
+                            || (paths.len() > 1
+                                && opt_attr::<String>(&file_options, "missing_columns_policy")?
+                                    .as_deref()
+                                    == Some("insert")),
                     )?,
                     paths,
                     hive_columns,
