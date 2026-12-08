@@ -1,9 +1,13 @@
 //! Decode Polars' Python traversal API into the core's typed arenas.
 
 mod expr;
+mod join_validation;
+mod plan_json;
+mod preflight;
 mod scan;
+mod zero_slice;
 
-use self::scan::IpcScan;
+use self::{plan_json::PlanWriter, scan::IpcScan, zero_slice::ScanOrigin};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +38,13 @@ pub(crate) fn traverser<'py>(frame: &Object<'py>) -> PyResult<Object<'py>> {
         return Ok(frame.clone());
     }
 
+    frame
+        .py()
+        .import("polars_lineage._plan_shape")?
+        .call_method1("_visit", (frame,))
+}
+
+fn unoptimized_ldf<'py>(frame: &Object<'py>) -> PyResult<Object<'py>> {
     let flags = frame
         .py()
         .import("polars")?
@@ -42,8 +53,7 @@ pub(crate) fn traverser<'py>(frame: &Object<'py>) -> PyResult<Object<'py>> {
         .getattr("_pyoptflags")?;
     frame
         .getattr("_ldf")?
-        .call_method1("with_optimizations", (flags,))?
-        .call_method0("visit")
+        .call_method1("with_optimizations", (flags,))
 }
 
 pub(crate) fn graph<'py>(
@@ -52,43 +62,117 @@ pub(crate) fn graph<'py>(
     destination: Option<DatasetSpec>,
     explain_plan: Option<String>,
 ) -> PyResult<PlanGraph> {
-    let nt = traverser(frame)?;
+    let (nt, resolved, scan_id_offset) = if frame.hasattr("get_node")? {
+        (frame.clone(), None, 0)
+    } else {
+        let pair = frame
+            .py()
+            .import("polars_lineage._plan_shape")?
+            .call_method1("_visit_resolved", (frame,))?;
+        let (nt, resolved, scan_id_offset) = pair.extract()?;
+        (nt, Some(resolved), scan_id_offset)
+    };
     let root = nt.call_method0("get_node")?.extract()?;
     let mut walker = Walker {
         nt,
+        root,
         frame,
+        scan_id_offset,
+        resolved,
         explain_plan,
         nodes: BTreeMap::new(),
         exprs: BTreeMap::new(),
         next_synthetic_node: usize::MAX,
         explain_scope: None,
         source_tags: BTreeMap::new(),
-        ipc_scans: None,
+        ipc_scans: BTreeMap::new(),
+        join_validations: None,
+        row_encoding_orders: None,
     };
     let result = walker.walk(root, registry);
     let reset = walker.nt.call_method1("set_node", (root,));
     result?;
     reset?;
-    Ok(PlanGraph {
+    let mut plan = PlanGraph {
         root,
         nodes: walker.nodes,
         exprs: walker.exprs,
         source_tags: walker.source_tags,
         destination,
         job: None,
-    })
+    };
+    if scan_id_offset != 0 {
+        normalize_node_ids(&mut plan, scan_id_offset);
+    }
+    Ok(plan)
+}
+
+// The private schema pipe allocates an arena entry before the original root.
+// Remove that offset from both node IDs and edges before the core names sources.
+fn normalize_node_ids(plan: &mut PlanGraph, offset: usize) {
+    use PlanNode::*;
+
+    plan.root -= offset;
+    plan.nodes = std::mem::take(&mut plan.nodes)
+        .into_iter()
+        .map(|(id, mut node)| {
+            match &mut node {
+                Scan { .. }
+                | DataFrameScan { .. }
+                | PythonScan { .. }
+                | EmptySliceScan { .. }
+                | UnresolvedEmptyScan { .. } => {}
+                Join {
+                    input_left,
+                    input_right,
+                    ..
+                }
+                | MergeSorted {
+                    input_left,
+                    input_right,
+                    ..
+                } => {
+                    *input_left -= offset;
+                    *input_right -= offset;
+                }
+                Union { inputs, .. } | HConcat { inputs, .. } | Opaque { inputs, .. } => {
+                    for input in inputs {
+                        *input -= offset;
+                    }
+                }
+                Select { input, .. }
+                | HStack { input, .. }
+                | SimpleProjection { input, .. }
+                | Filter { input, .. }
+                | GroupBy { input, .. }
+                | Distinct { input, .. }
+                | Sort { input, .. }
+                | Slice { input, .. }
+                | Cache { input, .. }
+                | MapFunction { input, .. }
+                | Reduce { input, .. }
+                | Sink { input, .. } => *input -= offset,
+            }
+            (id - offset, node)
+        })
+        .collect();
 }
 
 struct Walker<'a, 'py> {
     nt: Object<'py>,
+    root: NodeId,
     frame: &'a Object<'py>,
+    resolved: Option<Object<'py>>,
+    scan_id_offset: usize,
     explain_plan: Option<String>,
     nodes: BTreeMap<NodeId, PlanNode>,
     exprs: BTreeMap<ExprId, ExprNode>,
     next_synthetic_node: NodeId,
     explain_scope: Option<(&'static str, usize)>,
     source_tags: BTreeMap<u128, SourceTag>,
-    ipc_scans: Option<BTreeMap<NodeId, IpcScan>>,
+    ipc_scans: BTreeMap<NodeId, IpcScan>,
+    join_validations: Option<BTreeMap<NodeId, JoinValidation>>,
+    row_encoding_orders: Option<expr::RowEncodingOrders>,
 }
 
 enum Visit<'py> {
@@ -105,6 +189,58 @@ struct PendingNode<'py> {
 }
 
 impl<'py> Walker<'_, 'py> {
+    fn serialize_plan(&self, method: &str, writer: &Bound<'_, PlanWriter>) -> PyResult<()> {
+        self.nt
+            .py()
+            .import("polars_lineage._plan_shape")?
+            .call_method1(
+                "_serialize_plan",
+                (self.frame.getattr("_ldf")?, method, writer),
+            )?;
+        Ok(())
+    }
+
+    fn occurrence_inputs(&self, node: &PyResult<Object<'py>>) -> PyResult<Vec<NodeId>> {
+        match node {
+            Ok(node) if matches!(kind(node)?.as_str(), "Join" | "MergeSorted") => {
+                Ok(vec![attr(node, "input_left")?, attr(node, "input_right")?])
+            }
+            _ => self.nt.call_method0("get_inputs")?.extract(),
+        }
+    }
+
+    fn visit_plan_occurrences(
+        &self,
+        root: NodeId,
+        mut visit: impl FnMut(NodeId, &PyResult<Object<'py>>, &[NodeId]) -> PyResult<bool>,
+    ) -> PyResult<bool> {
+        const MAX_PLAN_VISITS: usize = 100_000;
+
+        let mut pending = vec![(root, false)];
+        let mut visiting = BTreeSet::new();
+        let mut visits = 0;
+        while let Some((id, leaving)) = pending.pop() {
+            if leaving {
+                visiting.remove(&id);
+                continue;
+            }
+            visits += 1;
+            if visits > MAX_PLAN_VISITS || !visiting.insert(id) {
+                return Ok(false);
+            }
+            self.nt.call_method1("set_node", (id,))?;
+            let node = self.nt.call_method0("view_current_node");
+            let inputs = self.occurrence_inputs(&node)?;
+            if !visit(id, &node, &inputs)? {
+                return Ok(false);
+            }
+            // The DSL serializes each occurrence, including shared subplans in caches.
+            pending.push((id, true));
+            pending.extend(inputs.into_iter().rev().map(|input| (input, false)));
+        }
+        Ok(true)
+    }
+
     fn walk(&mut self, root: NodeId, registry: &Bound<'py, PyDict>) -> PyResult<()> {
         let mut stack = vec![Visit::Enter(root)];
         let mut visiting = BTreeSet::new();
@@ -189,6 +325,26 @@ impl<'py> Walker<'_, 'py> {
 
         // Opaque expressions can refer to the whole explain plan. Find all
         // tagged cache boundaries before matching expressions by position.
+        self.ipc_scans = self.read_ipc_scans(root, &postorder).unwrap_or_default();
+        let mut empty_scans = BTreeSet::new();
+        for pending in &postorder {
+            if let Ok(node) = &pending.node {
+                if kind(node)? == "DataFrameScan"
+                    && node
+                        .getattr("df")?
+                        .call_method0("height")?
+                        .extract::<usize>()?
+                        == 0
+                {
+                    empty_scans.insert(pending.id);
+                }
+            }
+        }
+        let scan_origins = if empty_scans.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.zero_slice_scans().unwrap_or_default()
+        };
         for PendingNode {
             id,
             schema,
@@ -200,8 +356,23 @@ impl<'py> Walker<'_, 'py> {
             self.explain_scope = explain_scope;
             self.nt.call_method1("set_node", (id,))?;
             let plan = match node {
+                Ok(_)
+                    if empty_scans.contains(&id)
+                        && scan_origins.get(&id) == Some(&ScanOrigin::Slice) =>
+                {
+                    PlanNode::EmptySliceScan {
+                        scan_id: id - self.scan_id_offset,
+                        schema,
+                    }
+                }
+                Ok(_) if empty_scans.contains(&id) && !scan_origins.contains_key(&id) => {
+                    PlanNode::UnresolvedEmptyScan {
+                        scan_id: id - self.scan_id_offset,
+                        schema,
+                    }
+                }
                 Ok(node) => self.plan_node(id, &node, schema, inputs)?,
-                Err(error) => self.opaque_node(root, id, &error, inputs, schema)?,
+                Err(error) => self.opaque_node(id, &error, inputs, schema)?,
             };
             self.nodes.insert(id, plan);
         }
@@ -272,7 +443,7 @@ impl<'py> Walker<'_, 'py> {
                         .collect::<PyResult<_>>()?;
                 }
                 PlanNode::DataFrameScan {
-                    scan_id: id,
+                    scan_id: id - self.scan_id_offset,
                     projection,
                     selection: self.optional_expr(node, "selection", &schema)?,
                     schema,
@@ -347,7 +518,7 @@ impl<'py> Walker<'_, 'py> {
                 schema,
             },
             "Filter" => self.filter(node, schema)?,
-            "Join" => self.join(node, schema)?,
+            "Join" => self.join(id, node, schema)?,
             "GroupBy" => self.group_by(node, schema)?,
             "Union" => PlanNode::Union {
                 inputs: attr(node, "inputs")?,
@@ -355,6 +526,7 @@ impl<'py> Walker<'_, 'py> {
             },
             "HConcat" => PlanNode::HConcat {
                 inputs: attr(node, "inputs")?,
+                strict: item(&node.getattr("options")?, 1)?,
                 schema,
             },
             "MergeSorted" => {
@@ -385,6 +557,7 @@ impl<'py> Walker<'_, 'py> {
                         let by = keys.into_iter().map(|key| self.column(key)).collect();
                         PlanNode::Sort {
                             input: merged,
+                            nulls_last: None,
                             by,
                             schema,
                         }
@@ -394,6 +567,7 @@ impl<'py> Walker<'_, 'py> {
             "Distinct" => PlanNode::Distinct {
                 input: attr(node, "input")?,
                 subset: item(&node.getattr("options")?, 1)?,
+                keep: Some(item(&node.getattr("options")?, 0)?),
                 schema,
             },
             "Sort" => {
@@ -404,6 +578,8 @@ impl<'py> Walker<'_, 'py> {
                 PlanNode::Sort {
                     input: attr(node, "input")?,
                     by: self.named_exprs(&by, &self.input_schema(&inputs))?,
+                    nulls_last: opt_attr::<(bool, Vec<bool>, Vec<bool>)>(node, "sort_options")?
+                        .and_then(|(_, flags, _)| flags.first().copied()),
                     schema,
                 }
             }
@@ -500,6 +676,7 @@ impl<'py> Walker<'_, 'py> {
             input_right,
             join_type: JoinKind::Cross,
             suffix,
+            maintain_order,
             predicate: None,
             ..
         } = &self.nodes[&input]
@@ -520,6 +697,8 @@ impl<'py> Walker<'_, 'py> {
                     input_left: *input_left,
                     input_right: *input_right,
                     join_type: JoinKind::Cross,
+                    validation: JoinValidation::default(),
+                    maintain_order: *maintain_order,
                     left_on: Vec::new(),
                     right_on: Vec::new(),
                     suffix: suffix.clone(),
@@ -536,7 +715,12 @@ impl<'py> Walker<'_, 'py> {
         })
     }
 
-    fn join(&mut self, node: &Object<'py>, schema: Vec<FieldSchema>) -> PyResult<PlanNode> {
+    fn join(
+        &mut self,
+        id: NodeId,
+        node: &Object<'py>,
+        schema: Vec<FieldSchema>,
+    ) -> PyResult<PlanNode> {
         let input_left = attr(node, "input_left")?;
         let input_right = attr(node, "input_right")?;
         let left_schema = self.input_schema(&[input_left]);
@@ -571,6 +755,18 @@ impl<'py> Walker<'_, 'py> {
             _ => JoinKind::Other(name),
         };
         let suffix: String = item(&options, 3)?;
+        let maintain_order = match item::<String>(&options, 5)?.as_str() {
+            "left" => JoinOrder::Left,
+            "right" => JoinOrder::Right,
+            "left_right" => JoinOrder::LeftRight,
+            "right_left" => JoinOrder::RightLeft,
+            _ => JoinOrder::None,
+        };
+        let validation = if matches!(join_type, JoinKind::Left | JoinKind::Right) {
+            self.join_validation(id)?
+        } else {
+            JoinValidation::default()
+        };
         let mut scope = left_schema.clone();
         for mut field in right_schema {
             if left_schema.iter().any(|left| left.name == field.name) {
@@ -585,6 +781,8 @@ impl<'py> Walker<'_, 'py> {
             left_on,
             right_on,
             join_type,
+            validation,
+            maintain_order,
             suffix,
             predicate: self.optional_expr(node, "predicate", &scope)?,
             coalesce: item(&options, 4)?,
@@ -597,8 +795,13 @@ impl<'py> Walker<'_, 'py> {
         let scope = self.input_schema(&[input]);
         let mut keys = self.named_exprs(&node.getattr("keys")?, &scope)?;
         let options = node.getattr("options")?;
-        for name in ["dynamic", "rolling"] {
+        let mut kind = GroupKind::Keys;
+        for (name, group_kind) in [
+            ("dynamic", GroupKind::Dynamic),
+            ("rolling", GroupKind::Rolling),
+        ] {
             if let Some(options) = opt_attr::<Object<'py>>(&options, name)? {
+                kind = group_kind;
                 let index: String = attr(&options, "index_column")?;
                 if !keys.iter().any(|key| key.output_name == index) {
                     let column = self.column(index.clone());
@@ -622,13 +825,15 @@ impl<'py> Walker<'_, 'py> {
         }
         Ok(PlanNode::GroupBy {
             input,
+            kind,
+            maintain_order: opt_attr(node, "maintain_order")?.unwrap_or_default(),
             keys,
             aggs: self.named_exprs(&node.getattr("aggs")?, &scope)?,
             schema,
         })
     }
 
-    fn map_function(&mut self, node: &Object<'py>, schema: Vec<FieldSchema>) -> PyResult<PlanNode> {
+    fn map_function(&self, node: &Object<'py>, schema: Vec<FieldSchema>) -> PyResult<PlanNode> {
         let input = attr(node, "input")?;
         let function = node.getattr("function")?;
         let name: String = item(&function, 0)?;
@@ -640,18 +845,22 @@ impl<'py> Walker<'_, 'py> {
                     .unwrap_or_else(|| "variable".into()),
                 value_name: item::<Option<String>>(&function, 4)?.unwrap_or_else(|| "value".into()),
             },
-            "explode" => MapFunctionKind::Explode {
-                columns: item(&function, 1)?,
-            },
-            "unnest" => {
-                let columns = item(&function, 1)?;
-                if function.len()? > 2 {
-                    if let Some(separator) = item::<Option<String>>(&function, 2)? {
-                        return Ok(self.unnest_with_separator(input, schema, columns, &separator));
-                    }
+            "explode" => {
+                let options = (item::<bool>(&function, 2)?, item::<bool>(&function, 3)?);
+                MapFunctionKind::Explode {
+                    columns: item(&function, 1)?,
+                    preserves_rows: options.0 && options.1,
+                    options: Some(options),
                 }
-                MapFunctionKind::Unnest { columns }
             }
+            "unnest" => MapFunctionKind::Unnest {
+                columns: item(&function, 1)?,
+                separator: if function.len()? > 2 {
+                    item(&function, 2)?
+                } else {
+                    None
+                },
+            },
             "rename" => MapFunctionKind::Rename {
                 existing: item(&function, 1)?,
                 new_names: item(&function, 2)?,
@@ -661,6 +870,7 @@ impl<'py> Walker<'_, 'py> {
                 offset: item::<Option<u32>>(&function, 2)?.unwrap_or_default(),
             },
             "rechunk" => MapFunctionKind::Rechunk,
+            "hint" | "hint_sorted" => MapFunctionKind::Hint,
             _ => MapFunctionKind::Other { name },
         };
         Ok(PlanNode::MapFunction {
@@ -668,32 +878,6 @@ impl<'py> Walker<'_, 'py> {
             function,
             schema,
         })
-    }
-
-    fn unnest_with_separator(
-        &mut self,
-        input: NodeId,
-        schema: Vec<FieldSchema>,
-        columns: Vec<String>,
-        separator: &str,
-    ) -> PlanNode {
-        let mut exprs = Vec::new();
-        for field in self.input_schema(&[input]) {
-            if columns.contains(&field.name) {
-                let column = self.column(field.name.clone());
-                for child in field.children {
-                    let name = format!("{}{separator}{}", field.name, child.name);
-                    exprs.push(self.struct_field(name, column.expr, child.name));
-                }
-            } else {
-                exprs.push(self.column(field.name));
-            }
-        }
-        PlanNode::Select {
-            input,
-            exprs,
-            schema,
-        }
     }
 }
 

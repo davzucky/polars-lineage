@@ -1,12 +1,13 @@
 import gc
 import json
+import sys
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, tzinfo
 from io import BytesIO
 from pathlib import Path
 from threading import Event
-from typing import NoReturn
+from typing import Any, NoReturn
 from uuid import UUID
 
 import polars as pl
@@ -15,6 +16,10 @@ import pytest
 from polars.io.plugins import register_io_source
 from polars.testing import assert_frame_equal
 from polars_lineage import _native, namespace
+
+_WINDOWS_FILENAME_SKIP = pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows forbids ?, \\, and control characters in filenames"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -71,6 +76,37 @@ def test_scans_and_lazy_sinks_resolve_datasets(tmp_path: Path) -> None:
     cloud = query.sink_parquet("s3://reports/daily/summary.parquet", lazy=True)
     assert cloud.lineage.extract()["outputs"][0]["namespace"] == "s3://reports"
     assert cloud.lineage.extract()["outputs"][0]["name"] == "daily/summary.parquet"
+
+
+@pytest.mark.parametrize("source", ["directory", "uri_glob", "uri_directory"])
+def test_ipc_expands_local_directories_and_file_uris(
+    source: str, tmp_path: Path, validate_event: Any
+) -> None:
+    directory = tmp_path / "ipc"
+    directory.mkdir()
+    paths = [directory / f"{name}.ipc" for name in ("a", "b")]
+    for path in paths:
+        pl.DataFrame({"k": [1]}).write_ipc(path)
+    scan_path = {
+        "directory": str(directory),
+        "uri_glob": directory.as_uri() + "/*.ipc",
+        "uri_directory": directory.as_uri() + "/",
+    }[source]
+    query = pl.scan_ipc(scan_path, include_file_paths="origin")
+    assert query.collect()["origin"].to_list() == [
+        str(path) if source == "directory" else path.as_uri() for path in paths
+    ]
+    event = query.lineage.extract()
+    validate_event(event)
+    facet = event["outputs"][0]["facets"]["columnLineage"]
+    assert {(dep["namespace"], dep["name"]) for dep in facet["fields"]["k"]["inputFields"]} == {
+        ("file", str(path)) for path in paths
+    }
+    assert {
+        (dep["namespace"], dep["name"], dep["field"])
+        for dep in facet["fields"]["origin"]["inputFields"]
+    } == {("file", str(path), "*") for path in paths}
+    assert json.loads(query.lineage.to_json())["fields"]["origin"]["confidence"] == "exact"
 
 
 def test_tagged_sources_survive_joins_concat_and_sql() -> None:
@@ -168,7 +204,9 @@ def test_named_exports_and_event_options() -> None:
 def test_output_overrides_on_uri_destination(
     options: dict[str, str], expected: tuple[str, str]
 ) -> None:
-    lf = pl.LazyFrame({"a": [1]}).lineage.set_destination(name="orig", uri="s3://bucket/old.parquet")
+    lf = pl.LazyFrame({"a": [1]}).lineage.set_destination(
+        name="orig", uri="s3://bucket/old.parquet"
+    )
     (output,) = lf.lineage.extract(**options)["outputs"]
     assert (output["namespace"], output["name"]) == expected
     assert json.loads(lf.lineage.to_json(**options))["job"] == {
@@ -383,3 +421,258 @@ def test_partitioned_sink_uses_written_schema(
     if include_key:
         assert schema[-1]["type"] == "Int64"
         assert {field for _, field in _dependencies(sink, "partition")} == {"key"}
+
+
+@_WINDOWS_FILENAME_SKIP
+@pytest.mark.parametrize("file_format", ["ipc", "parquet"])
+def test_file_uri_glob_preserves_literal_path_delimiters(
+    file_format: str, tmp_path: Path, validate_event: Any
+) -> None:
+    paths = [tmp_path / f"{name}.{file_format}" for name in ("a#1", "a#2", "a%233", "a?4")]
+    scan = getattr(pl, f"scan_{file_format}")
+    for i, path in enumerate(paths):
+        getattr(pl.DataFrame({"value": [i]}), f"write_{file_format}")(path)
+    query = scan(tmp_path.as_uri() + f"/*.{file_format}", include_file_paths="origin")
+    assert query.collect()["value"].to_list() == list(range(len(paths)))
+    validate_event(query.lineage.extract())
+    assert _dependencies(query, "value") == {(str(path), "value") for path in paths}
+    assert _dependencies(query, "origin") == {(str(path), "*") for path in paths}
+    assert _dependencies(scan(paths[0]), "value") == {(str(paths[0]), "value")}
+    for path in paths:
+        assert _dependencies(scan(path.as_uri()), "value") == {(str(path), "value")}
+
+
+@pytest.mark.parametrize("cache_right", [False, True])
+def test_ipc_union_tracks_file_origins_through_cache(
+    cache_right: bool, tmp_path: Path, validate_event: Any
+) -> None:
+    paths = [tmp_path / f"{i}.ipc" for i in (1, 2)]
+    for path in paths:
+        pl.DataFrame({"value": [1]}).write_ipc(path)
+    left, right = [pl.scan_ipc(path, include_file_paths="origin") for path in paths]
+    query = pl.concat([left.cache(), right.cache() if cache_right else right])
+    assert query.collect()["origin"].to_list() == [str(path) for path in paths]
+    validate_event(query.lineage.extract())
+    assert _dependencies(query, "origin") == {(str(path), "*") for path in paths}
+    assert json.loads(query.lineage.to_json())["fields"]["origin"]["confidence"] == "exact"
+    assert _dependencies(pl.concat([left.cache(), left]), "origin") == set()
+
+
+def test_explicit_file_source_uri_strips_query_and_fragment() -> None:
+    query = pl.LazyFrame({"x": [1]}).lineage.add_source(
+        name="s", uri="file:///data/input.parquet?token=demo#v1"
+    )
+    assert _dependencies(query, "x") == {("/data/input.parquet", "x")}
+
+
+@_WINDOWS_FILENAME_SKIP
+@pytest.mark.parametrize("file_format", ["ipc", "parquet"])
+def test_file_uri_glob_preserves_posix_backslashes(
+    tmp_path: Path, file_format: str, validate_event: Any
+) -> None:
+    path = tmp_path / f"a\\b.{file_format}"
+    getattr(pl.DataFrame({"value": [1]}), f"write_{file_format}")(path)
+    scan = getattr(pl, f"scan_{file_format}")
+    query = scan(tmp_path.as_uri() + f"/*.{file_format}")
+    assert query.collect().item() == 1
+    validate_event(query.lineage.extract())
+    assert _dependencies(query, "value") == {(str(path), "value")}
+
+
+@pytest.mark.parametrize("same_file", [False, True])
+def test_union_compares_emitted_origin_strings(
+    tmp_path: Path, same_file: bool, validate_event: Any
+) -> None:
+    a, b = tmp_path / "a.ipc", tmp_path / "b.ipc"
+    for path in (a, b):
+        pl.DataFrame({"value": [1]}).write_ipc(path)
+    left = pl.scan_ipc(a, include_file_paths="origin").cache()
+    right = pl.scan_ipc(a.as_uri() if same_file else b, include_file_paths="origin")
+    upper = pl.col("origin").str.to_uppercase()
+    expected = [str(a), a.as_uri() if same_file else str(b)]
+    for query, origins in (
+        (pl.concat([left.select(upper), right.select(upper)]), [path.upper() for path in expected]),
+        (pl.concat([left, right]), expected),
+    ):
+        assert query.collect()["origin"].to_list() == origins
+        validate_event(query.lineage.extract())
+        assert _dependencies(query, "origin") == {(str(a), "*"), (str(a if same_file else b), "*")}
+
+
+@pytest.mark.parametrize(
+    "delimiter",
+    [
+        "#",
+        *(
+            pytest.param(char, marks=_WINDOWS_FILENAME_SKIP)
+            for char in ("?", "\\", "\t", "\n", "\r")
+        ),
+    ],
+)
+@pytest.mark.parametrize("glob", [False, True])
+def test_ipc_file_uri_decodes_scan_path_and_preserves_delimiter(
+    delimiter: str, glob: bool, tmp_path: Path, validate_event: Any
+) -> None:
+    path = tmp_path / f"a b{delimiter}c.ipc"
+    pl.DataFrame({"x": [1]}).write_ipc(path)
+    query = pl.scan_ipc(f"{tmp_path.as_uri()}/a%20b{delimiter}c.ipc", glob=glob)
+    assert query.collect().item() == 1
+    validate_event(query.lineage.extract())
+    assert _dependencies(query, "x") == {(str(path), "x")}
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "report#final",
+        pytest.param("report?final", marks=_WINDOWS_FILENAME_SKIP),
+        "report%20final#v1",
+    ],
+)
+def test_lazy_file_uri_sink_uses_written_filename(
+    filename: str, tmp_path: Path, validate_event: Any
+) -> None:
+    query = pl.LazyFrame({"x": [1]}).sink_parquet(f"{tmp_path.as_uri()}/{filename}", lazy=True)
+    query.collect()
+    assert (tmp_path / filename).is_file()
+    event = query.lineage.extract()
+    validate_event(event)
+    assert (event["outputs"][0]["namespace"], event["outputs"][0]["name"]) == (
+        "file",
+        str(tmp_path / filename),
+    )
+
+
+def test_explicit_source_file_uri_ignores_query_and_fragment(validate_event: Any) -> None:
+    query = pl.LazyFrame({"x": [1]}).lineage.add_source(
+        name="s", uri="file:///data/input.parquet?token=demo#v1"
+    )
+    validate_event(query.lineage.extract())
+    assert _dependencies(query, "x") == {("/data/input.parquet", "x")}
+
+
+@pytest.mark.parametrize("transform", ["slice", "concat"])
+def test_ipc_union_tracks_origins_transformed_with_literals(
+    transform: str, tmp_path: Path, validate_event: Any
+) -> None:
+    paths = [tmp_path / name for name in ("a.ipc", "b.ipc")]
+    for path in paths:
+        pl.DataFrame({"x": [1]}).write_ipc(path)
+    origin = pl.col("origin")
+    expr = origin.str.slice(-5) if transform == "slice" else origin + "_sfx"
+    query = pl.concat(
+        [pl.scan_ipc(path, include_file_paths="origin").select(expr).cache() for path in paths]
+    )
+    expected = [path.name if transform == "slice" else f"{path}_sfx" for path in paths]
+    assert query.collect()["origin"].to_list() == expected
+    validate_event(query.lineage.extract())
+    assert _dependencies(query, "origin") == {(str(path), "*") for path in paths}
+
+
+@pytest.mark.parametrize("same_file", [False, True])
+def test_expression_combines_single_file_origins(
+    same_file: bool, tmp_path: Path, validate_event: Any
+) -> None:
+    a, b = tmp_path / "a.ipc", tmp_path / "b.ipc"
+    for path in (a, b):
+        pl.DataFrame({"x": [1]}).write_ipc(path)
+    right = a if same_file else b
+    query = pl.concat(
+        [
+            pl.scan_ipc(a, include_file_paths="a").select("a"),
+            pl.scan_ipc(right, include_file_paths="b").select("b"),
+        ],
+        how="horizontal",
+    ).select(origin=pl.col("a") + pl.col("b"))
+    assert query.collect().item() == f"{a}{right}"
+    validate_event(query.lineage.extract())
+    assert _dependencies(query, "origin") == (
+        set() if same_file else {(str(a), "*"), (str(b), "*")}
+    )
+
+
+@pytest.mark.parametrize("names", ["abc", "abcd"])
+def test_nested_concat_keeps_all_file_origins(
+    names: str, tmp_path: Path, validate_event: Any
+) -> None:
+    paths = [tmp_path / f"{name}.ipc" for name in names]
+    for path in paths:
+        pl.DataFrame({"x": [1]}).write_ipc(path)
+    branches = [
+        pl.scan_ipc(path, include_file_paths=name).select(name)
+        for name, path in zip(names, paths, strict=True)
+    ]
+    origin = pl.col(names[0])
+    for name in names[1:]:
+        origin = origin + pl.col(name)
+    query = pl.concat(branches, how="horizontal").select(origin=origin)
+    assert query.collect().item() == "".join(map(str, paths))
+    validate_event(query.lineage.extract())
+    assert _dependencies(query, "origin") == {(str(path), "*") for path in paths}
+
+
+@pytest.mark.parametrize("same_file", [False, True])
+def test_ipc_union_resolves_origin_per_struct_member(
+    tmp_path: Path, same_file: bool, validate_event: Any
+) -> None:
+    a, b = tmp_path / "a.ipc", tmp_path / "b.ipc"
+    for path in (a, b):
+        pl.DataFrame({"x": [1]}).write_ipc(path)
+    members = pl.struct("origin", "x", pl.lit(2).alias("two")).alias("s")
+    paths = [a, a if same_file else b]
+    query = pl.concat(
+        [pl.scan_ipc(path, include_file_paths="origin").select(members).cache() for path in paths]
+    )
+    assert _dependencies(query, "s") == {(str(path), "x") for path in paths} | (
+        set() if same_file else {(str(path), "*") for path in paths}
+    )
+    query = query.unnest("s")
+    assert query.collect().rows() == [(str(path), 1, 2) for path in paths]
+    validate_event(query.lineage.extract())
+    assert _dependencies(query, "two") == set()
+    assert _dependencies(query, "x") == {(str(path), "x") for path in paths}
+    assert _dependencies(query, "origin") == (
+        set() if same_file else {(str(path), "*") for path in paths}
+    )
+
+
+@pytest.mark.parametrize("operation", ["json_encode", "hash", "cast"])
+def test_ipc_union_keeps_file_origins_after_struct_consumption(
+    operation: str, tmp_path: Path, validate_event: Any
+) -> None:
+    paths = [tmp_path / "a.ipc", tmp_path / "b.ipc"]
+    for path in paths:
+        pl.DataFrame({"x": [1]}).write_ipc(path)
+    struct = pl.struct("origin")
+    value = {
+        "json_encode": struct.struct.json_encode(),
+        "hash": struct.hash(),
+        "cast": struct.cast(pl.String),
+    }[operation]
+    query = pl.concat(
+        [
+            pl.scan_ipc(path, include_file_paths="origin").select(value.alias("value")).cache()
+            for path in paths
+        ]
+    )
+    assert query.collect()["value"].n_unique() == 2
+    validate_event(query.lineage.extract())
+    assert _dependencies(query, "value") == {(str(path), "*") for path in paths}
+
+
+@pytest.mark.parametrize(
+    "filename", ["a b.ipc", pytest.param("report|", marks=_WINDOWS_FILENAME_SKIP)]
+)
+def test_ipc_and_explicit_file_uri_have_the_same_identity(
+    filename: str, tmp_path: Path, validate_event: Any
+) -> None:
+    path = tmp_path / filename
+    data = pl.DataFrame({"x": [1]})
+    data.write_ipc(path)
+    for frame in (
+        data.lazy().lineage.add_source(name="local", uri=str(path)),
+        data.lazy().lineage.add_source(name="local", uri=path.as_uri()),
+        pl.scan_ipc(path.as_uri(), glob=False),
+    ):
+        validate_event(frame.lineage.extract())
+        assert _dependencies(frame, "x") == {(str(path), "x")}

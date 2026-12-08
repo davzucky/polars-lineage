@@ -54,7 +54,7 @@ pub struct JobSpec {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NamedExpr {
     pub output_name: String,
     pub expr: ExprId,
@@ -74,6 +74,32 @@ pub enum JoinKind {
     Other(String),
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JoinValidation {
+    #[default]
+    ManyToMany,
+    ManyToOne,
+    OneToMany,
+    OneToOne,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JoinOrder {
+    #[default]
+    None,
+    Left,
+    Right,
+    LeftRight,
+    RightLeft,
+}
+
+impl JoinOrder {
+    fn is_default(&self) -> bool {
+        *self == Self::None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MapFunctionKind {
     Unpivot {
@@ -84,9 +110,16 @@ pub enum MapFunctionKind {
     },
     Explode {
         columns: Vec<String>,
+        #[serde(default)]
+        preserves_rows: bool,
+        // (empty_as_null, keep_nulls), if exposed by the traverser.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<(bool, bool)>,
     },
     Unnest {
         columns: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        separator: Option<String>,
     },
     Rename {
         existing: Vec<String>,
@@ -97,14 +130,24 @@ pub enum MapFunctionKind {
         offset: u32,
     },
     Rechunk,
+    Hint,
     Other {
         name: String,
     },
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupKind {
+    #[default]
+    Keys,
+    Rolling,
+    Dynamic,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlanNode {
     Scan {
+        /// Physical scan paths as emitted by the reader, including literal file names.
         paths: Vec<String>,
         scan_type: String,
         schema: Vec<FieldSchema>,
@@ -112,6 +155,16 @@ pub enum PlanNode {
         row_index: Option<String>,
         #[serde(default)]
         include_file_paths: Option<String>,
+    },
+    /// A literal zero slice lowered to a scan by Polars before traversal.
+    EmptySliceScan {
+        scan_id: usize,
+        schema: Vec<FieldSchema>,
+    },
+    /// An empty scan whose origin could not be matched against the DSL.
+    UnresolvedEmptyScan {
+        scan_id: usize,
+        schema: Vec<FieldSchema>,
     },
     DataFrameScan {
         scan_id: usize,
@@ -152,6 +205,10 @@ pub enum PlanNode {
         /// For as-of joins, put the primary key before any "by" keys.
         right_on: Vec<NamedExpr>,
         join_type: JoinKind,
+        #[serde(default)]
+        validation: JoinValidation,
+        #[serde(default, skip_serializing_if = "JoinOrder::is_default")]
+        maintain_order: JoinOrder,
         suffix: String,
         predicate: Option<NamedExpr>,
         coalesce: Option<bool>,
@@ -159,6 +216,10 @@ pub enum PlanNode {
     },
     GroupBy {
         input: NodeId,
+        #[serde(default)]
+        kind: GroupKind,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        maintain_order: bool,
         /// Include the index and any boundary expressions materialized by
         /// dynamic and rolling groups, even when Polars omits them from its keys.
         keys: Vec<NamedExpr>,
@@ -171,6 +232,8 @@ pub enum PlanNode {
     },
     HConcat {
         inputs: Vec<NodeId>,
+        #[serde(default)]
+        strict: bool,
         schema: Vec<FieldSchema>,
     },
     MergeSorted {
@@ -181,12 +244,16 @@ pub enum PlanNode {
     },
     Distinct {
         input: NodeId,
+        #[serde(default)]
+        keep: Option<String>,
         subset: Option<Vec<String>>,
         schema: Vec<FieldSchema>,
     },
     Sort {
         input: NodeId,
         by: Vec<NamedExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nulls_last: Option<bool>,
         schema: Vec<FieldSchema>,
     },
     Slice {
@@ -229,6 +296,8 @@ impl PlanNode {
         match self {
             Self::Scan { schema, .. }
             | Self::DataFrameScan { schema, .. }
+            | Self::EmptySliceScan { schema, .. }
+            | Self::UnresolvedEmptyScan { schema, .. }
             | Self::PythonScan { schema, .. }
             | Self::Select { schema, .. }
             | Self::HStack { schema, .. }
@@ -251,12 +320,47 @@ impl PlanNode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum FunctionHeight {
+    Elementwise,
+    Preserving,
+    Generating,
+    Changing,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct StableSortOptions {
+    pub descending: Vec<bool>,
+    pub nulls_last: Vec<bool>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WindowOrderOptions {
+    pub descending: bool,
+    pub nulls_last: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ExprNode {
     Column(String),
+    Element,
+    ListAgg {
+        input: ExprId,
+        function: ExprId,
+    },
+    #[serde(deserialize_with = "deserialize_literal")]
     Literal {
         value: String,
         dtype: String,
+        #[serde(default)]
+        is_series: bool,
+        // Length of a Series or of the elements in a scalar list literal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known_len: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        non_null: Option<bool>,
     },
     Alias {
         expr: ExprId,
@@ -269,11 +373,21 @@ pub enum ExprNode {
     },
     Cast {
         expr: ExprId,
+        /// Resolved input dtype when needed for cast validity or container layout.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_dtype: Option<String>,
         dtype: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<u8>,
     },
     Agg {
         name: String,
         args: Vec<ExprId>,
+    },
+    MinMaxBy {
+        name: String,
+        expr: ExprId,
+        by: ExprId,
     },
     Ternary {
         predicate: ExprId,
@@ -284,10 +398,32 @@ pub enum ExprNode {
         function: ExprId,
         partition_by: Vec<ExprId>,
         order_by: Vec<ExprId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order_options: Option<WindowOrderOptions>,
+        // Both mapping flags are set when recovery cannot disambiguate the display.
+        #[serde(default)]
+        explode_mapping: bool,
+        #[serde(default)]
+        join_mapping: bool,
+        #[serde(default)]
+        rolling: bool,
     },
     Function {
         name: String,
         args: Vec<ExprId>,
+        #[serde(default)]
+        height: FunctionHeight,
+        // Elementwise functions need a complete option signature to share sort keys.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<String>,
+    },
+    ConcatList {
+        args: Vec<ExprId>,
+        length_args: Vec<ExprId>,
+    },
+    ConcatArray {
+        args: Vec<ExprId>,
+        array_args: Vec<ExprId>,
     },
     Struct {
         fields: Vec<NamedExpr>,
@@ -298,9 +434,20 @@ pub enum ExprNode {
     },
     Sort {
         expr: ExprId,
+        #[serde(default, skip_serializing_if = "is_false")]
+        descending: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nulls_last: Option<bool>,
     },
     SortBy {
         expr: ExprId,
+        by: Vec<ExprId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stable: Option<StableSortOptions>,
+    },
+    TopKBy {
+        expr: ExprId,
+        k: ExprId,
         by: Vec<ExprId>,
     },
     Filter {
@@ -310,6 +457,8 @@ pub enum ExprNode {
     Gather {
         expr: ExprId,
         idx: ExprId,
+        #[serde(default)]
+        scalar: bool,
     },
     Slice {
         input: ExprId,
@@ -318,10 +467,123 @@ pub enum ExprNode {
     },
     Explode {
         expr: ExprId,
+        #[serde(default)]
+        preserves_rows: bool,
+        // (empty_as_null, keep_nulls), if exposed by the traverser.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<(bool, bool)>,
     },
     Len,
+    Inferred {
+        expr: ExprId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        null_inputs: Option<Vec<String>>,
+    },
     Opaque {
         description: String,
         referenced_columns: Vec<String>,
     },
+}
+
+impl ExprNode {
+    /// Whether this node can be replayed on a single list element when every
+    /// operand also satisfies this check. Series literals depend on position.
+    pub fn is_scalar_element_operation(&self) -> bool {
+        match self {
+            Self::Element
+            | Self::Literal {
+                is_series: false, ..
+            }
+            | Self::Cast { .. }
+            | Self::BinaryExpr { .. }
+            | Self::Struct { .. }
+            | Self::Alias { .. } => true,
+            Self::Function {
+                name,
+                height: FunctionHeight::Elementwise,
+                ..
+            } => matches!(
+                name.as_str(),
+                "BooleanFunction.IsNull"
+                    | "ListFunction.Length"
+                    | "ListEvalBroadcast"
+                    | "fill_null"
+                    | "abs"
+                    | "negate"
+                    | "StringFunction.Uppercase"
+                    | "StringFunction.Lowercase"
+                    | "StringFunction.Contains"
+                    | "StringFunction.ToInteger"
+            ),
+            _ => false,
+        }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+type LiteralFields = (String, String, bool, Option<usize>, Option<bool>);
+
+fn deserialize_literal<'de, D>(deserializer: D) -> Result<LiteralFields, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Literal {
+        value: String,
+        dtype: String,
+        #[serde(default)]
+        is_series: bool,
+        known_len: Option<usize>,
+        non_null: Option<bool>,
+    }
+
+    let literal = Literal::deserialize(deserializer)?;
+    let non_null = literal.non_null.or_else(|| {
+        if literal.is_series {
+            return None;
+        }
+        let value = literal.value.as_str();
+        let null = matches!(value, "null" | "None");
+        // The old serializer used display strings for scalars and opaque objects.
+        match literal.dtype.as_str() {
+            "Null" => Some(false),
+            "Boolean" => match value {
+                "True" | "true" | "False" | "false" => Some(true),
+                _ if null => Some(false),
+                _ => None,
+            },
+            "Int8" | "Int16" | "Int32" | "Int64" | "Int128" => {
+                if null {
+                    Some(false)
+                } else {
+                    value.parse::<i128>().ok().map(|_| true)
+                }
+            }
+            "UInt8" | "UInt16" | "UInt32" | "UInt64" | "UInt128" => {
+                if null {
+                    Some(false)
+                } else {
+                    value.parse::<u128>().ok().map(|_| true)
+                }
+            }
+            "Float16" | "Float32" | "Float64" => {
+                if null {
+                    Some(false)
+                } else {
+                    value.parse::<f64>().ok().map(|_| true)
+                }
+            }
+            _ => None,
+        }
+    });
+    Ok((
+        literal.value,
+        literal.dtype,
+        literal.is_series,
+        literal.known_len,
+        non_null,
+    ))
 }

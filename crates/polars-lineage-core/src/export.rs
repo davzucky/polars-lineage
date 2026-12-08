@@ -17,9 +17,6 @@ pub fn to_json(result: &LineageResult) -> String {
         .chain(std::iter::once(&mut result.dataset_lineage))
     {
         deps.sort();
-        for dep in deps {
-            dep.transformations.sort();
-        }
     }
     serde_json::to_string_pretty(&result).expect("lineage uses serializable types")
 }
@@ -107,21 +104,19 @@ fn dataset_label(id: &DatasetId) -> String {
 }
 
 fn dependency_cells(dep: &InputFieldDep) -> (String, String, String) {
-    let mut steps: Vec<_> = dep.transformations.iter().collect();
-    steps.sort();
-    let steps = steps
-        .into_iter()
+    let steps = dep
+        .transformations
+        .iter()
         .map(|step| {
             let kind = match step.r#type {
                 TransformationType::Direct => "DIRECT",
                 TransformationType::Indirect => "INDIRECT",
             };
             let masking = if step.masking { " (masked)" } else { "" };
-            format!(
-                "{kind} / {} ({}){masking}",
-                subtype_name(&step.subtype),
-                step.description
-            )
+            let subtype = step.subtype.as_ref().map_or_else(String::new, |subtype| {
+                format!(" / {}", subtype_name(subtype))
+            });
+            format!("{kind}{subtype} ({}){masking}", step.description)
         })
         .collect::<Vec<_>>()
         .join(", ");

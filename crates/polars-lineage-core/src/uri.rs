@@ -1,5 +1,6 @@
 //! Dataset naming conventions from <https://openlineage.io/docs/spec/naming/>.
 
+use percent_encoding::percent_decode_str;
 use url::Url;
 
 use crate::model::DatasetId;
@@ -42,6 +43,26 @@ pub fn parse_dataset_uri(
     }
 }
 
+pub(crate) fn parse_polars_path(path: &str, fallback_name: &str) -> DatasetId {
+    if let Some((scheme, rest)) = path.split_once("://") {
+        if scheme.eq_ignore_ascii_case("file") {
+            // Expanded scan paths and sink targets carry literal filesystem characters.
+            let escaped = rest
+                .replace('%', "%25")
+                .replace('#', "%23")
+                .replace('?', "%3F")
+                .replace(' ', "%20")
+                .replace('\n', "%0A")
+                .replace('\r', "%0D")
+                .replace('\t', "%09");
+            #[cfg(not(windows))]
+            let escaped = escaped.replace('\\', "%5C");
+            return parse_dataset_uri(Some(&format!("{scheme}://{escaped}")), fallback_name, None);
+        }
+    }
+    parse_dataset_uri(Some(path), fallback_name, None)
+}
+
 fn is_scheme(scheme: &str) -> bool {
     let mut bytes = scheme.bytes();
     bytes
@@ -67,14 +88,10 @@ fn from_url(url: &Url, raw: &str) -> (String, String) {
     };
     let dotted_path = || url.path().trim_matches('/').replace('/', ".");
     match scheme {
-        "file" if host.is_empty() => {
-            let path = url
-                .to_file_path()
-                .ok()
-                .and_then(|path| path.into_os_string().into_string().ok())
-                .unwrap_or_else(|| url.path().to_owned());
-            ("file".into(), path)
-        }
+        "file" if host.is_empty() => (
+            "file".into(),
+            decode_file_path(url.path()).unwrap_or_else(|| url.path().to_owned()),
+        ),
         "s3" | "gs" => (namespace, object_key()),
         "http" | "https" => (namespace, url.path().trim_start_matches('/').to_owned()),
         "abfs" | "abfss" if !url.username().is_empty() => (
@@ -102,4 +119,24 @@ fn from_url(url: &Url, raw: &str) -> (String, String) {
         }
         _ => (namespace, url.path().to_owned()),
     }
+}
+
+// Local scan URIs can contain literal query and fragment delimiters. Callers
+// pass the path component under their own URI syntax, then share this decoding.
+pub fn decode_file_path(path: &str) -> Option<String> {
+    let path = percent_decode_str(path).decode_utf8().ok()?;
+    if path.contains('\0') {
+        return None;
+    }
+    #[cfg(windows)]
+    if matches!(path.as_bytes(), [b'/', drive, b':', rest @ ..]
+        if drive.is_ascii_alphabetic() && (rest.is_empty() || rest.starts_with(b"/")))
+    {
+        return Some(if path.len() == 3 {
+            format!("{}\\", &path[1..])
+        } else {
+            path[1..].replace('/', "\\")
+        });
+    }
+    Some(path.into_owned())
 }

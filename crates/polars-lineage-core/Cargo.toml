@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 chrono = { workspace = true, features = ["now"] }
+percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 thiserror = "2"
