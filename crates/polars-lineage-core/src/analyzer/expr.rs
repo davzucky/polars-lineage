@@ -2779,7 +2779,13 @@ impl<'a> Expressions<'a> {
         }
         let mut scopes = Vec::new();
         for operand in operands {
-            if !include_aggregates && self.is_frame_constant_scalar(operand)? {
+            if !include_aggregates
+                && (self.is_frame_constant_scalar(operand)?
+                    || self
+                        .memo
+                        .get(&(operand, self.nonempty_group))
+                        .is_some_and(|v| v.outer_all_null))
+            {
                 continue;
             }
             scopes.extend(if include_aggregates {
@@ -3169,26 +3175,51 @@ impl<'a> Expressions<'a> {
         source: Option<&str>,
         strict: bool,
     ) -> Provenance {
-        if target == "Null" {
+        if target == "Null" || source == Some("Null") {
             return Provenance::all_null();
         }
         let description = format!("cast to {target}");
+        let members = self.cast_struct_members(id, target, &value, source, strict);
         let preserves = strict
             || (value.zero_or_one.is_some() && zero_or_one_dtype(target))
             || source.is_some_and(|from| cast_preserves_outer_nulls(from, target))
-            || (target.starts_with("Struct({") && value.members.is_some());
+            || members.is_some();
         let padding = value.padding_is_only_null_source();
         let mask = value.mask_identity.clone();
         let non_null = value.outer_non_null;
         let all_null = value.outer_all_null;
         let nulls = value.outer_nulls.clone();
-        let members = self
-            .cast_struct_members(id, target, &value, source, strict)
-            .map(|fields| (fields, value.outer_null_sources()));
+        let members = members.map(|fields| {
+            let validity = value
+                .outer_null_sources()
+                .direct(Transformation, &description, false);
+            (fields, validity)
+        });
         let positional = preserves.then(|| value.take_positional_nulls()).flatten();
         let mut cast = if let Some((fields, validity)) = members {
             value.rebuild_cast_struct(fields, validity)
+        } else if let Some((element, (from, to))) = value
+            .element
+            .clone()
+            .zip(
+                source
+                    .and_then(container_inner)
+                    .zip(container_inner(target)),
+            )
+            .filter(|_| preserves)
+        {
+            let element = self.cast_value(None, to, (*element).clone(), Some(from), strict);
+            let mut shape = value.outer_null_sources();
+            if let Some(len) = &value.list_length {
+                shape = shape.with_control(len);
+            }
+            let flat = element
+                .output_value()
+                .with_control(&shape)
+                .transform_struct(&description);
+            value.replace_container_value(flat, element)
         } else if is_list_dtype(target) {
+            value.element = None;
             value.transform_struct(&description)
         } else {
             value
@@ -3226,7 +3257,7 @@ impl<'a> Expressions<'a> {
         source_dtype: Option<&str>,
         strict: bool,
     ) -> Option<Columns> {
-        let targets = display_struct_fields(target)?;
+        let mut targets = display_struct_fields(target)?;
         let known = source.members.as_ref();
         let inputs = id.and_then(|id| match self.unaliased(id).ok()? {
             ExprNode::Struct { fields } => Some(
@@ -3241,7 +3272,19 @@ impl<'a> Expressions<'a> {
             .and_then(display_struct_fields)
             .and_then(|fields| fields.collect::<Option<BTreeMap<_, _>>>());
         if known.is_none() && source_fields.is_none() {
-            return None;
+            // Polars wraps a scalar in the single target field. In a LazyFrame
+            // a null scalar can also produce an outer null struct.
+            let dtype = source_dtype?;
+            if dtype.starts_with("Struct") || is_list_dtype(dtype) || dtype.is_empty() {
+                return None;
+            }
+            let (name, target) = targets.next()??;
+            return targets.next().is_none().then(|| {
+                Columns::from([(
+                    name,
+                    self.cast_value(id, target, source.clone(), Some(dtype), strict),
+                )])
+            });
         }
         let mut members = Columns::new();
         for field in targets {
@@ -4892,6 +4935,28 @@ impl<'a> Expressions<'a> {
                     "ListFunction.Concat"
                 })
                 .with_list_length(Some(length));
+                let elements = args
+                    .iter()
+                    .map(|arg| {
+                        let item = self.get(*arg);
+                        if length_args.contains(arg) {
+                            item.element.as_deref().cloned()
+                        } else {
+                            Some(item)
+                        }
+                    })
+                    .collect::<Option<Vec<_>>>();
+                if let Some(items) = elements.filter(|items| {
+                    items
+                        .iter()
+                        .all(|v| v.members.is_some() || v.element.is_some())
+                }) {
+                    value.element = Some(Rc::new(if items.len() == 1 {
+                        items[0].clone()
+                    } else {
+                        Provenance::merge_choices(items)
+                    }));
+                }
                 value.renew_list_order();
                 // A scalar contributes one element even when it is null.
                 value.fixed_list_len = args.iter().try_fold(0usize, |width, arg| {
@@ -4929,6 +4994,16 @@ impl<'a> Expressions<'a> {
                     let mut value = self.get(source).transform_struct(name);
                     self.preserve_mask(source, &mut value);
                     value
+                }
+                (name, [list, rest @ ..])
+                    if matches!(list_operation(name), Some("Get" | "First" | "Last"))
+                        && self.get(*list).element.is_some() =>
+                {
+                    let container = self.get(*list);
+                    let mut element = container.selected_element();
+                    element = element.with_control(&self.many(rest));
+                    element.outer_non_null = false;
+                    element.project_value(name)
                 }
                 ("ListFunction.SetOperation", [left, right]) => {
                     let left = self.get(*left);
@@ -5185,8 +5260,9 @@ impl<'a> Expressions<'a> {
                         && (self.get(*expr).has_null_padding()
                             || self.get(*expr).outer_non_null) =>
                 {
-                    let mut value = self.get(*expr).into_list_value().expose_zero_padding();
-                    let non_null = value.outer_non_null;
+                    let source = self.get(*expr);
+                    let non_null = source.outer_non_null;
+                    let mut value = source.into_list_value().expose_zero_padding();
                     let amount = self.integer_literal(*amount)?.unwrap_or_default();
                     if amount != 0 {
                         // Moving padding toward its own end always discards
@@ -5383,7 +5459,7 @@ impl<'a> Expressions<'a> {
                 }
                 let mut members = Columns::new();
                 for field in fields {
-                    let mut value = self.get(field.expr).transform_struct("as_struct");
+                    let mut value = self.get(field.expr).project_value("as_struct");
                     value.is_frame_constant_scalar = matches!(
                         self.unaliased(field.expr)?,
                         ExprNode::Literal {
@@ -6519,7 +6595,12 @@ impl<'a> Expressions<'a> {
                 }
             }
             ExprNode::Explode { expr, options, .. } => {
-                let value = self.get(*expr).explode();
+                let container = self.get(*expr);
+                let value = if container.element.is_some() {
+                    container.selected_element().project_value("explode")
+                } else {
+                    container.explode()
+                };
                 if let Some(collected) = self.exploded_collection(*expr, *options) {
                     collected.exploded_value(value)
                 } else {
@@ -6949,9 +7030,16 @@ fn integer_dtype_bounds(dtype: &str) -> Option<(i128, i128)> {
 fn cast_preserves_outer_nulls(source: &str, target: &str) -> bool {
     source == target
         || lossless_numeric_cast(source, target)
-        || ((integer_dtype_bounds(source).is_some() || source == "UInt128")
-            && matches!(target, "Float16" | "Float32" | "Float64"))
-        || ((integer_dtype_bounds(source).is_some() || source == "UInt128") && target == "String")
+        || ((integer_dtype_bounds(source).is_some()
+            || matches!(
+                source,
+                "UInt128" | "Boolean" | "Float16" | "Float32" | "Float64"
+            ))
+            && matches!(target, "Float16" | "Float32" | "Float64" | "String"))
+        || (matches!(source, "Date" | "Time") && target == "String")
+        || (source.starts_with("Datetime(") && matches!(target, "Time" | "String"))
+        || (source == "Date" && target == "Datetime(time_unit='ms', time_zone=None)")
+        || (source.starts_with("Datetime(") && !source.contains("'ms'") && target == "Date")
         || (array_width(source).is_some() && target.starts_with("List("))
         || (source.starts_with("List(") && target.starts_with("List("))
         || (source.starts_with("Struct({") && target.starts_with("Struct({"))
@@ -7666,6 +7754,17 @@ pub(super) fn array_width(dtype: &str) -> Option<usize> {
     } else {
         array.rsplit_once(", ")?.1.parse().ok()
     }
+}
+
+fn container_inner(dtype: &str) -> Option<&str> {
+    if let Some(inner) = dtype.strip_prefix("List(") {
+        return inner.strip_suffix(')');
+    }
+    let inner = dtype.strip_prefix("Array(")?.strip_suffix(')')?;
+    inner
+        .rsplit_once(", shape=(")
+        .or_else(|| inner.rsplit_once(", "))
+        .map(|(t, _)| t)
 }
 
 fn is_list_dtype(dtype: &str) -> bool {

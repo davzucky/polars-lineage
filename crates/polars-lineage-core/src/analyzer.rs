@@ -2477,7 +2477,7 @@ impl Analyzer<'_> {
                             masking: false,
                         },
                     )
-                    .with_source_members(&field.children)
+                    .with_source_members(field)
                 };
                 (field.name.clone(), provenance)
             })

@@ -880,6 +880,9 @@ fn cast_decodes_quoted_names_and_projects_whole_struct() {
 fn projected_member_cast_preserves_only_infallible_outer_validity() {
     for (source, target, expected) in [
         ("UInt128", "Float16", vec!["u"]),
+        ("Float64", "Float32", vec!["u"]),
+        ("Boolean", "String", vec!["u"]),
+        ("Binary", "String", vec!["u", "v"]),
         ("Int64", "Float32", vec!["u"]),
         ("Int64", "Int8", vec!["u", "v"]),
         ("Int64", "UInt64", vec!["u", "v"]),
@@ -925,5 +928,71 @@ fn projected_member_cast_preserves_only_infallible_outer_validity() {
             ],
         );
         assert_fields(&analyze(&graph).unwrap(), "out", &expected);
+    }
+}
+
+#[test]
+fn scalar_struct_cast_tracks_field_and_container_separately() {
+    for (input, inner, target, whole, filled) in [
+        (0, "Int64", "Null", vec!["u"], vec!["v"]),
+        (2, "Int64", "Null", vec![], vec!["v"]),
+        (2, "Int64", "Int128", vec![], vec![]),
+        (0, "Null", "Int64", vec![], vec!["v"]),
+    ] {
+        let graph = plan(
+            [
+                memory(0, &["u", "v"]),
+                select(0, &[("whole", 3), ("filled", 5)]),
+            ],
+            [
+                col("u"),
+                col("v"),
+                zero(),
+                ExprNode::Cast {
+                    expr: input,
+                    source_dtype: Some(inner.into()),
+                    dtype: format!("Struct({{'x': {target}}})"),
+                    options: Some(1),
+                },
+                field(3, "x"),
+                function("fill_null", vec![4, 1], FunctionHeight::Elementwise),
+            ],
+        );
+        let out = analyze(&graph).unwrap();
+        assert_fields(&out, "whole", &whole);
+        assert_fields(&out, "filled", &filled);
+    }
+}
+
+#[test]
+fn list_cast_drops_unselected_struct_fields() {
+    let graph = plan(
+        [
+            memory(0, &["u", "n"]),
+            select(0, &[("xs", 4), ("scalar", 6)]),
+        ],
+        [
+            col("u"),
+            col("n"),
+            ExprNode::Struct {
+                fields: vec![named("keep", 0), named("drop", 1)],
+            },
+            ExprNode::ConcatList {
+                args: vec![2],
+                length_args: vec![],
+            },
+            ExprNode::Cast {
+                expr: 3,
+                source_dtype: Some("List(Struct({'keep': Int64, 'drop': Int64}))".into()),
+                dtype: "List(Struct({'keep': Int64}))".into(),
+                options: Some(1),
+            },
+            function("ListFunction.First", vec![4], FunctionHeight::Elementwise),
+            field(5, "keep"),
+        ],
+    );
+    let out = analyze(&graph).unwrap();
+    for output in ["xs", "scalar"] {
+        assert_fields(&out, output, &["u"]);
     }
 }

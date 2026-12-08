@@ -88,6 +88,7 @@ pub(super) struct Provenance {
     // A single-file path is constant until a union combines it with another value.
     file_origin: FileOrigin,
     pub members: Option<Rc<Columns>>,
+    pub element: Option<Rc<Self>>,
     // Endpoint provenance for a sorted struct materialized by a projection.
     pub struct_endpoint: Option<StructEndpoint>,
     // Uncertainty about the container can affect any extracted member.
@@ -232,18 +233,17 @@ impl Provenance {
         self
     }
 
-    pub fn with_source_members(mut self, children: &[FieldSchema]) -> Self {
+    pub fn with_source_members(mut self, field: &FieldSchema) -> Self {
+        if field.dtype == "Null" {
+            return Self::all_null();
+        }
+        let children = &field.children;
         if !children.is_empty() {
             // A physical struct is a single input column. Every member reads it.
             self.members = Some(Rc::new(
                 children
                     .iter()
-                    .map(|field| {
-                        (
-                            field.name.clone(),
-                            self.clone().with_source_members(&field.children),
-                        )
-                    })
+                    .map(|field| (field.name.clone(), self.clone().with_source_members(field)))
                     .collect(),
             ));
         }
@@ -278,6 +278,34 @@ impl Provenance {
             padding_position: self.padding_position,
             ..Self::default()
         }
+    }
+
+    pub fn replace_container_value(mut self, flat: Self, element: Self) -> Self {
+        self.paths = flat.paths;
+        self.inferred = flat.inferred;
+        self.file_origin = flat.file_origin;
+        self.members = None;
+        self.opaque_members = None;
+        self.element = Some(Rc::new(element));
+        self
+    }
+
+    pub fn selected_element(&self) -> Self {
+        let mut controls = self.outer_null_sources();
+        if let Some(length) = &self.list_length {
+            controls = controls.with_control(length);
+        }
+        for order in self.list_order.iter().chain(&self.row_order) {
+            controls = controls.with_control(order);
+        }
+        let mut element = self
+            .element
+            .as_deref()
+            .unwrap()
+            .clone()
+            .with_control(&controls);
+        element.outer_non_null &= self.outer_non_null && self.fixed_list_len.is_some_and(|n| n > 0);
+        element
     }
 
     pub fn value_paths(&self) -> Self {
@@ -749,7 +777,7 @@ impl Provenance {
                 outer_non_null: false,
                 ..self.clone().into_list_value()
             })
-            .transform_struct(description);
+            .project_value(description);
         // Making the container null cannot change a member that is already null.
         if value.outer_all_null && value.is_empty() {
             return value;
@@ -1270,6 +1298,14 @@ impl Provenance {
         self
     }
 
+    // Projecting an existing field or element preserves its own nested element map.
+    pub fn project_value(mut self, description: &str) -> Self {
+        let element = self.element.take();
+        let mut value = self.transform_struct(description);
+        value.element = element;
+        value
+    }
+
     pub fn transform_struct(self, description: &str) -> Self {
         self.transform_values(TransformationSubtype::Transformation, description)
     }
@@ -1316,6 +1352,7 @@ impl Provenance {
         if control.is_empty() && control.file_origin == FileOrigin::None {
             return self;
         }
+        let element = self.element.take();
         let members = self.members.take();
         let opaque_members = self.opaque_members.take();
         let length = self.list_length.take();
@@ -1354,6 +1391,7 @@ impl Provenance {
         value.mask_identity = mask_identity;
         value.outer_non_null = outer_non_null;
         value.outer_all_null = outer_all_null;
+        value.element = element.map(|e| Rc::new((*e).clone().with_control(control)));
         value.members = members.map(|fields| {
             Rc::new(
                 fields
@@ -1446,6 +1484,7 @@ impl Provenance {
     ) -> Self {
         self.window_order_keys = None;
         self.invalidate_positional_nulls();
+        self.element = None;
         self.flatten_members();
         if let FileOrigin::Single(origin) = &mut self.file_origin {
             Rc::make_mut(origin).transforms.push(Transformation {

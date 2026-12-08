@@ -11,7 +11,7 @@ PAD = {"B.*", "B.keep"}
 
 @pytest.mark.parametrize("flip", [False, True])
 def test_integer_zero_and_float_unary_divisors(flip: bool, validate_event: Any) -> None:
-    a = source(x=[1, int(flip)], y=[None, 1 if flip else None])
+    a = source(x=[1, int(flip)], y=pl.Series([None, 1 if flip else None], dtype=pl.Int64))
     d = Y.is_not_null().cast(pl.Int64)
     for op in [lambda n, d: n // d, lambda n, d: n % d]:
         product = a.select(q=op(pl.lit(7), X.product()))

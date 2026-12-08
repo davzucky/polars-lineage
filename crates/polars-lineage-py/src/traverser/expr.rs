@@ -223,7 +223,7 @@ impl<'py> Walker<'_, 'py> {
                             // Polars can lower strict widenings to overflowing casts.
                             *options = Some(0);
                         }
-                        if needs_source {
+                        if needs_source || matches!(options, Some(1 | 2)) {
                             *source_dtype = Some(from);
                         }
                     }
