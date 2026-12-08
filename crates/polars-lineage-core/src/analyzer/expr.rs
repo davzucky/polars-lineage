@@ -281,6 +281,7 @@ enum ExactDtype {
 enum DtypeSource<'a> {
     Expr(ExprId),
     Field(&'a FieldSchema),
+    Cast(&'a str),
 }
 
 type StructLayout<'a> = Vec<(&'a str, Vec<DtypeSource<'a>>)>;
@@ -1948,12 +1949,14 @@ impl<'a> Expressions<'a> {
                     pending.extend(fields.iter().map(|field| child(field.expr, depth, kind)));
                 }
                 Some(StructField { .. }) => {
-                    let Some(sources) = self.dtype_sources(vec![DtypeSource::Expr(id)]) else {
+                    let Some(sources) = self.dtype_sources(vec![DtypeSource::Expr(id)], grouped)
+                    else {
                         return false;
                     };
                     for source in sources {
                         match source {
                             DtypeSource::Expr(field) => pending.push(child(field, depth, kind)),
+                            DtypeSource::Cast(dtype) if dtype_is_exact(dtype, depth, kind) => {}
                             DtypeSource::Field(field)
                                 if field_has_exact_dtype(field, depth, kind) => {}
                             _ => return false,
@@ -2040,7 +2043,11 @@ impl<'a> Expressions<'a> {
                         }
                         _ if defers_sequence_order(name) => (args[0], depth, kind),
                         _ if matches!(name.as_str(), "fill_null" | "coalesce") => {
-                            pending.extend(args.iter().map(|&arg| child(arg, depth, kind)));
+                            pending.extend(
+                                self.reachable_fallbacks(args, grouped)
+                                    .iter()
+                                    .map(|&arg| child(arg, depth, kind)),
+                            );
                             continue;
                         }
                         _ if kind == ExactDtype::Float
@@ -3139,7 +3146,60 @@ impl<'a> Expressions<'a> {
         }
     }
 
-    fn dtype_sources(&self, sources: Vec<DtypeSource<'a>>) -> Option<Vec<DtypeSource<'a>>> {
+    fn reachable_fallbacks<'b>(&self, args: &'b [ExprId], grouped: bool) -> &'b [ExprId] {
+        match args.iter().position(|id| {
+            self.memo
+                .get(&(*id, grouped))
+                .is_some_and(|v| v.outer_non_null)
+        }) {
+            Some(last) => &args[..=last],
+            None => args,
+        }
+    }
+
+    // A conditional supertype cast can turn a literal Null member into a
+    // typed null struct. Keep that member separate from its siblings while
+    // ordinary casts retain their conservative value and nullability facts.
+    fn null_promoted_members(
+        &self,
+        id: ExprId,
+        target: &str,
+        source: &Provenance,
+    ) -> Option<Columns> {
+        if !target.strip_prefix("Struct({")?.contains("Struct({") {
+            return None;
+        }
+        let ExprNode::Struct { fields } = self.unaliased(id).ok()? else {
+            return None;
+        };
+        let mut promoted = false;
+        let mut members = Columns::new();
+        let mut inputs = fields.iter();
+        for field in display_struct_fields(target)? {
+            let (name, dtype) = field?;
+            let input = inputs.next().filter(|input| input.output_name == name)?;
+            let inner = input.expr;
+            let value = source.struct_field(name, "as_struct");
+            let nested = self.null_promoted_members(inner, dtype, &value);
+            let null = dtype.starts_with("Struct({") && self.is_untyped_null(inner);
+            promoted |= null || nested.is_some();
+            let mut cast = value.into_list_value().observe_nulls().direct(
+                Transformation,
+                &format!("cast to {dtype}"),
+                false,
+            );
+            cast.outer_all_null = null;
+            cast.members = nested.map(Rc::new);
+            members.insert(name.to_owned(), cast);
+        }
+        promoted.then_some(members)
+    }
+
+    fn dtype_sources(
+        &self,
+        sources: Vec<DtypeSource<'a>>,
+        grouped: bool,
+    ) -> Option<Vec<DtypeSource<'a>>> {
         use ExprNode::*;
 
         let mut pending: Vec<_> = sources.into_iter().map(|s| (s, Vec::new())).collect();
@@ -3180,9 +3240,12 @@ impl<'a> Expressions<'a> {
                     Function { name, args, .. }
                         if matches!(name.as_str(), "fill_null" | "coalesce") =>
                     {
-                        push_arms(id, args);
+                        push_arms(id, self.reachable_fallbacks(args, grouped));
                         continue;
                     }
+                    // Value provenance comes from the cast operand. Ordering is defined
+                    // by the target layout even when the operand has a Null member.
+                    Cast { dtype, .. } if dtype.starts_with("Struct({") => DtypeSource::Cast(dtype),
                     Struct { fields } if !path.is_empty() => {
                         let name = path.pop()?;
                         DtypeSource::Expr(fields.iter().find(|f| f.output_name == name)?.expr)
@@ -3193,6 +3256,16 @@ impl<'a> Expressions<'a> {
                     }
                     _ => return None,
                 },
+                DtypeSource::Cast(dtype) => {
+                    let Some(name) = path.pop() else {
+                        resolved.push(source);
+                        continue;
+                    };
+                    DtypeSource::Cast(display_struct_fields(dtype)?.find_map(|field| {
+                        let (key, dtype) = field?;
+                        (key == name).then_some(dtype)
+                    })?)
+                }
                 DtypeSource::Field(field) => {
                     let Some(name) = path.pop() else {
                         resolved.push(source);
@@ -3208,7 +3281,7 @@ impl<'a> Expressions<'a> {
 
     fn struct_dtype_fields(&self, sources: Vec<DtypeSource<'a>>) -> Option<StructLayout<'a>> {
         let mut layout: Option<StructLayout> = None;
-        for source in self.dtype_sources(sources)? {
+        for source in self.dtype_sources(sources, self.nonempty_group)? {
             let fields: Vec<_> = match source {
                 DtypeSource::Expr(id) => match self.unaliased(id).ok()? {
                     ExprNode::Struct { fields } => fields
@@ -3217,6 +3290,9 @@ impl<'a> Expressions<'a> {
                         .collect(),
                     _ => return None,
                 },
+                DtypeSource::Cast(dtype) => display_struct_fields(dtype)?
+                    .map(|field| field.map(|(name, dtype)| (name, DtypeSource::Cast(dtype))))
+                    .collect::<Option<_>>()?,
                 DtypeSource::Field(field) if field.dtype == "Struct" => field
                     .children
                     .iter()
@@ -3335,6 +3411,7 @@ impl<'a> Expressions<'a> {
             } else {
                 let tie_safe = dtype.into_iter().all(|dtype| match dtype {
                     DtypeSource::Expr(id) => self.has_exact_dtype(id, 0, ExactDtype::TieSafeOrder),
+                    DtypeSource::Cast(dtype) => dtype_is_exact(dtype, 0, ExactDtype::TieSafeOrder),
                     DtypeSource::Field(field) => {
                         field_has_exact_dtype(field, 0, ExactDtype::TieSafeOrder)
                     }
@@ -4676,6 +4753,11 @@ impl<'a> Expressions<'a> {
                 let positional_nulls = preserves_nulls
                     .then(|| value.take_positional_nulls())
                     .flatten();
+                let promoted = if dtype.starts_with("Struct({") {
+                    self.null_promoted_members(*expr, dtype, &value)
+                } else {
+                    None
+                };
                 let mut cast = if is_list_dtype(dtype) {
                     value.transform_struct(&description)
                 } else {
@@ -4683,6 +4765,9 @@ impl<'a> Expressions<'a> {
                         .into_list_value()
                         .direct(Transformation, &description, false)
                 };
+                if let Some(members) = promoted {
+                    cast.members = Some(Rc::new(members));
+                }
                 // The visitor marks strict and proven infallible casts as option 0.
                 cast.zero_or_one = constant;
                 cast.unique_values = unique;
@@ -4854,6 +4939,7 @@ impl<'a> Expressions<'a> {
                     .with_non_null_outer()
                 }
                 ("coalesce" | "fill_null", _) => {
+                    let args = self.reachable_fallbacks(args, self.nonempty_group);
                     let mut value = Provenance::merge_choices(
                         args.iter().map(|&arg| self.get(arg).observe_nulls()),
                     )
@@ -7344,10 +7430,25 @@ fn struct_dtype_is_exact(fields: &str, kind: ExactDtype) -> bool {
     if fields.is_empty() {
         return true;
     }
+    struct_dtype_parts(fields)
+        .all(|field| field.is_some_and(|(_, dtype)| dtype_is_exact(dtype, 0, kind)))
+}
+
+fn display_struct_fields(dtype: &str) -> Option<impl Iterator<Item = Option<(&str, &str)>>> {
+    let fields = dtype.strip_prefix("Struct({")?.strip_suffix("})")?;
+    Some(struct_dtype_parts(fields).map(|part| {
+        let (quoted, dtype) = part?;
+        let name = quoted.get(1..quoted.len().checked_sub(1)?)?;
+        // Escaped Python repr names need decoding; leave those layouts conservative.
+        (!name.contains('\\')).then_some((name, dtype))
+    }))
+}
+
+fn struct_dtype_parts(fields: &str) -> impl Iterator<Item = Option<(&str, &str)>> {
     let mut nesting = 0usize;
     let mut quote = None;
     let mut escaped = false;
-    let mut parts = fields.split(|ch| {
+    let mut parts = fields.split(move |ch| {
         if let Some(delimiter) = quote {
             if escaped {
                 escaped = false;
@@ -7367,17 +7468,13 @@ fn struct_dtype_is_exact(fields: &str, kind: ExactDtype) -> bool {
         }
         false
     });
-    while let Some(name) = parts.next() {
-        let name = name.trim();
-        if !name.starts_with(['\'', '"'])
-            || !parts
-                .next()
-                .is_some_and(|dtype| dtype_is_exact(dtype.trim(), 0, kind))
-        {
-            return false;
-        }
-    }
-    true
+    std::iter::from_fn(move || {
+        let name = parts.next()?.trim();
+        Some(parts.next().and_then(|dtype| {
+            name.starts_with(['\'', '"'])
+                .then_some((name, dtype.trim()))
+        }))
+    })
 }
 
 fn is_masking(name: &str) -> bool {

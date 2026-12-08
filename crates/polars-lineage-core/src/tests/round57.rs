@@ -609,3 +609,69 @@ fn check_conditional_endpoints(graph: PlanGraph) {
         &["p", "u", "v", "x", "y", "z"],
     );
 }
+
+#[test]
+fn fallback_stops_at_the_first_valid_outer_struct() {
+    for op in ["coalesce", "fill_null"] {
+        let mut graph = conditional_endpoint_plan();
+        graph
+            .exprs
+            .insert(8, function(op, vec![6, 7], FunctionHeight::Elementwise));
+        let out = analyze(&graph).unwrap();
+        assert_fields(&out, "first", &["x"]);
+        assert_fields(&out, "last", &["x", "y"]);
+    }
+}
+
+#[test]
+fn projected_cast_arm_uses_the_target_field_order_and_types() {
+    for (dtype, expected) in [
+        ("Int64", vec!["p", "x"]),
+        ("Float64", vec!["p", "x", "y", "z"]),
+    ] {
+        let mut graph = conditional_endpoint_plan();
+        graph.exprs.extend([
+            (
+                19,
+                ExprNode::Struct {
+                    fields: vec![named("inner", 6)],
+                },
+            ),
+            (
+                20,
+                ExprNode::Literal {
+                    dtype: "Null".into(),
+                    value: "null".into(),
+                    is_series: false,
+                    known_len: None,
+                    non_null: Some(false),
+                },
+            ),
+            (
+                21,
+                ExprNode::Struct {
+                    fields: vec![named("inner", 20)],
+                },
+            ),
+            (
+                22,
+                ExprNode::Cast {
+                    expr: 21,
+                    dtype: format!("Struct({{'inner': Struct({{'x': {dtype}, 'y': Int64}})}})"),
+                    options: Some(0),
+                },
+            ),
+            (
+                23,
+                ExprNode::Ternary {
+                    predicate: 0,
+                    truthy: 19,
+                    falsy: 22,
+                },
+            ),
+            (8, field(23, "inner")),
+        ]);
+        let out = analyze(&graph).unwrap();
+        assert_fields(&out, "first", &expected);
+    }
+}

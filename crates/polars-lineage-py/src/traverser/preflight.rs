@@ -58,6 +58,65 @@ impl Walker<'_, '_> {
         Ok(self.serialize_plan("serialize_json", writer).is_ok())
     }
 
+    fn charge_schema_fields(
+        &self,
+        id: usize,
+        node_kind: Option<&str>,
+        node: &PyResult<super::Object<'_>>,
+        bytes: &mut usize,
+        budget: usize,
+    ) -> PyResult<bool> {
+        if matches!(
+            node_kind,
+            Some("Filter" | "Slice" | "Sort" | "Distinct" | "Cache")
+        ) {
+            return Ok(true);
+        }
+        // get_schema materializes a fresh dict. Remove fields already charged on an
+        // input, but charge each independent source (including opaque IPC) in full.
+        let fields = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
+        if matches!(
+            node_kind,
+            Some(
+                "Join"
+                    | "GroupBy"
+                    | "Select"
+                    | "Reduce"
+                    | "HStack"
+                    | "Union"
+                    | "HConcat"
+                    | "SimpleProjection"
+                    | "MergeSorted"
+            )
+        ) {
+            for input in self.occurrence_inputs(node)? {
+                self.nt.call_method1("set_node", (input,))?;
+                let inherited = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
+                for (name, dtype) in inherited.iter() {
+                    if let Some(output) = fields.get_item(&name)? {
+                        if output.eq(dtype)? {
+                            fields.del_item(name)?;
+                        }
+                    }
+                }
+                if fields.is_empty() {
+                    break;
+                }
+            }
+            self.nt.call_method1("set_node", (id,))?;
+        }
+        for (name, dtype) in fields.iter() {
+            let name = name.cast_into::<PyString>()?;
+            *bytes = bytes.saturating_add(json_string_bytes(name.to_str()?));
+            if *bytes > budget
+                || !charge_dictionaries([dtype], bytes, budget, DtypeBudget::ArenaSchema)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn folded_plan_ir_fits(&self, budget: usize, frame_scale: usize) -> PyResult<bool> {
         // Conversion allocates the input before replacing a zero slice with
         // an empty scan. Include disconnected arena entries in the budget.
@@ -92,23 +151,20 @@ impl Walker<'_, '_> {
                     return Ok(false);
                 }
             }
-            // Even opaque scans (including IPC) expose their arena schema.
-            let schema = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
-            for (name, dtype) in schema.iter() {
-                let name = name.cast_into::<PyString>()?;
-                frame_bytes = frame_bytes.saturating_add(name.to_str()?.len().saturating_mul(6));
-                if frame_bytes > budget
-                    || !charge_dictionaries(
-                        [dtype],
-                        &mut frame_bytes,
-                        budget,
-                        DtypeBudget::ArenaSchema,
-                    )?
-                {
-                    return Ok(false);
-                }
+            let view = self.nt.call_method0("view_current_node");
+            let node_kind = view.as_ref().ok().map(kind).transpose()?;
+            if !self.charge_schema_fields(
+                id,
+                node_kind.as_deref(),
+                &view,
+                &mut frame_bytes,
+                budget,
+            )? {
+                return Ok(false);
             }
-            let node = match self.nt.call_method0("view_current_node") {
+            // Opaque IPC scans expose a schema, but describe_plan abbreviates their
+            // path list after the first entry. The bounded binary writer checks it.
+            let node = match view {
                 Ok(node) => node,
                 Err(error) => {
                     frame_bytes = frame_bytes.saturating_add(json_string_bytes(
