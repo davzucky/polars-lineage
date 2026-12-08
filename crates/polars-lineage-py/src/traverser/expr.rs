@@ -1357,7 +1357,13 @@ fn explained_operands<'a>(
 fn expression_lines<'a>(plan: &'a str, source_tags: &BTreeMap<u128, SourceTag>) -> Vec<&'a str> {
     let mut depth = None;
     let mut lines = Vec::new();
-    for line in plan.lines() {
+    let mut start = 0;
+    for end in punctuation(plan)
+        .filter_map(|(i, ch)| (ch == '\n').then_some(i))
+        .chain(std::iter::once(plan.len()))
+    {
+        let line = &plan[start..end];
+        start = end + 1;
         let trimmed = line.trim();
         let indent = line.len() - line.trim_start().len();
         if depth.is_some_and(|depth| indent > depth) {
@@ -1521,7 +1527,53 @@ fn recover_fixed_list_eval(
     let element_type = dtype.strip_prefix("List(")?.strip_suffix(')')?;
     let element = nodes.len();
     nodes.push(ExprNode::Element);
+    let get_index = body
+        .strip_prefix("element().get(")
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|s| s.parse::<i64>().ok());
     let function = match body {
+        _ if body.starts_with("element().strict_cast(String) + ") => {
+            let text = body.strip_prefix("element().strict_cast(String) + ")?;
+            // Polars displays physical newlines inside literals. Require exactly one string argument.
+            let escaped = text.replace('\n', "\\n");
+            let literal: String = serde_json::from_str(&escaped).ok()?;
+            let cast = nodes.len();
+            nodes.push(ExprNode::Cast {
+                expr: element,
+                source_dtype: Some(element_type.into()),
+                dtype: "String".into(),
+                options: Some(0),
+            });
+            nodes.push(ExprNode::Literal {
+                value: literal,
+                dtype: "String".into(),
+                is_series: false,
+                non_null: Some(true),
+                known_len: None,
+            });
+            nodes.push(ExprNode::BinaryExpr {
+                left: cast,
+                right: cast + 1,
+                op: "Plus".into(),
+            });
+            nodes.len() - 1
+        }
+        _ if get_index.is_some() => {
+            let idx = nodes.len();
+            nodes.push(ExprNode::Literal {
+                value: get_index?.to_string(),
+                dtype: "Int64".into(),
+                non_null: Some(true),
+                known_len: None,
+                is_series: false,
+            });
+            nodes.push(ExprNode::Gather {
+                expr: element,
+                idx,
+                scalar: true,
+            });
+            nodes.len() - 1
+        }
         "element()" => element,
         "element().reverse()" => {
             nodes.push(ExprNode::Function {
@@ -1597,7 +1649,7 @@ fn recover_fixed_list_eval(
             null_inputs: Some(vec![name.clone()]),
         });
     }
-    if !agg && matches!(body, "element().first()" | "element().last()") {
+    if !agg && (get_index.is_some() || matches!(body, "element().first()" | "element().last()")) {
         nodes.push(ExprNode::Function {
             name: "ListEvalSingleton".into(),
             args: vec![input, nodes.len() - 1],
@@ -1637,32 +1689,15 @@ fn recover_collection(
         });
         return Some((nodes.len() - 1, dtype));
     }
-    if let Some(mask) = display.strip_prefix("when(") {
-        if let Some((mask, dtype)) = mask
-            .strip_suffix("))")
-            .and_then(|s| s.rsplit_once(").otherwise(null.cast("))
-        {
-            let (pred, arm) = mask.split_once(").then(")?;
-            let (predicate, _) = recover_collection(pred, scope, nodes, depth + 1)?;
-            let (truthy, arm_type) = recover_collection(arm, scope, nodes, depth + 1)?;
-            if dtype != arm_type {
-                return None;
-            }
-            let falsy = nodes.len();
-            nodes.push(ExprNode::Literal {
-                value: "None".into(),
-                dtype: dtype.into(),
-                known_len: None,
-                is_series: false,
-                non_null: Some(false),
-            });
-            nodes.push(ExprNode::Ternary {
-                predicate,
-                truthy,
-                falsy,
-            });
-            return Some((nodes.len() - 1, arm_type));
-        }
+    if display == "null" {
+        nodes.push(ExprNode::Literal {
+            value: "None".into(),
+            dtype: "Null".into(),
+            non_null: Some(false),
+            known_len: None,
+            is_series: false,
+        });
+        return Some((nodes.len() - 1, "Null".into()));
     }
     let mut level = 0usize;
     let mut dot = None;
@@ -1676,6 +1711,64 @@ fn recover_collection(
     }
     if level != 0 {
         return None;
+    }
+    if let Some(mask) = display
+        .strip_prefix("when(")
+        .filter(|_| dot.is_some_and(|i| display[i..].starts_with(".otherwise(")))
+    {
+        // Consume each complete argument, ignoring nested calls and quoted delimiters.
+        let argument = |start: usize| {
+            let mut depth = 0usize;
+            punctuation(&mask[start..]).find_map(|(i, ch)| match ch {
+                '(' => {
+                    depth += 1;
+                    None
+                }
+                ')' if depth == 0 => Some(start + i),
+                ')' => {
+                    depth -= 1;
+                    None
+                }
+                _ => None,
+            })
+        };
+        let pred_end = argument(0)?;
+        let then = ").then(";
+        let other = ").otherwise(";
+        mask[pred_end..].strip_prefix(then)?;
+        let arm_start = pred_end + then.len();
+        let arm_end = argument(arm_start)?;
+        let fallback = mask[arm_end..].strip_prefix(other)?.strip_suffix(')')?;
+        let (predicate, _) = recover_collection(&mask[..pred_end], scope, nodes, depth + 1)?;
+        let (truthy, ty) = recover_collection(&mask[arm_start..arm_end], scope, nodes, depth + 1)?;
+        let (falsy, dtype) = if let Some(dtype) = fallback
+            .strip_prefix("null.cast(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            if dtype != ty && ty != "List(Null)" {
+                return None;
+            }
+            nodes.push(ExprNode::Literal {
+                value: "None".into(),
+                dtype: dtype.into(),
+                non_null: Some(false),
+                known_len: None,
+                is_series: false,
+            });
+            (nodes.len() - 1, dtype.to_owned())
+        } else {
+            let (other, dtype) = recover_collection(fallback, scope, nodes, depth + 1)?;
+            if dtype != ty {
+                return None;
+            }
+            (other, dtype)
+        };
+        nodes.push(ExprNode::Ternary {
+            predicate,
+            truthy,
+            falsy,
+        });
+        return Some((nodes.len() - 1, dtype));
     }
     let (prefix, args) = display.split_at(dot?);
     let args = args.strip_prefix('.')?.strip_suffix(')')?;
@@ -2216,6 +2309,12 @@ fn named_columns(mut expr: &str) -> Vec<String> {
     while let Some(pos) = expr.find('"') {
         let is_column = expr[..pos].ends_with("col(");
         let Some((name, len)) = quoted(&expr[pos..]) else {
+            if !is_column {
+                if let Some((end, _)) = punctuation(&expr[pos..]).next() {
+                    expr = &expr[pos + end..];
+                    continue;
+                }
+            }
             break;
         };
         expr = &expr[pos + len..];

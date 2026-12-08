@@ -388,3 +388,40 @@ def test_different_width_position_is_null_in_every_arm(validate_event):
     null = pl.lit(None, dtype=pl.Int64)
     xs = pl.when("p").then(pl.concat_list("v")).otherwise(pl.concat_list("v", null))
     check(frame.select(out=xs.list.get(1, null_on_oob=True)), [None, None], set(), validate_event)
+
+
+@pytest.mark.parametrize("array", [True, False])
+@pytest.mark.parametrize("fallback", ["coalesce", "fill_null", "when"])
+def test_nested_constructor_shared_slot(array, fallback, validate_event):
+    frame = source(p=[True, False], u=[1, 2], v=[3, 4], w=[5, 6])
+    cat = pl.concat_arr if array else pl.concat_list
+    left = pl.when("p").then(pl.struct(a=pl.struct(b=cat("u", "v"))))
+    right = pl.struct(a=pl.struct(b=cat("w", "v")))
+    choice = {
+        "when": left.otherwise(right),
+        "fill_null": left.fill_null(right),
+        "coalesce": pl.coalesce(left, right),
+    }[fallback]
+    pair = choice.struct.field("a").struct.field("b")
+    ns = pair.arr if array else pair.list
+    check(frame.select(out=ns.last()), [3, 4], {"A.v"}, validate_event)
+    check(frame.select(out=ns.first()), [1, 6], {"A.p", "A.u", "A.w"}, validate_event)
+
+
+@pytest.mark.parametrize("project", [False, True])
+def test_non_strict_cast_retains_slot_and_failed_element_validity(project, validate_event):
+    frame = source(p=[True, False], u=["bad", "1"], v=["3", "4"], w=["5", "bad"])
+    values = pl.when("p").then(pl.concat_list("u")).otherwise(pl.concat_list("v", "w"))
+    if project:
+        frame = frame.select(values=values)
+        values = pl.col("values")
+    first = values.cast(pl.List(pl.Int64), strict=False).list.first()
+    check(frame.select(out=first), [None, 4], {"A.p", "A.u", "A.v"}, validate_event)
+    check(frame.select(out=first.is_null()), [True, False], {"A.p", "A.u", "A.v"}, validate_event)
+
+
+def test_eval_get_strict_out_of_bounds():
+    frame = source(v=[3, 4])
+    expr = pl.concat_list("v").list.eval(pl.element().get(-2, null_on_oob=False))
+    with pytest.raises(pl.exceptions.ComputeError, match="out of bounds"):
+        frame.select(expr).collect()

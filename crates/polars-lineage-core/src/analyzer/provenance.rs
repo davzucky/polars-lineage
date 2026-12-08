@@ -295,18 +295,38 @@ impl Provenance {
     }
 
     pub fn selected_element(&self, slot: Option<usize>, index: &Self, in_bounds: bool) -> Self {
-        let mut controls = self.outer_null_sources().with_control(index);
-        if self.fixed_list_len.is_none() || self.list_length.is_some() {
-            controls = controls.with_control(&self.list_length().output_value());
-        }
-        for order in self.list_order.iter().chain(&self.row_order) {
-            controls = controls.with_control(order);
-        }
         let element = slot
             .and_then(|i| self.list_elements.as_ref()?.get(i))
             .or(self.element.as_deref())
             .expect("selection requires known element provenance")
             .clone();
+        self.select_with_outer_controls(element, index, in_bounds, true)
+    }
+
+    pub fn alternative_element(&self, key: i64, index: &Self) -> Option<Self> {
+        let element = self.alternative_slots.as_ref()?.get(&key)?;
+        // These slots already include width-dependent nulls from shorter arms.
+        Some(if element.outer_all_null {
+            Self::all_null()
+        } else {
+            self.select_with_outer_controls(element.clone(), index, true, false)
+        })
+    }
+
+    fn select_with_outer_controls(
+        &self,
+        element: Self,
+        index: &Self,
+        in_bounds: bool,
+        observe_length: bool,
+    ) -> Self {
+        let mut controls = self.outer_null_sources().with_control(index);
+        if observe_length && (self.fixed_list_len.is_none() || self.list_length.is_some()) {
+            controls = controls.with_control(&self.list_length().output_value());
+        }
+        for order in self.list_order.iter().chain(&self.row_order) {
+            controls = controls.with_control(order);
+        }
         if self.outer_non_null && in_bounds {
             element.with_control(&controls)
         } else {
@@ -414,6 +434,14 @@ impl Provenance {
     pub fn reverse_fixed_list(mut self) -> Self {
         if let Some(slots) = &mut self.list_elements {
             Rc::make_mut(slots).reverse();
+        }
+        if let Some(slots) = self.alternative_slots.take() {
+            self.alternative_slots = Some(Rc::new(
+                Rc::unwrap_or_clone(slots)
+                    .into_iter()
+                    .map(|(k, v)| (-1 - k, v))
+                    .collect(),
+            ));
         }
         self.renew_list_order();
         self.project_value("ListFunction.Reverse")
@@ -687,37 +715,46 @@ impl Provenance {
                     )
                 })
         });
-        let alternatives = if width.is_none()
-            && !parts.is_empty()
-            && parts.iter().all(|p| {
-                p.list_elements
-                    .as_ref()
-                    .is_some_and(|slots| Some(slots.len()) == p.fixed_list_len)
-            }) {
-            let max = parts
-                .iter()
-                .filter_map(|p| p.list_elements.as_ref())
-                .map(|s| s.len())
-                .max()
-                .unwrap_or(0) as i64;
-            let positions = (-max..max)
-                .map(|k| {
-                    let choices = parts.iter().map(|p| {
-                        let slots = p.list_elements.as_ref().unwrap();
-                        let i = if k < 0 { slots.len() as i64 + k } else { k };
-                        if (0..slots.len() as i64).contains(&i) {
-                            p.selected_element(Some(i as usize), &Self::default(), true)
-                        } else {
-                            Self::all_null()
-                        }
-                    });
-                    (k, Self::merge_choices(choices))
+        // Signed slots cover [-max_width, max_width), including nulls from shorter arms.
+        let max_width = |p: &Self| {
+            p.alternative_slots
+                .as_ref()
+                .map(|s| s.len() / 2)
+                .or_else(|| {
+                    p.list_elements
+                        .as_ref()
+                        .map(|s| s.len())
+                        .filter(|n| Some(*n) == p.fixed_list_len)
                 })
-                .collect();
-            Some(Rc::new(positions))
-        } else {
-            None
         };
+        let alternatives =
+            if width.is_none() && !parts.is_empty() && parts.iter().all(|p| max_width(p).is_some())
+            {
+                let max = parts.iter().filter_map(max_width).max().unwrap_or(0) as i64;
+                Some(Rc::new(
+                    (-max..max)
+                        .map(|k| {
+                            let choices = parts.iter().map(|p| {
+                                if p.alternative_slots.is_some() {
+                                    return p
+                                        .alternative_element(k, &Self::default())
+                                        .unwrap_or_else(Self::all_null);
+                                }
+                                let len = p.fixed_list_len.unwrap() as i64;
+                                let i = if k < 0 { len + k } else { k };
+                                if (0..len).contains(&i) {
+                                    p.selected_element(Some(i as usize), &Self::default(), true)
+                                } else {
+                                    Self::all_null()
+                                }
+                            });
+                            (k, Self::merge_choices(choices))
+                        })
+                        .collect(),
+                ))
+            } else {
+                None
+            };
         let element = slots
             .as_ref()
             .and_then(|slots: &Rc<Vec<Self>>| match slots.as_slice() {

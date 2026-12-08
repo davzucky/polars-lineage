@@ -1148,3 +1148,58 @@ fn nested_list_shape_and_fixed_slot_selection() {
         assert_fields(&result, name, fields);
     }
 }
+
+#[test]
+fn differing_width_get_preserves_strict_bounds_and_nullable_container() {
+    let list = |args| ExprNode::ConcatList {
+        args,
+        length_args: vec![],
+    };
+    let choose = |p, t, f| ExprNode::Ternary {
+        predicate: p,
+        truthy: t,
+        falsy: f,
+    };
+    let get = |expr, null_on_oob: bool| ExprNode::Function {
+        name: "ListFunction.Get".into(),
+        args: vec![expr, 8],
+        height: FunctionHeight::Elementwise,
+        options: null_on_oob.then(|| "null_on_oob".into()),
+    };
+    let out = analyze(&plan(
+        [
+            memory(0, &["p", "u", "v"]),
+            select(0, &[("strict", 9), ("null", 10), ("masked", 11)]),
+        ],
+        [
+            col("p"),
+            col("u"),
+            col("v"),
+            list(vec![1]),
+            list(vec![2, 1]),
+            choose(0, 3, 4),
+            ExprNode::Literal {
+                value: "None".into(),
+                dtype: "List(Int64)".into(),
+                known_len: None,
+                is_series: false,
+                non_null: Some(false),
+            },
+            choose(0, 5, 6),
+            ExprNode::Literal {
+                value: "4".into(),
+                dtype: "Int64".into(),
+                known_len: None,
+                is_series: false,
+                non_null: Some(true),
+            },
+            get(5, false),
+            get(5, true),
+            get(7, true),
+        ],
+    ))
+    .unwrap();
+    assert_fields(&out, "strict", &["p", "u", "v"]);
+    assert_fields(&out, "null", &[]);
+    assert_fields(&out, "masked", &[]);
+}

@@ -1196,3 +1196,92 @@ def test_reverse_chain_history(double, event_for):
         if not double:
             expected.append("ListFunction.Gather")
         assert [s["description"] for s in dep["transformations"]] == [*expected, "ListFunction.Get"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("index", [0, 1, -1, -2, 4, -4])
+def test_different_width_alternatives(index, reverse, event_for):
+    frame = source("A", p=[True, False], u=[1, 2], v=[3, 4], w=[5, 6])
+    choice = pl.when("p").then(pl.concat_list("u")).otherwise(pl.concat_list("v", "w"))
+    receiver = choice.list.reverse() if reverse else choice
+    query = frame.select(out=receiver.list.get(index, null_on_oob=True))
+    fields = [["u"], ["v", "w"]]
+    if reverse:
+        fields = [branch[::-1] for branch in fields]
+    selected = [b[index] if -len(b) <= index < len(b) else None for b in fields]
+    expected = set(selected) - {None}
+    if len(set(selected)) > 1:
+        expected.add("p")
+    for flags in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+        q = pl.LazyFrame._from_pyldf(query._ldf.with_optimizations(flags._pyoptflags))
+        field = json.loads(q.lineage.to_json())["fields"]["out"]
+        assert field["confidence"] == "exact"
+        deps = facet(event_for(q))["fields"]["out"]["inputFields"]
+        assert {d["field"] for d in deps} == expected
+        for d in deps:
+            if d["field"] == "p":
+                assert any(s["subtype"] == "CONDITIONAL" for s in d["transformations"])
+            elif reverse:
+                assert [s["description"] for s in d["transformations"]][-2:] == [
+                    "ListFunction.Reverse",
+                    "ListFunction.Get",
+                ]
+
+
+@pytest.mark.parametrize("flags", [pl.QueryOptFlags(), pl.QueryOptFlags.none()])
+def test_collection_projection_controls(flags, event_for):
+    frame = source("A", p=[True, False], q=[False, True], u=[1, 2], v=[3, 4], w=[5, 6])
+    cat = pl.concat_list
+    masked = pl.when("p").then
+    pair = cat("u", "v")
+
+    def nested(x):
+        return pl.struct(items=pl.struct(items=x))
+
+    def leaf(x):
+        return x.struct.field("items").struct.field("items")
+
+    null_item = masked(cat(pl.lit(None, dtype=pl.Int64))).list.eval(pl.element().first())
+    cases = [
+        (masked(cat("u")).otherwise(cat("v", "u")).list.last(), {"u"}),
+        (masked(cat("u")).otherwise(cat("v", pl.col("u") + 1)).list.last(), {"u", "p"}),
+        (masked(cat("u")).fill_null(cat("v", "w")).list.get(-4, null_on_oob=True), set()),
+        (
+            masked(cat("u"))
+            .otherwise(pl.when("q").then(pair).otherwise(cat("w", "v", "v")))
+            .list.first(),
+            {"u", "w", "p", "q"},
+        ),
+        (
+            masked(cat("u")).otherwise(cat("w", "v")).cast(pl.List(pl.Float64)).list.first(),
+            {"p", "u", "w"},
+        ),
+        (leaf(masked(nested(pl.col("v"))).fill_null(nested(pl.col("v")))), {"v"}),
+        (leaf(pl.coalesce(masked(nested(pl.col("v"))), nested(pl.col("v") + 1))), {"v", "p"}),
+        (pair.list.eval(pl.element().get(-1)), {"v"}),
+        (pair.list.agg(pl.element().get(0)), {"u"}),
+        (pair.list.eval(pl.element().get(2, null_on_oob=True)).list.first(), set()),
+        (pair.list.eval(pl.element().cast(pl.String) + pl.lit("a\nb")), {"u", "v"}),
+        (null_item.list.first(), set()),
+        (null_item.list.len(), {"p"}),
+        (null_item.is_null(), {"p"}),
+        (pl.col("u").repeat_by(0).list.len(), set()),
+        (pl.col("u").repeat_by(2).list.len(), set()),
+        (pl.col("u").repeat_by("v").list.len(), {"v"}),
+    ]
+    for expr, expected in cases:
+        q = frame.select(out=expr)
+        q = pl.LazyFrame._from_pyldf(q._ldf.with_optimizations(flags._pyoptflags))
+        q.collect(optimizations=flags)
+        field = json.loads(q.lineage.to_json())["fields"]["out"]
+        assert field["confidence"] == "exact", expr
+        deps = facet(event_for(q))["fields"]["out"]["inputFields"]
+        assert {d["field"] for d in deps} == expected, expr
+        assert [d["transformations"] for d in deps] == [
+            d["transformations"] for d in field["input_fields"]
+        ]
+        if "repeat_by" in str(expr) and expected:
+            assert [(s["description"], s["subtype"]) for s in deps[0]["transformations"]] == [
+                ("repeat_by", "TRANSFORMATION"),
+                ("ListFunction.Length", "AGGREGATION"),
+            ]

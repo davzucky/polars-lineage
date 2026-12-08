@@ -879,6 +879,7 @@ impl<'a> Expressions<'a> {
             .with_control(&length);
         value.element = None;
         value.list_elements = None;
+        value.alternative_slots = None;
         value.fixed_list_len = None;
         value.invalidate_positional_nulls();
         value.outer_non_null = false;
@@ -893,13 +894,41 @@ impl<'a> Expressions<'a> {
         function: ExprId,
         receiver: &Provenance,
     ) -> Result<Option<Provenance>, LineageError> {
+        if let ExprNode::Function { name, args, .. } = self.expression(function)? {
+            if name == "reverse"
+                && receiver.alternative_slots.is_some()
+                && matches!(args.as_slice(), [arg] if matches!(self.expression(*arg)?, ExprNode::Element))
+            {
+                return Ok(Some(receiver.clone().reverse_fixed_list()));
+            }
+        }
         let Some(slots) = &receiver.list_elements else {
             return Ok(None);
         };
+        let node = self.expression(function)?.clone();
+        if let ExprNode::Gather {
+            expr,
+            idx,
+            scalar: true,
+        } = node
+        {
+            if matches!(self.expression(expr)?, ExprNode::Element) {
+                if let Some(k) = self.integer_literal(idx)? {
+                    // A strict out-of-bounds get raises. Every successful out-of-bounds get returns null.
+                    return Ok(Some(collection_slot(k, slots.len()).map_or_else(
+                        Provenance::all_null,
+                        |i| {
+                            receiver
+                                .selected_element(Some(i), &Provenance::default(), true)
+                                .project_value("get")
+                        },
+                    )));
+                }
+            }
+        }
         if slots.is_empty() {
             return Ok(None);
         }
-        let node = self.expression(function)?.clone();
         let arg = match &node {
             ExprNode::Element => return Ok(Some(receiver.clone())),
             ExprNode::Agg { name, args }
@@ -999,6 +1028,7 @@ impl<'a> Expressions<'a> {
             // The body describes one output element. Its width, slots and
             // validity do not describe the list that collects those elements.
             value.list_elements = None;
+            value.alternative_slots = None;
             value.element = None;
             value.fixed_list_len = None;
             value.outer_all_null = receiver.outer_all_null && !uncertain;
@@ -3384,7 +3414,17 @@ impl<'a> Expressions<'a> {
                 .output_value()
                 .with_control(&shape)
                 .transform_struct(&description);
-            value.replace_container_value(flat, element)
+            let slots = value.alternative_slots.take().map(|slots| {
+                Rc::new(
+                    Rc::unwrap_or_clone(slots)
+                        .into_iter()
+                        .map(|(k, slot)| (k, self.cast_value(None, to, slot, Some(from), strict)))
+                        .collect(),
+                )
+            });
+            let mut result = value.replace_container_value(flat, element);
+            result.alternative_slots = slots;
+            result
         } else if is_list_dtype(target) {
             value.element = None;
             value.transform_struct(&description)
@@ -4239,6 +4279,7 @@ impl<'a> Expressions<'a> {
             return Ok(());
         };
         let mut shared = vec![true; a.len()];
+        let mut suffix = shared.clone();
         for &id in rest {
             let Some(b) = self.scalar_concat_args(id)? else {
                 return Ok(());
@@ -4253,13 +4294,29 @@ impl<'a> Expressions<'a> {
             if !same_type {
                 return Ok(());
             }
+            suffix.truncate(b.len());
+            for ((same, &x), &y) in suffix.iter_mut().zip(a.iter().rev()).zip(b.iter().rev()) {
+                *same &= self.identical_slot(x, y);
+            }
             shared.truncate(b.len());
             for ((shared, &a), &b) in shared.iter_mut().zip(a).zip(b) {
                 *shared &= self.identical_slot(a, b);
             }
         }
         let source = self.get(first);
-        for (i, shared) in shared.into_iter().enumerate() {
+        let fixed = value.list_elements.is_some();
+        let positions = shared
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| (i, i as i64, s))
+            .chain(
+                suffix
+                    .into_iter()
+                    .enumerate()
+                    .filter(|_| !fixed)
+                    .map(|(i, s)| (a.len() - 1 - i, -1 - i as i64, s)),
+            );
+        for (i, key, shared) in positions {
             if shared {
                 let mut slot = source.selected_element(Some(i), &Provenance::default(), true);
                 if let Some(description) = projection {
@@ -4268,7 +4325,7 @@ impl<'a> Expressions<'a> {
                 if let Some(slots) = &mut value.list_elements {
                     Rc::make_mut(slots)[i] = slot;
                 } else if let Some(slots) = &mut value.alternative_slots {
-                    Rc::make_mut(slots).insert(i as i64, slot);
+                    Rc::make_mut(slots).insert(key, slot);
                 }
             }
         }
@@ -4295,10 +4352,29 @@ impl<'a> Expressions<'a> {
         };
         for field in fields {
             let name = &field.output_name;
-            if rest.iter().all(|&id| {
-                matches!(self.unaliased(id), Ok(ExprNode::Struct { fields }) if fields.iter().any(|f| f.output_name == *name && self.identical_slot(field.expr, f.expr)))
-            }) {
+            let mut children = vec![field.expr];
+            for &id in rest {
+                let ExprNode::Struct { fields } = self.unaliased(id)? else {
+                    break;
+                };
+                let Some(child) = fields.iter().find(|f| f.output_name == *name) else {
+                    break;
+                };
+                children.push(child.expr);
+            }
+            if children.len() != choices.len() {
+                continue;
+            }
+            if children
+                .iter()
+                .all(|&id| self.identical_slot(field.expr, id))
+            {
                 Rc::make_mut(members).insert(name.clone(), original[name].clone());
+            } else if let Some(member) = Rc::make_mut(members).get_mut(name) {
+                self.restore_common_members(member, &children)?;
+                if member.outer_non_null {
+                    self.restore_common_slots(member, &children, None)?;
+                }
             }
         }
         Ok(())
@@ -5121,7 +5197,7 @@ impl<'a> Expressions<'a> {
                         if name == "ListFunction.Reverse"
                             && args.len() == 1
                             && matches!(self.expression(args[0])?, ExprNode::Column(_))
-                            && value.list_elements.is_some()
+                            && (value.list_elements.is_some() || value.alternative_slots.is_some())
                         {
                             return Ok(Rc::new(value));
                         }
@@ -5444,29 +5520,16 @@ impl<'a> Expressions<'a> {
                         _ => None,
                     };
                     if let Some(selected) = position.and_then(|k| {
-                        container
-                            .alternative_slots
-                            .as_ref()?
-                            .get(&i64::try_from(k).ok()?)
+                        container.alternative_element(i64::try_from(k).ok()?, &self.many(rest))
                     }) {
-                        // The position already includes nulls from shorter alternatives.
-                        if selected.outer_all_null {
-                            return Ok(Rc::new(Provenance::all_null()));
-                        }
-                        let mut view = container
-                            .clone()
-                            .with_list_length(Some(Provenance::default()));
-                        view.element = Some(Rc::new(selected.clone()));
-                        return Ok(Rc::new(
-                            view.selected_element(None, &self.many(rest), true)
-                                .project_value(name),
-                        ));
+                        return Ok(Rc::new(selected.project_value(name)));
                     }
                     let slot = position
                         .zip(container.fixed_list_len)
                         .and_then(|(k, len)| collection_slot(k, len));
                     if position.is_some()
-                        && container.fixed_list_len.is_some()
+                        && (container.fixed_list_len.is_some()
+                            || container.alternative_slots.is_some())
                         && slot.is_none()
                         && (rest.is_empty() || options.as_deref() == Some("null_on_oob"))
                     {
@@ -5586,7 +5649,7 @@ impl<'a> Expressions<'a> {
                             .output_value()
                             .with_control(&size)
                             .transform_struct(name)
-                            .with_list_length(Some(size.clone()));
+                            .with_list_length(Some(size.clone().project_value(name)));
                         list.outer_all_null = false;
                         list.outer_non_null = size.outer_non_null;
                         list.outer_nulls = Some(Rc::new(size.outer_null_sources()));
@@ -5597,7 +5660,10 @@ impl<'a> Expressions<'a> {
                         list
                     }
                 }
-                ("ListFunction.Reverse", [arg]) if self.get(*arg).list_elements.is_some() => {
+                ("ListFunction.Reverse", [arg])
+                    if self.get(*arg).list_elements.is_some()
+                        || self.get(*arg).alternative_slots.is_some() =>
+                {
                     self.get(*arg).reverse_fixed_list()
                 }
                 ("ListFunction.SetOperation", [left, right]) => {
@@ -6397,6 +6463,7 @@ impl<'a> Expressions<'a> {
                     list.outer_nulls = None;
                     list.element = element.map(Rc::new);
                     list.list_elements = None;
+                    list.alternative_slots = None;
                     list.list_order.insert(0, order);
                     list
                 } else {
@@ -6546,6 +6613,7 @@ impl<'a> Expressions<'a> {
                                 Some(Rc::new(source.list_length().with_control(&predicate)));
                             value.element = source.element;
                             value.list_elements = source.list_elements;
+                            value.alternative_slots = source.alternative_slots;
                         }
                     }
                 }
@@ -6564,6 +6632,7 @@ impl<'a> Expressions<'a> {
                         &[*truthy, *falsy],
                         Some("conditional value"),
                     )?;
+                    self.restore_common_members(&mut value, &[*truthy, *falsy])?;
                 }
                 value.restore_constant_members(left.outer_non_null && right.outer_non_null);
                 if shared_mask {
@@ -6888,6 +6957,7 @@ impl<'a> Expressions<'a> {
                     // The window adds a list level. Slots from its body address the inner level.
                     value.element = None;
                     value.list_elements = None;
+                    value.alternative_slots = None;
                     if !inferred_mapping {
                         value = value.with_non_null_outer();
                     }
