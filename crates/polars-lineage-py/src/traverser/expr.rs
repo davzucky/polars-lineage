@@ -209,20 +209,22 @@ impl<'py> Walker<'_, 'py> {
                 options,
             } = &mut node
             {
-                if matches!(options, Some(1 | 2)) {
+                let needs_source = dtype.starts_with("Struct({")
+                    || dtype.starts_with("Array(")
+                    || dtype.starts_with("List(")
+                    || dtype == "String";
+                if needs_source || matches!(options, Some(1 | 2)) {
                     let source = self.in_expr_scope(scope, || {
                         Ok(self.nt.call_method1("get_dtype", (*expr,)).ok())
                     })?;
                     if let Some(source) = source {
-                        if dtype.starts_with("Struct({")
-                            || dtype.starts_with("Array(")
-                            || dtype.starts_with("List(")
-                        {
-                            *source_dtype = Some(string(&source)?);
-                        } else if infallible_numeric_cast(&string(&source)?, dtype) {
+                        let from = string(&source)?;
+                        if matches!(options, Some(1 | 2)) && infallible_numeric_cast(&from, dtype) {
                             // Polars can lower strict widenings to overflowing casts.
-                            // All cast modes agree for a proven widening.
                             *options = Some(0);
+                        }
+                        if needs_source {
+                            *source_dtype = Some(from);
                         }
                     }
                 }

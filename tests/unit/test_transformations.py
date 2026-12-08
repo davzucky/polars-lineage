@@ -2118,7 +2118,7 @@ def test_struct_choice_with_cast_keeps_known_member_length(validate_event: Any) 
 
 
 @pytest.mark.parametrize("literal_struct", [False, True])
-def test_struct_choice_marks_whole_struct_fallback_inferred(
+def test_struct_choice_tracks_only_the_selected_cast_member(
     literal_struct: bool, validate_event: Any
 ) -> None:
     dtype = pl.Struct({"k": pl.Int32} if literal_struct else {"k": pl.Int32, "other": pl.Int64})
@@ -2134,10 +2134,10 @@ def test_struct_choice_marks_whole_struct_fallback_inferred(
         .struct.field("k")
     )
     assert query.collect().item() == 1
-    expected = {"x", "noise", "flag"} if literal_struct else {"x", "flag"}
+    expected = {"x", "flag"}
     assert {step[0] for step in _steps(_validated_facet(query, validate_event), "k")} == expected
     confidence = json.loads(query.lineage.to_json())["fields"]["k"]["confidence"]
-    assert confidence == ("inferred" if literal_struct else "exact")
+    assert confidence == "exact"
 
 
 @pytest.mark.parametrize("how", ["semi", "anti"])

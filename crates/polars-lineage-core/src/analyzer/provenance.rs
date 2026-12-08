@@ -93,7 +93,7 @@ pub(super) struct Provenance {
     // Uncertainty about the container can affect any extracted member.
     struct_container_inferred: bool,
     // An opaque choice can contribute to any field, even one introduced later.
-    opaque_members: Option<Rc<Self>>,
+    pub opaque_members: Option<Rc<Self>>,
     // Some(empty) means the list length is independent of input values.
     pub list_length: Option<Rc<Self>>,
     // Number of elements in a non-null outer container.
@@ -258,6 +258,26 @@ impl Provenance {
         value.members = Some(Rc::new(fields));
         value.outer_non_null = true;
         value
+    }
+
+    // Replace the value paths while retaining the container's deferred validity and order.
+    pub fn rebuild_cast_struct(self, fields: Columns, validity: Self) -> Self {
+        let members = Self::from_members(fields);
+        let flat = Self::merge([members.value_paths(), validity]);
+        Self {
+            paths: flat.paths,
+            file_origin: flat.file_origin,
+            inferred: flat.inferred,
+            members: members.members,
+            struct_container_inferred: self.struct_container_inferred,
+            row_order: self.row_order,
+            nullability: self.nullability,
+            exposed_nullability: self.exposed_nullability,
+            null_padding: self.null_padding,
+            padding_group: self.padding_group,
+            padding_position: self.padding_position,
+            ..Self::default()
+        }
     }
 
     pub fn value_paths(&self) -> Self {
@@ -730,6 +750,10 @@ impl Provenance {
                 ..self.clone().into_list_value()
             })
             .transform_struct(description);
+        // Making the container null cannot change a member that is already null.
+        if value.outer_all_null && value.is_empty() {
+            return value;
+        }
         if let Some(order) = &self.row_order {
             value.defer_row_order(order.as_ref().clone());
         }

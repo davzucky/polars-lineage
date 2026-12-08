@@ -373,7 +373,7 @@ pub enum ExprNode {
     },
     Cast {
         expr: ExprId,
-        /// Resolved input dtype for container casts.
+        /// Resolved input dtype when needed for cast validity or container layout.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_dtype: Option<String>,
         dtype: String,

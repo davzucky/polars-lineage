@@ -799,6 +799,7 @@ fn struct_cast_routes_nullable_and_missing_members_by_name() {
 fn container_cast_coalesce_checks_outer_shape() {
     for (source, target, keep_fallback) in [
         ("List(String)", "List(Int64)", false),
+        ("Array(String, shape=(2,))", "List(Int64)", false),
         (
             "Array(String, shape=(2,))",
             "Array(Int64, shape=(2,))",
@@ -834,5 +835,95 @@ fn container_cast_coalesce_checks_outer_shape() {
             "out",
             if keep_fallback { &["u", "v"] } else { &["u"] },
         );
+    }
+}
+
+#[test]
+fn cast_decodes_quoted_names_and_projects_whole_struct() {
+    for (repr, name) in [
+        (r"'a\\b'", r"a\b"),
+        (r#"'a\"b'"#, "a\"b"),
+        (r"'a\'b'", "a'b"),
+        (r"'\x00\n\r\t\0'", "\0\n\r\t\0"),
+        (r"'\u{2603}\u03bb\U0001f63a'", "☃λ😺"),
+        ("',:{}[] '", ",:{}[] "),
+    ] {
+        let graph = plan(
+            [
+                memory(0, &["u", "n"]),
+                select(0, &[("whole", 3), ("member", 4), ("null", 5)]),
+            ],
+            [
+                col("u"),
+                col("n"),
+                ExprNode::Struct {
+                    fields: vec![named(name, 0), named("n", 1)],
+                },
+                ExprNode::Cast {
+                    expr: 2,
+                    dtype: format!("Struct({{{repr}: Float32, 'n': Null}})"),
+                    source_dtype: Some(format!("Struct({{{repr}: Int64, 'n': Int64}})")),
+                    options: Some(1),
+                },
+                field(3, name),
+                field(3, "n"),
+            ],
+        );
+        let out = analyze(&graph).unwrap();
+        assert_fields(&out, "whole", &["u"]);
+        assert_fields(&out, "member", &["u"]);
+        assert_fields(&out, "null", &[]);
+    }
+}
+
+#[test]
+fn projected_member_cast_preserves_only_infallible_outer_validity() {
+    for (source, target, expected) in [
+        ("UInt128", "Float16", vec!["u"]),
+        ("Int64", "Float32", vec!["u"]),
+        ("Int64", "Int8", vec!["u", "v"]),
+        ("Int64", "UInt64", vec!["u", "v"]),
+        ("Float64", "Int64", vec!["u", "v"]),
+        ("String", "Int64", vec!["u", "v"]),
+        ("Array(String, shape=(2,))", "List(Int64)", vec!["u"]),
+        ("List(Int64)", "Array(Int64, shape=(2,))", vec!["u", "v"]),
+    ] {
+        let graph = plan(
+            [
+                memory(0, &["u", "v"]),
+                select(0, &[("s", 3), ("v", 4)]),
+                select(1, &[("out", 8)]),
+            ],
+            [
+                col("u"),
+                ExprNode::Literal {
+                    dtype: source.into(),
+                    value: if source.starts_with("Array") || source.starts_with("List") {
+                        "[0, 0]"
+                    } else {
+                        "0"
+                    }
+                    .into(),
+                    is_series: false,
+                    known_len: None,
+                    non_null: Some(true),
+                },
+                function("fill_null", vec![0, 1], FunctionHeight::Elementwise),
+                ExprNode::Struct {
+                    fields: vec![named("m", 2)],
+                },
+                col("v"),
+                col("s"),
+                ExprNode::Cast {
+                    expr: 5,
+                    dtype: format!("Struct({{'m': {target}}})"),
+                    source_dtype: Some(format!("Struct({{'m': {source}}})")),
+                    options: Some(1),
+                },
+                field(6, "m"),
+                function("coalesce", vec![7, 4], FunctionHeight::Elementwise),
+            ],
+        );
+        assert_fields(&analyze(&graph).unwrap(), "out", &expected);
     }
 }

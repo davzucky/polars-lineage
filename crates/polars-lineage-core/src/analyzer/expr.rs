@@ -284,7 +284,7 @@ enum DtypeSource<'a> {
     Display(&'a str),
 }
 
-type StructLayout<'a> = Vec<(&'a str, Vec<DtypeSource<'a>>)>;
+type StructLayout<'a> = Vec<(String, Vec<DtypeSource<'a>>)>;
 
 enum StructSortSource {
     Inline { sorted: ExprId, receiver: ExprId },
@@ -3161,55 +3161,116 @@ impl<'a> Expressions<'a> {
         }
     }
 
-    // Polars matches struct fields by name. A missing target member is null,
-    // including when every target name differs from the input.
+    fn cast_value(
+        &self,
+        id: Option<ExprId>,
+        target: &str,
+        mut value: Provenance,
+        source: Option<&str>,
+        strict: bool,
+    ) -> Provenance {
+        if target == "Null" {
+            return Provenance::all_null();
+        }
+        let description = format!("cast to {target}");
+        let preserves = strict
+            || (value.zero_or_one.is_some() && zero_or_one_dtype(target))
+            || source.is_some_and(|from| cast_preserves_outer_nulls(from, target))
+            || (target.starts_with("Struct({") && value.members.is_some());
+        let padding = value.padding_is_only_null_source();
+        let mask = value.mask_identity.clone();
+        let non_null = value.outer_non_null;
+        let all_null = value.outer_all_null;
+        let nulls = value.outer_nulls.clone();
+        let members = self
+            .cast_struct_members(id, target, &value, source, strict)
+            .map(|fields| (fields, value.outer_null_sources()));
+        let positional = preserves.then(|| value.take_positional_nulls()).flatten();
+        let mut cast = if let Some((fields, validity)) = members {
+            value.rebuild_cast_struct(fields, validity)
+        } else if is_list_dtype(target) {
+            value.transform_struct(&description)
+        } else {
+            value
+                .into_list_value()
+                .direct(Transformation, &description, false)
+        };
+        cast.outer_all_null = all_null;
+        cast.outer_non_null = preserves && non_null;
+        cast.outer_nulls = preserves.then_some(nulls).flatten();
+        if preserves {
+            cast.mask_identity = mask;
+            cast.padding_base_non_null = padding;
+        }
+        cast.restore_positional_nulls(positional);
+        if let Some(width) = array_width(target).or_else(|| {
+            target
+                .starts_with("List(")
+                .then(|| source.and_then(array_width))
+                .flatten()
+        }) {
+            cast.fixed_list_len = Some(width);
+            if preserves && source.and_then(array_width).is_some() {
+                cast.list_length = Some(Rc::new(cast.outer_null_sources()));
+            }
+        }
+        cast
+    }
+
+    // Polars matches fields by name and supplies null for each missing target member.
     fn cast_struct_members(
         &self,
-        id: ExprId,
+        id: Option<ExprId>,
         target: &str,
         source: &Provenance,
         source_dtype: Option<&str>,
         strict: bool,
     ) -> Option<Columns> {
         let targets = display_struct_fields(target)?;
-        let ExprNode::Struct { fields } = self.unaliased(id).ok()? else {
-            return None;
-        };
-        let inputs: BTreeMap<_, _> = fields
-            .iter()
-            .map(|f| (f.output_name.as_str(), f.expr))
-            .collect();
-        let source_fields: BTreeMap<_, _> = source_dtype
+        let known = source.members.as_ref();
+        let inputs = id.and_then(|id| match self.unaliased(id).ok()? {
+            ExprNode::Struct { fields } => Some(
+                fields
+                    .iter()
+                    .map(|f| (f.output_name.as_str(), f.expr))
+                    .collect::<BTreeMap<_, _>>(),
+            ),
+            _ => None,
+        });
+        let source_fields = source_dtype
             .and_then(display_struct_fields)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .collect();
+            .and_then(|fields| fields.collect::<Option<BTreeMap<_, _>>>());
+        if known.is_none() && source_fields.is_none() {
+            return None;
+        }
         let mut members = Columns::new();
         for field in targets {
             let (name, dtype) = field?;
-            let Some(&inner) = inputs.get(name) else {
-                members.insert(name.to_owned(), Provenance::all_null());
-                continue;
+            let missing = source_fields
+                .as_ref()
+                .is_some_and(|fs| !fs.contains_key(&name))
+                || (known.is_some_and(|fs| !fs.contains_key(&name))
+                    && source.opaque_members.is_none());
+            let member = if missing || dtype == "Null" {
+                Provenance::all_null()
+            } else {
+                let inner = inputs
+                    .as_ref()
+                    .and_then(|fs| fs.get(name.as_str()))
+                    .copied();
+                let from = source_fields
+                    .as_ref()
+                    .and_then(|fs| fs.get(&name).copied())
+                    .or_else(|| inner.and_then(|id| self.integer_dtype(id)));
+                self.cast_value(
+                    inner,
+                    dtype,
+                    source.struct_field(&name, "as_struct").observe_nulls(),
+                    from,
+                    strict,
+                )
             };
-            let value = source.struct_field(name, "as_struct");
-            let from = source_fields
-                .get(name)
-                .copied()
-                .or_else(|| self.integer_dtype(inner));
-            let nested = self.cast_struct_members(inner, dtype, &value, from, strict);
-            let non_null = value.outer_non_null
-                && (strict || from.is_some_and(|from| cast_preserves_outer_nulls(from, dtype)));
-            let null = value.outer_all_null || self.is_untyped_null(inner);
-            let mut cast = value.into_list_value().observe_nulls().direct(
-                Transformation,
-                &format!("cast to {dtype}"),
-                false,
-            );
-            cast.outer_non_null = non_null;
-            cast.outer_all_null = null;
-            cast.members = nested.map(Rc::new);
-            members.insert(name.to_owned(), cast);
+            members.insert(name, member);
         }
         Some(members)
     }
@@ -3306,7 +3367,7 @@ impl<'a> Expressions<'a> {
                 DtypeSource::Expr(id) => match self.unaliased(id).ok()? {
                     ExprNode::Struct { fields } => fields
                         .iter()
-                        .map(|f| (f.output_name.as_str(), DtypeSource::Expr(f.expr)))
+                        .map(|f| (f.output_name.clone(), DtypeSource::Expr(f.expr)))
                         .collect(),
                     _ => return None,
                 },
@@ -3316,7 +3377,7 @@ impl<'a> Expressions<'a> {
                 DtypeSource::Field(field) if field.dtype == "Struct" => field
                     .children
                     .iter()
-                    .map(|f| (f.name.as_str(), DtypeSource::Field(f)))
+                    .map(|f| (f.name.clone(), DtypeSource::Field(f)))
                     .collect(),
                 _ => return None,
             };
@@ -3389,12 +3450,15 @@ impl<'a> Expressions<'a> {
         let mut scopes = rank.preceding.to_vec();
         for (name, dtype) in fields {
             let (Some(member), Some(source)) = (
-                Rc::make_mut(members).get_mut(name),
-                original_members.get(name),
+                Rc::make_mut(members).get_mut(&name),
+                original_members.get(&name),
             ) else {
                 continue;
             };
-            let member_scope = rank.scope.as_ref().and_then(|rows| rows.member_scope(name));
+            let member_scope = rank
+                .scope
+                .as_ref()
+                .and_then(|rows| rows.member_scope(&name));
             let preceding = scopes.len();
             scopes.extend(member_scope.iter().cloned());
             let nested = self.struct_dtype_fields(dtype.clone()).filter(|fields| {
@@ -3404,7 +3468,7 @@ impl<'a> Expressions<'a> {
                     .is_some_and(|m| m.len() == fields.len())
                     && source.members.as_ref().is_some_and(|m| {
                         m.len() == fields.len()
-                            && fields.iter().all(|(name, _)| m.contains_key(*name))
+                            && fields.iter().all(|(name, _)| m.contains_key(name))
                     })
             });
             let full_order = || {
@@ -3472,7 +3536,7 @@ impl<'a> Expressions<'a> {
                     .filter(|fields| {
                         source.members.as_ref().is_some_and(|m| {
                             m.len() == fields.len()
-                                && fields.iter().all(|(name, _)| m.contains_key(*name))
+                                && fields.iter().all(|(name, _)| m.contains_key(name))
                         })
                     })
                 {
@@ -4741,17 +4805,13 @@ impl<'a> Expressions<'a> {
                 source_dtype,
             } => {
                 let value = self.get(*expr).with_exposed_join_nullability();
-                let mut value = if dtype_is_exact(dtype, 0, ExactDtype::Summable)
+                let value = if dtype_is_exact(dtype, 0, ExactDtype::Summable)
                     || dtype.starts_with("Float")
                 {
                     value
                 } else {
                     value.expose_zero_padding()
                 };
-                let outer_non_null = value.outer_non_null;
-                let outer_all_null = value.outer_all_null;
-                let padding_base_non_null = value.padding_is_only_null_source();
-                let outer_nulls = value.outer_nulls.clone();
                 let constant = value.zero_or_one.filter(|_| zero_or_one_dtype(dtype));
                 let unique = value.unique_values
                     && *options == Some(0)
@@ -4772,35 +4832,13 @@ impl<'a> Expressions<'a> {
                     .then(|| value.shifted_union_count.clone())
                     .flatten();
                 let description = format!("cast to {dtype}");
-                // Struct-to-struct casts convert the fields independently and copy the
-                // container validity, even when a non-strict member cast fails.
-                let preserves_nulls = *options == Some(0)
-                    || constant.is_some()
-                    || source_dtype
-                        .as_deref()
-                        .is_some_and(|from| cast_preserves_outer_nulls(from, dtype))
-                    || (dtype.starts_with("Struct({")
-                        && matches!(self.unaliased(*expr)?, ExprNode::Struct { .. }));
-                let positional_nulls = preserves_nulls
-                    .then(|| value.take_positional_nulls())
-                    .flatten();
-                let members = self.cast_struct_members(
-                    *expr,
+                let mut cast = self.cast_value(
+                    Some(*expr),
                     dtype,
-                    &value,
+                    value,
                     source_dtype.as_deref(),
                     *options == Some(0),
                 );
-                let mut cast = if is_list_dtype(dtype) {
-                    value.transform_struct(&description)
-                } else {
-                    value
-                        .into_list_value()
-                        .direct(Transformation, &description, false)
-                };
-                if let Some(members) = members {
-                    cast.members = Some(Rc::new(members));
-                }
                 // The visitor marks strict and proven infallible casts as option 0.
                 cast.zero_or_one = constant;
                 cast.unique_values = unique;
@@ -4819,20 +4857,6 @@ impl<'a> Expressions<'a> {
                 });
                 cast.union_null_counts = union_null_counts;
                 cast.shifted_union_count = shifted_union_count;
-                cast.outer_all_null = outer_all_null;
-                if preserves_nulls {
-                    cast.padding_base_non_null = padding_base_non_null;
-                    cast.outer_non_null = outer_non_null;
-                    cast.outer_nulls = outer_nulls;
-                    cast.restore_positional_nulls(positional_nulls);
-                    cast.mask_identity = self.get(*expr).mask_identity;
-                } else {
-                    cast.outer_non_null = false;
-                    cast.outer_nulls = None;
-                }
-                if let Some(width) = array_width(dtype) {
-                    cast.fixed_list_len = Some(width);
-                }
                 cast
             }
             ExprNode::ConcatList { args, length_args }
@@ -6925,6 +6949,10 @@ fn integer_dtype_bounds(dtype: &str) -> Option<(i128, i128)> {
 fn cast_preserves_outer_nulls(source: &str, target: &str) -> bool {
     source == target
         || lossless_numeric_cast(source, target)
+        || ((integer_dtype_bounds(source).is_some() || source == "UInt128")
+            && matches!(target, "Float16" | "Float32" | "Float64"))
+        || ((integer_dtype_bounds(source).is_some() || source == "UInt128") && target == "String")
+        || (array_width(source).is_some() && target.starts_with("List("))
         || (source.starts_with("List(") && target.starts_with("List("))
         || (source.starts_with("Struct({") && target.starts_with("Struct({"))
         || array_width(source)
@@ -7480,14 +7508,51 @@ fn struct_dtype_is_exact(fields: &str, kind: ExactDtype) -> bool {
         .all(|field| field.is_some_and(|(_, dtype)| dtype_is_exact(dtype, 0, kind)))
 }
 
-fn display_struct_fields(dtype: &str) -> Option<impl Iterator<Item = Option<(&str, &str)>>> {
+fn display_struct_fields(dtype: &str) -> Option<impl Iterator<Item = Option<(String, &str)>>> {
     let fields = dtype.strip_prefix("Struct({")?.strip_suffix("})")?;
     Some(struct_dtype_parts(fields).map(|part| {
         let (quoted, dtype) = part?;
-        let name = quoted.get(1..quoted.len().checked_sub(1)?)?;
-        // Escaped Python repr names need decoding; leave those layouts conservative.
-        (!name.contains('\\')).then_some((name, dtype))
+        Some((decode_field_name(quoted)?, dtype))
     }))
+}
+
+fn decode_field_name(quoted: &str) -> Option<String> {
+    let quote = quoted.chars().next()?;
+    let mut chars = quoted.strip_prefix(quote)?.strip_suffix(quote)?.chars();
+    let mut result = String::new();
+    while let Some(ch) = chars.next() {
+        result.push(if ch != '\\' {
+            ch
+        } else {
+            match chars.next()? {
+                esc @ ('\\' | '\'' | '"') => esc,
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                '0' => '\0',
+                esc @ ('x' | 'u' | 'U') => {
+                    let hex = if esc == 'u' && chars.as_str().starts_with('{') {
+                        chars.next();
+                        let (digits, rest) = chars.as_str().split_once('}')?;
+                        chars = rest.chars();
+                        digits
+                    } else {
+                        let len = match esc {
+                            'x' => 2,
+                            'u' => 4,
+                            _ => 8,
+                        };
+                        let digits = chars.as_str().get(..len)?;
+                        chars = chars.as_str()[len..].chars();
+                        digits
+                    };
+                    char::from_u32(u32::from_str_radix(hex, 16).ok()?)?
+                }
+                _ => return None,
+            }
+        });
+    }
+    Some(result)
 }
 
 fn struct_dtype_parts(fields: &str) -> impl Iterator<Item = Option<(&str, &str)>> {
