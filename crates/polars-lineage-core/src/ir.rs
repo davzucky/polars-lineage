@@ -373,6 +373,9 @@ pub enum ExprNode {
     },
     Cast {
         expr: ExprId,
+        /// Resolved input layout for member-wise struct casts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_dtype: Option<String>,
         dtype: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         options: Option<u8>,

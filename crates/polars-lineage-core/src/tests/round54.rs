@@ -34,6 +34,7 @@ fn positioned_window_masks_survive_value_transforms_and_projection() {
             right: 4,
         },
         ExprNode::Cast {
+            source_dtype: None,
             expr: 6,
             dtype: "Int32".into(),
             options: Some(0),
@@ -142,6 +143,7 @@ fn complete_gather_and_value_sort_preserve_null_counts() {
             },
             agg("count", 16),
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 7,
                 dtype: "Int8".into(),
                 options: Some(1),
@@ -245,6 +247,7 @@ fn distinct_and_constant_flags_only_read_partitions_when_needed() {
             joined,
             agg("first", 14),
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 18,
                 dtype: "Float16".into(),
                 options: Some(0),

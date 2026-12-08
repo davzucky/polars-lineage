@@ -203,19 +203,24 @@ impl<'py> Walker<'_, 'py> {
                 }
             }
             if let ExprNode::Cast {
+                source_dtype,
                 expr,
                 dtype,
-                options: Some(options @ (1 | 2)),
+                options,
             } = &mut node
             {
-                let source = self.in_expr_scope(scope, || {
-                    Ok(self.nt.call_method1("get_dtype", (*expr,)).ok())
-                })?;
-                if let Some(source) = source {
-                    if infallible_numeric_cast(&string(&source)?, dtype) {
-                        // Polars can lower strict widenings to overflowing casts.
-                        // All cast modes agree for a proven widening.
-                        *options = 0;
+                if matches!(options, Some(1 | 2)) {
+                    let source = self.in_expr_scope(scope, || {
+                        Ok(self.nt.call_method1("get_dtype", (*expr,)).ok())
+                    })?;
+                    if let Some(source) = source {
+                        if dtype.starts_with("Struct({") {
+                            *source_dtype = Some(string(&source)?);
+                        } else if infallible_numeric_cast(&string(&source)?, dtype) {
+                            // Polars can lower strict widenings to overflowing casts.
+                            // All cast modes agree for a proven widening.
+                            *options = Some(0);
+                        }
                     }
                 }
             }
@@ -645,7 +650,11 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                 non_null: Some(non_null),
                 value: string(&value)?,
                 // Lists carry their width even when they are scalar literals.
-                dtype: if is_series || scalar_option(&value) || value.cast::<PyList>().is_ok() {
+                dtype: if is_series
+                    || scalar_option(&value)
+                    || value.cast::<PyList>().is_ok()
+                    || string(&dtype.call_method0("base_type")?)? == "Struct"
+                {
                     string(&dtype)?
                 } else {
                     String::new()
@@ -662,6 +671,7 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
             right: attr(expr, "right")?,
         },
         "Cast" => ExprNode::Cast {
+            source_dtype: None,
             options: Some(attr(expr, "options")?),
             expr: attr(expr, "expr")?,
             dtype: string(&expr.getattr("dtype")?)?,
@@ -1568,6 +1578,7 @@ fn recover_builtin(
                 }
             }
             ("", "cast" | "strict_cast", dtype) => ExprNode::Cast {
+                source_dtype: None,
                 options: None,
                 expr,
                 dtype: dtype.into(),

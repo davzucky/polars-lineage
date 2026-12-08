@@ -551,6 +551,8 @@ impl Provenance {
             for part in &mut parts {
                 if part.members.is_none() {
                     let mut fallback = part.clone();
+                    // A valid container may hold a null member.
+                    fallback.outer_non_null = false;
                     fallback.inferred |= !part.is_empty() || part.nullability.is_some();
                     part.struct_container_inferred |= fallback.inferred;
                     part.opaque_members = Some(Rc::new(fallback));

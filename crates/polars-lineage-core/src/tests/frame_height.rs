@@ -990,6 +990,7 @@ fn slice_and_reverse_distinguish_selected_rows_from_null_padding() {
             binary("Plus", 0, 3),
             agg("sum", 12),
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 0,
                 dtype: "Int32".into(),
                 options: Some(0),
@@ -1673,6 +1674,7 @@ fn padding_pairs_observe_alignment_and_zero_padding_survives_projection() {
             agg("len", 17),
             function("BooleanFunction.IsNotNull", vec![0], Elementwise),
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 19,
                 dtype: "Int32".into(),
                 options: Some(0),
@@ -1860,6 +1862,7 @@ fn integer_divisors_and_gather_indices_can_nullify_non_null_values() {
                 FunctionHeight::Elementwise,
             ),
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 1,
                 dtype: "Int64".into(),
                 options: Some(0),
@@ -1982,6 +1985,7 @@ fn sorted_padding_and_zero_masks_survive_materialization() {
         nulls_last: Some(nulls_last),
     };
     let cast = |expr| ExprNode::Cast {
+        source_dtype: None,
         expr,
         dtype: "Int64".into(),
         options: Some(0),
@@ -2323,11 +2327,13 @@ fn integer_zero_masks_are_aligned_with_nullable_numerators() {
             FunctionHeight::Elementwise,
         ),
         ExprNode::Cast {
+            source_dtype: None,
             expr: 4,
             dtype: "Int64".into(),
             options: Some(0),
         },
         ExprNode::Cast {
+            source_dtype: None,
             expr: 4,
             dtype: "Float32".into(),
             options: Some(0),
@@ -2476,6 +2482,7 @@ fn sorting_on_plain_partition_key_does_not_use_a_tie_breaker_for_count() {
 #[test]
 fn zero_divisors_depend_on_proven_operand_dtype() {
     let cast = |expr, dtype: &str| ExprNode::Cast {
+        source_dtype: None,
         expr,
         dtype: dtype.into(),
         options: Some(0),
@@ -2672,6 +2679,7 @@ fn padded_mask_wrappers_and_tied_extrema_observe_horizontal_height() {
             agg("count", 10),
             agg("min", 7),
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 7,
                 dtype: "Null".into(),
                 options: Some(1),
@@ -2685,6 +2693,7 @@ fn padded_mask_wrappers_and_tied_extrema_observe_horizontal_height() {
                 FunctionHeight::Elementwise,
             ),
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 17,
                 dtype: "Int64".into(),
                 options: Some(0),
@@ -2729,6 +2738,7 @@ fn float_functions_keep_divisors_non_null_without_assuming_non_null_inputs() {
                         FunctionHeight::Elementwise,
                     ),
                     ExprNode::Cast {
+                        source_dtype: None,
                         expr: if nullable { 0 } else { 2 },
                         dtype: "Float64".into(),
                         options: Some(0),
@@ -2901,6 +2911,7 @@ fn materialized_padding_supplies_null_free_masks_and_constant_reductions() {
                 FunctionHeight::Elementwise,
             ),
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 8,
                 dtype: "Int64".into(),
                 options: Some(0),
@@ -2917,6 +2928,7 @@ fn materialized_padding_supplies_null_free_masks_and_constant_reductions() {
             function("coalesce", vec![5, 3], FunctionHeight::Elementwise),
             agg("count", 19),
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 0,
                 dtype: "Null".into(),
                 options: Some(1),
@@ -3189,6 +3201,7 @@ fn union_counts_separate_null_and_non_null_membership() {
         [
             col("x"),
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 0,
                 dtype: "Null".into(),
                 options: Some(0),
@@ -3204,6 +3217,7 @@ fn union_counts_separate_null_and_non_null_membership() {
             agg("count", 4),
             literal(),
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 4,
                 dtype: "Int128".into(),
                 options: Some(0),
@@ -3469,6 +3483,7 @@ fn distinct_flag_reductions_ignore_order_only_for_the_complete_multiset_or_match
                 FunctionHeight::Preserving,
             ),
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 3,
                 dtype: "Int64".into(),
                 options: Some(0),
@@ -3557,6 +3572,7 @@ fn non_null_float_arithmetic_can_make_nan_without_making_nulls() {
                 FunctionHeight::Elementwise,
             ),
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 1,
                 dtype: "Float64".into(),
                 options: Some(0),
@@ -3576,6 +3592,7 @@ fn non_null_float_arithmetic_can_make_nan_without_making_nulls() {
             binary("Modulus", 1, 1),
             agg("null_count", 9),
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 1,
                 dtype: "Int64".into(),
                 options: Some(0),
@@ -3805,6 +3822,7 @@ fn filter_cast_cycles_report_an_expression_error() {
     let graph = plan(
         [memory(0, &["x"]), filter(0, 0, &["x"])],
         [ExprNode::Cast {
+            source_dtype: None,
             expr: 0,
             dtype: "Boolean".into(),
             options: Some(0),

@@ -75,19 +75,9 @@ impl Walker<'_, '_> {
         // get_schema materializes a fresh dict. Remove fields already charged on an
         // input, but charge each independent source (including opaque IPC) in full.
         let fields = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
-        if matches!(
+        if !matches!(
             node_kind,
-            Some(
-                "Join"
-                    | "GroupBy"
-                    | "Select"
-                    | "Reduce"
-                    | "HStack"
-                    | "Union"
-                    | "HConcat"
-                    | "SimpleProjection"
-                    | "MergeSorted"
-            )
+            Some("Scan" | "DataFrameScan" | "PythonScan" | "ExtContext")
         ) {
             for input in self.occurrence_inputs(node)? {
                 self.nt.call_method1("set_node", (input,))?;

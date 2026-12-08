@@ -233,6 +233,7 @@ fn literal_slice_and_exploded_uniqueness_preserve_constant_facts() {
                 function("BooleanFunction.IsFirstDistinct", vec![0], Preserving),
                 window(5, 1, vec![], false),
                 ExprNode::Cast {
+                    source_dtype: None,
                     expr: 6,
                     dtype: "Float16".into(),
                     options: Some(0),

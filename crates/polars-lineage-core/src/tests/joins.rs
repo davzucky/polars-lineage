@@ -138,6 +138,7 @@ fn right_join_uses_resolved_schema_to_coalesce_cast_keys() {
             [
                 col("id"),
                 ExprNode::Cast {
+                    source_dtype: None,
                     options: None,
                     expr: 0,
                     dtype: "Int64".into(),
@@ -363,6 +364,7 @@ fn computed_keys_disable_coalescing_and_keep_their_source_dependencies() {
         [
             col("id"),
             ExprNode::Cast {
+                source_dtype: None,
                 options: None,
                 expr: 0,
                 dtype: "Int32".into(),
@@ -1947,6 +1949,7 @@ fn outer_join_distinct_reductions_follow_preserved_rows_through_projection() {
             ),
             (
                 ExprNode::Cast {
+                    source_dtype: None,
                     expr: 1,
                     dtype: "Int128".into(),
                     options: Some(0),
@@ -1955,6 +1958,7 @@ fn outer_join_distinct_reductions_follow_preserved_rows_through_projection() {
             ),
             (
                 ExprNode::Cast {
+                    source_dtype: None,
                     expr: 1,
                     dtype: "Int8".into(),
                     options: Some(2),

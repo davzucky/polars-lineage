@@ -214,6 +214,7 @@ fn self_sort_and_reverse_keep_validity_contiguous() {
 fn singleton_slice_endpoints_survive_numeric_casts() {
     for dtype in ["Float16", "Float32", "Int64"] {
         let cast = |expr| ExprNode::Cast {
+            source_dtype: None,
             expr,
             dtype: dtype.into(),
             options: Some(0),

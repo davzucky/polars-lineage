@@ -287,6 +287,7 @@ fn projected_singleton_keeps_both_distinct_endpoints() {
                 length: 3,
             },
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 6,
                 dtype: "Float16".into(),
                 options: Some(0),
@@ -656,6 +657,7 @@ fn projected_cast_arm_uses_the_target_field_order_and_types() {
             (
                 22,
                 ExprNode::Cast {
+                    source_dtype: None,
                     expr: 21,
                     dtype: format!("Struct({{'inner': Struct({{'x': {dtype}, 'y': Int64}})}})"),
                     options: Some(0),
@@ -673,5 +675,86 @@ fn projected_cast_arm_uses_the_target_field_order_and_types() {
         ]);
         let out = analyze(&graph).unwrap();
         assert_fields(&out, "first", &expected);
+    }
+}
+
+#[test]
+fn literal_struct_layout_resolves_through_conditional_fields() {
+    for (dtype, expected) in [
+        ("Int64", vec!["p", "x"]),
+        ("Float64", vec!["p", "x", "y", "z"]),
+    ] {
+        for non_null in [false, true] {
+            let mut graph = conditional_endpoint_plan();
+            graph.exprs.extend([
+                (
+                    19,
+                    ExprNode::Struct {
+                        fields: vec![named("inner", 6)],
+                    },
+                ),
+                (
+                    20,
+                    ExprNode::Literal {
+                        dtype: format!("Struct({{'inner': Struct({{'x': {dtype}, 'y': Int64}})}})"),
+                        value: if non_null { "{'inner': None}" } else { "null" }.into(),
+                        is_series: false,
+                        known_len: None,
+                        non_null: Some(non_null),
+                    },
+                ),
+                (
+                    21,
+                    ExprNode::Ternary {
+                        predicate: 0,
+                        truthy: 20,
+                        falsy: 19,
+                    },
+                ),
+                (8, field(21, "inner")),
+            ]);
+            assert_fields(&analyze(&graph).unwrap(), "first", &expected);
+        }
+    }
+}
+
+#[test]
+fn promoted_null_preserves_only_proven_valid_siblings() {
+    for (filled, strict, dtype, expected) in [
+        (true, false, "Int64", vec!["u"]),
+        (true, false, "Int128", vec!["u"]),
+        (true, true, "Int8", vec!["u"]),
+        (true, false, "Int8", vec!["u", "v"]),
+        (false, true, "Int64", vec!["u", "v"]),
+    ] {
+        let graph = plan(
+            [memory(0, &["u", "v"]), select(0, &[("out", 9)])],
+            [
+                col("u"),
+                col("v"),
+                zero(),
+                ExprNode::Literal {
+                    dtype: "Null".into(),
+                    value: "null".into(),
+                    is_series: false,
+                    known_len: None,
+                    non_null: Some(false),
+                },
+                function("fill_null", vec![0, 2], FunctionHeight::Elementwise),
+                ExprNode::Struct {
+                    fields: vec![named("n", 3), named("m", if filled { 4 } else { 0 })],
+                },
+                ExprNode::Cast {
+                    expr: 5,
+                    dtype: format!("Struct({{'n': Struct({{'k': Int64}}), 'm': {dtype}}})"),
+                    source_dtype: Some("Struct({'n': Null, 'm': Int64})".into()),
+                    options: Some(if strict { 0 } else { 1 }),
+                },
+                field(6, "m"),
+                field(6, "n"),
+                function("coalesce", vec![7, 1], FunctionHeight::Elementwise),
+            ],
+        );
+        assert_fields(&analyze(&graph).unwrap(), "out", &expected);
     }
 }

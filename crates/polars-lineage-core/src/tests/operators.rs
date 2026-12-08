@@ -246,6 +246,7 @@ fn group_by_keeps_direct_keys_and_aggregations_and_indirect_grouping() {
             col("b"),
             col("c"),
             ExprNode::Cast {
+                source_dtype: None,
                 options: None,
                 expr: 1,
                 dtype: "Int32".into(),
@@ -654,6 +655,7 @@ fn unnest_with_child_schema_infers_fields_when_member_provenance_was_lost() {
                 fields: vec![named("a", 0), named("b", 1)],
             },
             ExprNode::Cast {
+                source_dtype: None,
                 options: None,
                 expr: 2,
                 dtype: "Struct".into(),
@@ -865,6 +867,7 @@ fn cast_preserves_each_masking_state_after_a_union() {
                 height: FunctionHeight::Elementwise,
             },
             ExprNode::Cast {
+                source_dtype: None,
                 options: None,
                 expr: 0,
                 dtype: "String".into(),
@@ -1088,6 +1091,7 @@ fn unpivot_keeps_opaque_struct_fallback_for_later_and_unknown_fields() {
                     fields: vec![named("extra", 1)],
                 },
                 ExprNode::Cast {
+                    source_dtype: None,
                     options: None,
                     expr: 4,
                     dtype: "Struct({'extra': Int64})".into(),
@@ -1928,6 +1932,7 @@ fn union_keeps_origins_of_consumed_structs() {
             function("StructFunction.JsonEncode"),
             function("hash"),
             ExprNode::Cast {
+                source_dtype: None,
                 options: None,
                 expr: 1,
                 dtype: "String".into(),
@@ -2016,6 +2021,7 @@ fn strict_concat_struct_extraction_keeps_height_from_filtered_sibling() {
                 name: "k".into(),
             },
             ExprNode::Cast {
+                source_dtype: None,
                 options: None,
                 expr: 9,
                 dtype: "Int64".into(),

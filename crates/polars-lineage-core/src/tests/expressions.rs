@@ -60,6 +60,7 @@ fn binary_and_cast_resolve_both_columns_without_identity_steps() {
             right: 1,
         },
         ExprNode::Cast {
+            source_dtype: None,
             options: None,
             expr: 2,
             dtype: "Float64".into(),
@@ -159,6 +160,7 @@ fn masking_is_inherited_after_an_earlier_unmasked_transformation() {
     let out = expressions([
         col("a"),
         ExprNode::Cast {
+            source_dtype: None,
             options: None,
             expr: 0,
             dtype: "UInt64".into(),
@@ -170,6 +172,7 @@ fn masking_is_inherited_after_an_earlier_unmasked_transformation() {
             height: FunctionHeight::Elementwise,
         },
         ExprNode::Cast {
+            source_dtype: None,
             options: None,
             expr: 2,
             dtype: "String".into(),
@@ -266,6 +269,7 @@ fn expression_filter_controls_stay_indirect_after_a_cast() {
         col("b"),
         ExprNode::Filter { input: 0, by: 1 },
         ExprNode::Cast {
+            source_dtype: None,
             options: None,
             expr: 2,
             dtype: "UInt64".into(),
@@ -347,6 +351,7 @@ fn opaque_expression_propagates_inferred_confidence() {
             referenced_columns: vec!["c".into(), "a".into()],
         },
         ExprNode::Cast {
+            source_dtype: None,
             options: None,
             expr: 0,
             dtype: "String".into(),
@@ -1207,6 +1212,7 @@ fn invariant_reductions_strip_only_permutations_of_their_receiver() {
                     stable: None,
                 },
                 ExprNode::Cast {
+                    source_dtype: None,
                     options: None,
                     expr: 4,
                     dtype: "Float64".into(),
@@ -1452,6 +1458,7 @@ fn stable_sort_by_shares_cast_keys_across_projections() {
         }),
     };
     let cast = |expr| ExprNode::Cast {
+        source_dtype: None,
         options: None,
         expr,
         dtype: "Float64".into(),
@@ -2177,6 +2184,7 @@ fn strict_cast_keeps_a_non_null_length_out_of_the_product_null_mask() {
             },
             function("ListFunction.Length", 4),
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 5,
                 dtype: "Float64".into(),
                 options: Some(0),
@@ -2195,6 +2203,7 @@ fn strict_cast_keeps_a_non_null_length_out_of_the_product_null_mask() {
     graph.exprs.insert(
         6,
         ExprNode::Cast {
+            source_dtype: None,
             expr: 5,
             dtype: "Int8".into(),
             options: Some(1),
@@ -2828,6 +2837,7 @@ fn scalar_windows_observe_sorted_key_permutation_only_when_needed() {
                         rolling: false,
                     },
                     ExprNode::Cast {
+                        source_dtype: None,
                         expr: 7,
                         dtype: "Int64".into(),
                         options: None,
@@ -3702,6 +3712,7 @@ fn list_lengths_mask_original_values() {
             right: 3,
         },
         ExprNode::Cast {
+            source_dtype: None,
             expr: 2,
             dtype: "Int64".into(),
             options: Some(0),
@@ -4329,6 +4340,7 @@ fn masked_list_aggregation_absorbs_transformed_receiver_null_path() {
     let result = expressions([
         col("a"),
         ExprNode::Cast {
+            source_dtype: None,
             expr: 0,
             dtype: "List(Int64)".into(),
             options: None,
@@ -4539,6 +4551,7 @@ fn materialized_reverse_respects_row_and_partition_boundaries() {
                 args: vec![17],
             },
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 5,
                 dtype: "Int16".into(),
                 options: Some(0),
@@ -4681,6 +4694,7 @@ fn list_aggregation_height_distinguishes_anchored_and_broadcast_bodies() {
                 non_null: Some(false),
             },
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 12,
                 dtype: "List(Int64)".into(),
                 options: Some(0),
@@ -5729,6 +5743,7 @@ fn group_reductions_only_observe_order_that_pairs_payloads_with_keys() {
     graph.exprs.insert(
         16,
         ExprNode::Cast {
+            source_dtype: None,
             expr: 0,
             dtype: "Float64".into(),
             options: Some(0),
@@ -5769,6 +5784,7 @@ fn group_reductions_only_observe_order_that_pairs_payloads_with_keys() {
         graph.exprs.insert(
             16,
             ExprNode::Cast {
+                source_dtype: None,
                 expr: 17,
                 dtype: dtype.into(),
                 options: Some(0),

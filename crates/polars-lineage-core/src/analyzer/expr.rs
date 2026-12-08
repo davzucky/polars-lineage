@@ -281,7 +281,7 @@ enum ExactDtype {
 enum DtypeSource<'a> {
     Expr(ExprId),
     Field(&'a FieldSchema),
-    Cast(&'a str),
+    Display(&'a str),
 }
 
 type StructLayout<'a> = Vec<(&'a str, Vec<DtypeSource<'a>>)>;
@@ -1956,7 +1956,7 @@ impl<'a> Expressions<'a> {
                     for source in sources {
                         match source {
                             DtypeSource::Expr(field) => pending.push(child(field, depth, kind)),
-                            DtypeSource::Cast(dtype) if dtype_is_exact(dtype, depth, kind) => {}
+                            DtypeSource::Display(dtype) if dtype_is_exact(dtype, depth, kind) => {}
                             DtypeSource::Field(field)
                                 if field_has_exact_dtype(field, depth, kind) => {}
                             _ => return false,
@@ -2163,6 +2163,7 @@ impl<'a> Expressions<'a> {
                 expr,
                 dtype,
                 options,
+                ..
             } if matches!(dtype.as_str(), "Int64" | "UInt64" | "Int128")
                 || (*options == Some(0)
                     && matches!(
@@ -2502,8 +2503,11 @@ impl<'a> Expressions<'a> {
                 is_series: false,
                 dtype,
                 known_len,
+                non_null,
                 ..
-            } if !dtype.is_empty() => {
+            } if !dtype.is_empty()
+                && (!dtype.starts_with("Struct({") || *non_null == Some(false)) =>
+            {
                 *known_len = None;
                 vec![]
             }
@@ -3160,39 +3164,53 @@ impl<'a> Expressions<'a> {
     // A conditional supertype cast can turn a literal Null member into a
     // typed null struct. Keep that member separate from its siblings while
     // ordinary casts retain their conservative value and nullability facts.
-    fn null_promoted_members(
+    fn cast_struct_members(
         &self,
         id: ExprId,
         target: &str,
         source: &Provenance,
-    ) -> Option<Columns> {
-        if !target.strip_prefix("Struct({")?.contains("Struct({") {
-            return None;
-        }
+        source_dtype: Option<&str>,
+        strict: bool,
+    ) -> Option<(Columns, bool)> {
         let ExprNode::Struct { fields } = self.unaliased(id).ok()? else {
             return None;
         };
         let mut promoted = false;
         let mut members = Columns::new();
         let mut inputs = fields.iter();
+        let mut source_fields = source_dtype.and_then(display_struct_fields);
         for field in display_struct_fields(target)? {
             let (name, dtype) = field?;
             let input = inputs.next().filter(|input| input.output_name == name)?;
             let inner = input.expr;
             let value = source.struct_field(name, "as_struct");
-            let nested = self.null_promoted_members(inner, dtype, &value);
+            let from = source_fields
+                .as_mut()
+                .and_then(|fields| fields.next().flatten())
+                .filter(|(key, _)| *key == name)
+                .map(|(_, dtype)| dtype)
+                .or_else(|| self.integer_dtype(inner));
+            let nested = self.cast_struct_members(inner, dtype, &value, from, strict);
+            let non_null = value.outer_non_null
+                && (strict
+                    || from.is_some_and(|from| {
+                        from == dtype
+                            || lossless_numeric_cast(from, dtype)
+                            || (from.starts_with("Struct({") && dtype.starts_with("Struct({"))
+                    }));
             let null = dtype.starts_with("Struct({") && self.is_untyped_null(inner);
-            promoted |= null || nested.is_some();
+            promoted |= null || nested.as_ref().is_some_and(|(_, promoted)| *promoted);
             let mut cast = value.into_list_value().observe_nulls().direct(
                 Transformation,
                 &format!("cast to {dtype}"),
                 false,
             );
+            cast.outer_non_null = non_null;
             cast.outer_all_null = null;
-            cast.members = nested.map(Rc::new);
+            cast.members = nested.map(|(members, _)| Rc::new(members));
             members.insert(name.to_owned(), cast);
         }
-        promoted.then_some(members)
+        Some((members, promoted))
     }
 
     fn dtype_sources(
@@ -3243,9 +3261,10 @@ impl<'a> Expressions<'a> {
                         push_arms(id, self.reachable_fallbacks(args, grouped));
                         continue;
                     }
-                    // Value provenance comes from the cast operand. Ordering is defined
-                    // by the target layout even when the operand has a Null member.
-                    Cast { dtype, .. } if dtype.starts_with("Struct({") => DtypeSource::Cast(dtype),
+                    // Casts and typed literals expose their complete result layout.
+                    Cast { dtype, .. } | Literal { dtype, .. } if dtype.starts_with("Struct({") => {
+                        DtypeSource::Display(dtype)
+                    }
                     Struct { fields } if !path.is_empty() => {
                         let name = path.pop()?;
                         DtypeSource::Expr(fields.iter().find(|f| f.output_name == name)?.expr)
@@ -3256,12 +3275,12 @@ impl<'a> Expressions<'a> {
                     }
                     _ => return None,
                 },
-                DtypeSource::Cast(dtype) => {
+                DtypeSource::Display(dtype) => {
                     let Some(name) = path.pop() else {
                         resolved.push(source);
                         continue;
                     };
-                    DtypeSource::Cast(display_struct_fields(dtype)?.find_map(|field| {
+                    DtypeSource::Display(display_struct_fields(dtype)?.find_map(|field| {
                         let (key, dtype) = field?;
                         (key == name).then_some(dtype)
                     })?)
@@ -3290,8 +3309,8 @@ impl<'a> Expressions<'a> {
                         .collect(),
                     _ => return None,
                 },
-                DtypeSource::Cast(dtype) => display_struct_fields(dtype)?
-                    .map(|field| field.map(|(name, dtype)| (name, DtypeSource::Cast(dtype))))
+                DtypeSource::Display(dtype) => display_struct_fields(dtype)?
+                    .map(|field| field.map(|(name, dtype)| (name, DtypeSource::Display(dtype))))
                     .collect::<Option<_>>()?,
                 DtypeSource::Field(field) if field.dtype == "Struct" => field
                     .children
@@ -3411,7 +3430,9 @@ impl<'a> Expressions<'a> {
             } else {
                 let tie_safe = dtype.into_iter().all(|dtype| match dtype {
                     DtypeSource::Expr(id) => self.has_exact_dtype(id, 0, ExactDtype::TieSafeOrder),
-                    DtypeSource::Cast(dtype) => dtype_is_exact(dtype, 0, ExactDtype::TieSafeOrder),
+                    DtypeSource::Display(dtype) => {
+                        dtype_is_exact(dtype, 0, ExactDtype::TieSafeOrder)
+                    }
                     DtypeSource::Field(field) => {
                         field_has_exact_dtype(field, 0, ExactDtype::TieSafeOrder)
                     }
@@ -4716,6 +4737,7 @@ impl<'a> Expressions<'a> {
                 expr,
                 dtype,
                 options,
+                source_dtype,
             } => {
                 let value = self.get(*expr).with_exposed_join_nullability();
                 let mut value = if dtype_is_exact(dtype, 0, ExactDtype::Summable)
@@ -4749,12 +4771,30 @@ impl<'a> Expressions<'a> {
                     .then(|| value.shifted_union_count.clone())
                     .flatten();
                 let description = format!("cast to {dtype}");
-                let preserves_nulls = *options == Some(0) || constant.is_some();
+                // Struct-to-struct casts convert the fields independently and copy the
+                // container validity, even when a non-strict member cast fails.
+                let preserves_nulls = *options == Some(0)
+                    || constant.is_some()
+                    || (dtype.starts_with("Struct({")
+                        && (source_dtype
+                            .as_deref()
+                            .is_some_and(|d| d.starts_with("Struct({"))
+                            || matches!(self.unaliased(*expr)?, ExprNode::Struct { .. })));
                 let positional_nulls = preserves_nulls
                     .then(|| value.take_positional_nulls())
                     .flatten();
-                let promoted = if dtype.starts_with("Struct({") {
-                    self.null_promoted_members(*expr, dtype, &value)
+                let promoted = if dtype
+                    .strip_prefix("Struct({")
+                    .is_some_and(|d| d.contains("Struct({"))
+                {
+                    self.cast_struct_members(
+                        *expr,
+                        dtype,
+                        &value,
+                        source_dtype.as_deref(),
+                        *options == Some(0),
+                    )
+                    .and_then(|(members, promoted)| promoted.then_some(members))
                 } else {
                     None
                 };
