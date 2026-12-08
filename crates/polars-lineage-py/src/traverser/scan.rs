@@ -12,6 +12,8 @@ use super::{
 
 const MAX_EXPANDED_NODES: usize = 4_096;
 
+pub(super) type PhysicalOptions = (Option<String>, Option<String>, bool);
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct IpcScan {
     pub paths: Vec<String>,
@@ -202,24 +204,12 @@ impl<'py> Walker<'_, 'py> {
                     scan.include_file_paths.clone(),
                     scan.hive_enabled != Some(false),
                 ))
-            } else if let Some(resolved) = self
-                .resolved
-                .as_ref()
-                .filter(|_| self.physical_ipc_reader == Some(id))
-            {
-                // A Polars 2.1 cloud credential builder blocks DSL serialization.
-                // The resolved physical reader identifies its generated columns.
-                let fields: Vec<_> = schema.iter().map(|f| f.name.as_str()).collect();
-                self.nt
-                    .py()
-                    .import("polars_lineage._plan_shape")?
-                    .call_method1("_ipc_physical_options", (resolved, fields))?
-                    .extract()?
             } else {
-                None
+                self.physical_ipc_options.get(&id).cloned()
             };
             let unknown_options = options.is_none();
-            let (row_index, include_file_paths, possible_hive) = options.unwrap_or_default();
+            let (row_index, include_file_paths, possible_hive) =
+                options.unwrap_or((None, None, true));
             return Ok(PlanNode::UnresolvedIpcScan {
                 schema,
                 predicate,
@@ -338,8 +328,19 @@ impl<'py> Walker<'_, 'py> {
             |_, _, _| Ok(()),
         )?;
         if status != super::SerializationStatus::Complete {
-            if let (super::SerializationStatus::PickleBlocked, [id]) = (status, ids.as_slice()) {
-                self.physical_ipc_reader = Some(*id);
+            if let (super::SerializationStatus::PickleBlocked, Some(resolved)) =
+                (status, &self.resolved)
+            {
+                let mut schemas = BTreeMap::new();
+                for id in ids {
+                    self.nt.call_method1("set_node", (id,))?;
+                    let schema = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
+                    schemas.insert(id, schema.keys().extract::<Vec<String>>()?);
+                }
+                self.physical_ipc_options = py
+                    .import("polars_lineage._plan_shape")?
+                    .call_method1("_ipc_physical_options", (resolved, schemas))?
+                    .extract()?;
             }
             return Ok(BTreeMap::new());
         }
@@ -367,7 +368,11 @@ impl<'py> Walker<'_, 'py> {
             let pattern = scan.has_glob_pattern();
             let directory = scan.has_local_directory();
             align |= pattern || directory;
-            if (scan.glob && pattern) || directory || scan.hive_enabled == Some(true) {
+            if (scan.glob && pattern)
+                || directory
+                || scan.has_object_prefix()
+                || scan.hive_enabled == Some(true)
+            {
                 if scan.paths.iter().any(|p| is_cloud_uri(p)) {
                     unresolved.insert(index);
                     continue;
@@ -384,7 +389,9 @@ impl<'py> Walker<'_, 'py> {
         if unresolved.len() == serialized.len() && ids.len() != serialized.len() {
             return Ok(BTreeMap::new());
         }
-        if (!align && unresolved.is_empty()) || unresolved.len() == serialized.len() {
+        if (!align && unresolved.is_empty())
+            || (unresolved.len() == 1 && serialized.len() == 1 && ids.len() == 1)
+        {
             return Ok(consistent_scans(
                 ids.into_iter().zip(serialized.into_iter().map(Some)),
             ));
@@ -428,12 +435,21 @@ impl<'py> Walker<'_, 'py> {
             // A remote pattern or Hive scan can be impossible to expand here.
             // Validate each known peer against its own displayed occurrence.
             let verified = scans.iter().map(|description| {
-                if let Some(scan) = unresolved
+                if unresolved
                     .iter()
-                    .map(|&i| &serialized[i])
-                    .find(|scan| scan.paths.iter().any(|path| path == description.display))
+                    .any(|&i| serialized[i].paths.iter().any(|p| p == description.display))
                 {
-                    return (scan.hive_enabled == Some(true)).then(|| scan.clone());
+                    let mut matches = serialized.iter().filter(|s| {
+                        s.paths.iter().any(|p| p == description.display)
+                            && s.row_index.as_deref() == description.row_index
+                    });
+                    let first = matches.next()?;
+                    // A unique occurrence can be identified by its verified index.
+                    // Repeated URLs may differ even in options hidden by the visitor.
+                    return (matches.next().is_none()
+                        && first.paths.len() == 1
+                        && description.count.is_none())
+                    .then(|| first.clone());
                 }
                 let mut matches = (0..serialized.len()).filter_map(|start| {
                     let mut candidates = serialized[start..]
@@ -444,7 +460,7 @@ impl<'py> Walker<'_, 'py> {
                     align_ipc_occurrence(description, &mut candidates)
                 });
                 let first = matches.next()?;
-                matches.all(|candidate| candidate == first).then_some(first)
+                matches.next().is_none().then_some(first)
             });
             return Ok(consistent_scans(ids.iter().copied().zip(verified)));
         }
@@ -601,6 +617,18 @@ fn align_ipc_occurrence<'a>(
     let first = serialized.next()?.clone();
     if first.row_index.as_deref() != description.row_index {
         return None;
+    }
+    // The IR displays the objects listed beneath a prefix. Keep the original
+    // prefix and its options together as one unresolved reader occurrence.
+    if let [prefix] = first.paths.as_slice() {
+        if first.has_object_prefix()
+            && description
+                .display
+                .split(", ")
+                .all(|path| path.starts_with(prefix))
+        {
+            return Some(first);
+        }
     }
     let mut paths = Vec::new();
     let mut next = &first;

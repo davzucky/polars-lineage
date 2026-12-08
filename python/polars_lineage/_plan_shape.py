@@ -2,6 +2,7 @@
 
 import builtins
 import re
+from functools import cache
 from types import FunctionType
 from typing import Any
 
@@ -73,49 +74,77 @@ def _serialize_plan(ldf: Any, method: str, writer: Any) -> None:
 
 
 def _ipc_physical_options(
-    resolved: Any, fields: list[str]
-) -> tuple[str | None, str | None, bool] | None:
-    """Read generated columns from a single IPC reader when its credentials hide the DSL."""
-    # DOT escapes label separators the same way as embedded newlines. Only
-    # accept complete reader records whose projected width matches the IR.
-    if not fields or any("\r" in name or "\n" in name for name in fields):
-        return None
+    resolved: Any, schemas: dict[int, list[str]]
+) -> dict[int, tuple[str | None, str | None, bool]]:
+    """Match physical readers to IR schemas without relying on DOT node order."""
     graph: str = resolved.to_dot_streaming_phys(False)
     scans = re.findall(r'^(\d+) \[label="multi-scan\[ipc\](.*?)"\];$', graph, re.MULTILINE)
-    if len(scans) != 1:
-        return None
-    scan_id, label = scans[0]
+    if len(scans) != len(schemas):
+        return {}
+    edges = set(graph.splitlines())
 
-    # Polars inserts the index first and appends the file path last. Match
-    # their exact schema names, including any quoted DOT punctuation.
-    def label_name(name: str) -> str:
-        return re.escape(name.replace("\\", r"\\").replace('"', r"\""))
-
-    reader = re.fullmatch(
-        r"\\n\d+ sources?\\nproject: (\d+) total, \d+ from file"
-        rf"(?:\\nrow index: name: ({label_name(fields[0])}), offset: (?:Some\(\d+\)|\d+))?"
-        rf"(?:\\nfile path column: ({label_name(fields[-1])}))?"
-        r"(?:\\nslice: offset: -?\d+, len: \d+)?(?:\\nhive: (\d+) columns?)?",
-        label,
-    )
-    if reader is None:
-        return None
-    width, index, path, hive = reader.groups()
-    if index is None and int(width) + 1 == len(fields):
-        # The streaming planner can put the reader's index in its own node.
-        name = re.escape(fields[0])
-        row_node = re.search(
-            rf'^(\d+) \[label="with-row-index\\nname: {name}\\noffset: Some\(\d+\)"\];$',
+    @cache
+    def indexed_scans(name: str) -> set[str]:
+        nodes = re.findall(
+            rf'^(\d+) \[label="with-row-index\\nname: {re.escape(name)}'
+            r'\\noffset: Some\(\d+\)"\];$',
             graph,
             re.MULTILINE,
         )
-        if row_node is None or f"{scan_id} -> {row_node[1]};" not in graph.splitlines():
+        return {
+            scan_id for scan_id, _ in scans if any(f"{scan_id} -> {n};" in edges for n in nodes)
+        }
+
+    def match(
+        scan_id: str, label: str, fields: tuple[str, ...]
+    ) -> tuple[str | None, str | None, bool] | None:
+        if not fields:
             return None
-        index = name
-    elif int(width) != len(fields):
-        return None
-    return (
-        fields[0] if index is not None else None,
-        fields[-1] if path is not None else None,
-        bool(hive and int(hive)),
-    )
+
+        def label_name(name: str) -> str:
+            return re.escape(name.replace("\\", r"\\").replace('"', r"\"").replace("\n", r"\n"))
+
+        reader = re.fullmatch(
+            r"\\n\d+ sources?\\nproject: (\d+) total, \d+ from file"
+            rf"(?:\\nrow index: name: ({label_name(fields[0])}), offset: (?:Some\(\d+\)|\d+))?"
+            rf"(?:\\nfile path column: ({label_name(fields[-1])}))?"
+            r"(?:\\nslice: offset: -?\d+, len: \d+)?(?:\\nhive: (\d+) columns?)?",
+            label,
+        )
+        if reader is None:
+            return None
+        width, index, path, hive = reader.groups()
+        if index is None and int(width) + 1 == len(fields):
+            # Standalone with-row-index nodes render the raw name, including newlines.
+            if scan_id not in indexed_scans(fields[0]):
+                return None
+            index = fields[0]
+        elif int(width) != len(fields):
+            return None
+        return (
+            fields[0] if index is not None else None,
+            fields[-1] if path is not None else None,
+            bool(hive and int(hive)),
+        )
+
+    fields_by_id = {i: tuple(fields) for i, fields in schemas.items()}
+    matches: dict[tuple[str, ...], set[tuple[str | None, str | None, bool]]] = {
+        fields: set() for fields in fields_by_id.values()
+    }
+    for scan_id, label in scans:
+        matched = False
+        for fields in matches:
+            options = match(scan_id, label, fields)
+            if options is not None:
+                matched = True
+                matches[fields].add(options)
+        if not matched:
+            return {}
+    result = {}
+    for i, fields in fields_by_id.items():
+        candidates = matches[fields]
+        generated = {(index, path) for index, path, _ in candidates}
+        if len(generated) == 1:
+            index, path = generated.pop()
+            result[i] = index, path, any(hive for _, _, hive in candidates)
+    return result

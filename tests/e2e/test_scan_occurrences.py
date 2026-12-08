@@ -58,3 +58,116 @@ def test_remote_parquet_shadowed_field(http_files: str, validate_event: Any) -> 
     assert [f["name"] for f in event["inputs"][0]["facets"]["schema"]["fields"]] == ["x"]
     fields = event["outputs"][0]["facets"]["columnLineage"]["fields"]
     assert [f["field"] for f in fields["year"]["inputFields"]] == ["*"]
+
+
+def prefix_scan(endpoint: str, **kwargs: Any) -> pl.LazyFrame:
+    return pl.scan_ipc(
+        "s3://bucket/hive/",
+        storage_options={
+            "aws_access_key_id": "local",
+            "aws_secret_access_key": "local",
+            "aws_region": "us-east-1",
+            "aws_endpoint_url": endpoint,
+            "aws_allow_http": "true",
+        },
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("limit", [1, None])
+@pytest.mark.parametrize("multiple", [True, False])
+def test_prefix_generated_fields(
+    http_files: str, limit: int | None, multiple: bool, validate_event: Any
+) -> None:
+    idx = 'row\n"id'
+    scans = [
+        prefix_scan(
+            http_files,
+            row_index_name=idx,
+            row_index_offset=offset,
+            include_file_paths="origin",
+            hive_partitioning=hive,
+            n_rows=limit,
+        )
+        for offset, hive in [(0, None), (5, True)]
+    ]
+    query = pl.concat(scans) if multiple else scans[0]
+    assert query.collect()[idx].to_list() == ([0, 1][:limit] + ([5, 6][:limit] if multiple else []))
+    model = json.loads(query.lineage.to_json())
+    event = query.lineage.extract()
+    validate_event(event)
+    inputs = {item["id"]["name"] for item in model["inputs"]}
+    assert len(inputs) == (2 if multiple else 1)
+    for item in model["inputs"]:
+        assert {f["name"] for f in item["schema"]} == {"x", "year", "partition"}
+    facet = event["outputs"][0]["facets"]["columnLineage"]["fields"]
+    for name, fields in [(idx, set()), ("origin", {"*"}), ("partition", {"partition", "*"})]:
+        expected = {(source, field) for source in inputs for field in fields}
+        assert {
+            (d["dataset"]["name"], d["field"]) for d in model["fields"][name]["input_fields"]
+        } == expected
+        assert {(d["name"], d["field"]) for d in facet[name]["inputFields"]} == expected
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_same_url_index_and_path(http_files: str, reverse: bool, validate_event: Any) -> None:
+    url = f"{http_files}/partition=2024/a.ipc"
+    branches = [
+        pl.scan_ipc(url, hive_partitioning=True, **opts)
+        .select(pl.col("value").cast(pl.String))
+        .cache()
+        for opts in [{"row_index_name": "value"}, {"include_file_paths": "value"}]
+    ]
+    if reverse:
+        branches.reverse()
+    query = pl.concat(
+        [
+            *branches,
+            prefix_scan(http_files, hive_partitioning=False)
+            .select(pl.col("x").cast(pl.String).alias("value"))
+            .cache(),
+        ]
+    )
+    expected = [url, "0"] if reverse else ["0", url]
+    assert query.collect()["value"].to_list() == [*expected, "2", "2"]
+    model = json.loads(query.lineage.to_json())
+    event = query.lineage.extract()
+    validate_event(event)
+    deps = {(d["dataset"]["name"], d["field"]) for d in model["fields"]["value"]["input_fields"]}
+    facet = event["outputs"][0]["facets"]["columnLineage"]["fields"]["value"]
+    assert {(d["name"], d["field"]) for d in facet["inputFields"]} == deps
+    assert {field for _, field in deps} == {"*", "x"}
+    assert len(deps) == len({source for source, _ in deps}) == 2
+
+
+def test_prefix_options_belong_to_each_reader(http_files: str, validate_event: Any) -> None:
+    branches = [
+        prefix_scan(
+            http_files,
+            row_index_name=index,
+            include_file_paths=path,
+            hive_partitioning=hive,
+            n_rows=limit,
+        ).select(pl.col(index).alias("i"), pl.col(path).alias("p"), "x")
+        for index, path, hive, limit in [("a", "path_a", False, 1), ("b", "path_b", True, None)]
+    ]
+    query = pl.concat(branches)
+    assert query.collect()["i"].to_list() == [0, 0, 1]
+    model = json.loads(query.lineage.to_json())
+    event = query.lineage.extract()
+    validate_event(event)
+    inputs = {item["id"]["name"]: {f["name"] for f in item["schema"]} for item in model["inputs"]}
+    assert len(inputs) == 2
+    flat, partitioned = sorted(inputs, key=lambda name: len(inputs[name]))
+    assert inputs[flat] == {"x", "year"}
+    assert inputs[partitioned] == {"x", "year", "partition"}
+    facet = event["outputs"][0]["facets"]["columnLineage"]["fields"]
+    for name, deps in [
+        ("i", set()),
+        ("p", {(flat, "*"), (partitioned, "*")}),
+        ("x", {(flat, "x"), (partitioned, "x"), (partitioned, "*")}),
+    ]:
+        assert {
+            (d["dataset"]["name"], d["field"]) for d in model["fields"][name]["input_fields"]
+        } == deps
+        assert {(d["name"], d["field"]) for d in facet[name]["inputFields"]} == deps

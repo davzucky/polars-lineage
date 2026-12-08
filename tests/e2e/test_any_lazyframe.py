@@ -440,15 +440,19 @@ def test_ipc_file_stays_opaque_next_to_unsized_buffer(event_for, tmp_path):
         if "amount" in {field["name"] for field in item["facets"]["schema"]["fields"]}
     )
     buffered = next(item for item in event["inputs"] if item != file)
+    # The unsized buffer prevents option recovery for the file reader, so
+    # both its output columns and its join key may depend on the Hive path.
+    path_origin = dep(file["name"], "*", "TRANSFORMATION")
     assert_lineage(
         event,
         {
-            "id": {dep(file["name"], "id", "TRANSFORMATION")},
-            "amount": {dep(file["name"], "amount", "TRANSFORMATION")},
+            "id": {dep(file["name"], "id", "TRANSFORMATION"), path_origin},
+            "amount": {dep(file["name"], "amount", "TRANSFORMATION"), path_origin},
             "rate": {dep(buffered["name"], "rate", "TRANSFORMATION")},
         },
         dataset={
             effect(file["name"], "id", "JOIN"),
+            effect(file["name"], "*", "JOIN"),
             effect(buffered["name"], "id", "JOIN"),
         },
     )

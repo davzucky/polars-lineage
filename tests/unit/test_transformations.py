@@ -1338,8 +1338,11 @@ def test_ipc_scan_stays_opaque_next_to_oversized_frame(
     monkeypatch.setattr(type(query._ldf), "serialize_json", serialize_json)
     facet = _validated_facet(query, validate_event)
     assert calls == 0
-    [dep] = facet["fields"]["v"]["inputFields"]
-    assert (dep["namespace"], dep["field"]) == ("polars://memory", "k")
+    deps = facet["fields"]["v"]["inputFields"]
+    assert {(dep["namespace"], dep["field"]) for dep in deps} == {
+        ("polars://memory", "k"),
+        ("polars://memory", "*"),
+    }
     assert json.loads(query.lineage.to_json())["fields"]["v"]["confidence"] == "inferred"
     assert calls == 0
 
@@ -1767,8 +1770,11 @@ def test_ipc_scan_stays_opaque_next_to_unsized_buffers(tmp_path: Path, validate_
         on="k",
     )
     facet = _validated_facet(query, validate_event)
-    [dep] = facet["fields"]["amount"]["inputFields"]
-    assert (dep["namespace"], dep["field"]) == ("polars://memory", "amount")
+    deps = facet["fields"]["amount"]["inputFields"]
+    assert {(dep["namespace"], dep["field"]) for dep in deps} == {
+        ("polars://memory", "amount"),
+        ("polars://memory", "*"),
+    }
     assert json.loads(query.lineage.to_json())["fields"]["amount"]["confidence"] == "inferred"
 
 
@@ -1845,13 +1851,15 @@ def test_ipc_recovery_keeps_multiline_row_index(
 
     monkeypatch.setattr(type(query._ldf), "describe_optimized_plan", describe)
     facet = _validated_facet(query, validate_event)
-    [dep] = facet["fields"]["amount"]["inputFields"]
-    assert dep["field"] == "amount"
+    deps = facet["fields"]["amount"]["inputFields"]
     if large_neighbor:
-        assert dep["namespace"] == "polars://memory"
+        assert {(dep["namespace"], dep["field"]) for dep in deps} == {
+            ("polars://memory", "amount"),
+            ("polars://memory", "*"),
+        }
         assert json.loads(query.lineage.to_json())["fields"][row_index]["confidence"] == "inferred"
     else:
-        assert dep["name"] == str(path)
+        assert [(dep["name"], dep["field"]) for dep in deps] == [(str(path), "amount")]
         assert facet["fields"][row_index]["inputFields"] == []
         assert facet["fields"]["source_path"]["inputFields"] == []
     assert descriptions == 0
