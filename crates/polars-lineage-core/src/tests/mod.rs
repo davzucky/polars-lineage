@@ -5,6 +5,7 @@ mod operators;
 mod round53;
 mod round54;
 mod round55;
+mod round56;
 mod serialization;
 
 use crate::ir::*;

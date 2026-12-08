@@ -128,6 +128,8 @@ pub(super) struct Provenance {
     pub shifted_union_count: Option<Rc<Self>>,
     // The mask's row_order only affects operations that observe its positions.
     pub has_positional_null_mask: bool,
+    // Shift-created validity can survive a projection even when the value changes.
+    pub mask_identity: Option<Rc<super::expr::MaskIdentity>>,
     // A value sort groups nulls by count alone in this particular row order.
     pub null_mask_order: Option<Rc<super::expr::SortScope>>,
     pub positional_shift_nulls: bool,
@@ -1052,6 +1054,7 @@ impl Provenance {
 
     pub fn invalidate_positional_nulls(&mut self) {
         self.null_mask_order = None;
+        self.mask_identity = None;
         if self.has_positional_null_mask {
             self.materialize_positional_null_order();
             self.has_positional_null_mask = false;
@@ -1294,6 +1297,7 @@ impl Provenance {
         let shift_nulls = self.positional_shift_nulls;
         let positional_mask = self.has_positional_null_mask;
         let null_mask_order = self.null_mask_order.take();
+        let mask_identity = self.mask_identity.take();
         let mut value = Self::merge([self, control.clone()]);
         value.zero_or_one = constant;
         value.unique_values = unique;
@@ -1307,6 +1311,7 @@ impl Provenance {
         value.positional_shift_nulls = shift_nulls;
         value.has_positional_null_mask = positional_mask;
         value.null_mask_order = null_mask_order;
+        value.mask_identity = mask_identity;
         value.outer_non_null = outer_non_null;
         value.outer_all_null = outer_all_null;
         value.members = members.map(|fields| {
@@ -1336,6 +1341,29 @@ impl Provenance {
         self.paths = value.paths;
         self.file_origin = value.file_origin;
         self.inferred = value.inferred;
+    }
+
+    pub fn defer_member_order(&mut self, order: &Self) {
+        if let Some(members) = &mut self.members {
+            for member in Rc::make_mut(members).values_mut() {
+                if !member.is_frame_constant_scalar || !self.outer_non_null {
+                    member.defer_row_order(order.clone());
+                }
+            }
+        }
+        if let Some(member) = &mut self.opaque_members {
+            Rc::make_mut(member).defer_row_order(order.clone());
+        }
+    }
+
+    pub fn observe_member_order(&mut self) {
+        self.map_members(|mut member| {
+            if let Some(order) = member.row_order.take() {
+                member = member.with_control(&order);
+            }
+            member.observe_member_order();
+            member
+        });
     }
 
     pub fn with_member_selection(&mut self, control: &Self) {

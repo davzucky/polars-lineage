@@ -104,7 +104,7 @@ impl Walker<'_, '_> {
                                 &mut frame_bytes,
                                 byte_budget.saturating_sub(bytes),
                                 true,
-                            )? || !charge_enum_dictionaries(
+                            )? || !charge_dtype_payloads(
                                 frame.call_method0("dtypes")?.extract::<Vec<_>>()?,
                                 &mut bytes,
                             )? {
@@ -124,7 +124,7 @@ impl Walker<'_, '_> {
                             if !hive.is_none() {
                                 let schema = hive.get_item("schema")?;
                                 if let Ok(schema) = schema.cast::<PyDict>() {
-                                    if !charge_enum_dictionaries(
+                                    if !charge_dtype_payloads(
                                         schema.iter().map(|(_, dtype)| dtype),
                                         &mut bytes,
                                     )? {
@@ -263,19 +263,19 @@ impl Walker<'_, '_> {
                 "Column" if guarded_column => {
                     if let Some((schema, _)) = projection_schema {
                         if let Some(dtype) = schema.get_item(expr.getattr("name")?)? {
-                            if !charge_enum_dictionaries([dtype], bytes)? {
+                            if !charge_dtype_payloads([dtype], bytes)? {
                                 return Ok(false);
                             }
                         }
                     }
                 }
                 "Cast" => {
-                    if !charge_enum_dictionaries([expr.getattr("dtype")?], bytes)? {
+                    if !charge_dtype_payloads([expr.getattr("dtype")?], bytes)? {
                         return Ok(false);
                     }
                 }
                 "Literal" => {
-                    if !charge_enum_dictionaries([expr.getattr("dtype")?], bytes)?
+                    if !charge_dtype_payloads([expr.getattr("dtype")?], bytes)?
                         || !charge_literal(expr.getattr("value")?, bytes, SCAN_BYTE_BUDGET)?
                     {
                         return Ok(false);
@@ -290,7 +290,7 @@ impl Walker<'_, '_> {
                                 data.push(child?);
                             }
                         } else if item.hasattr("base_type")?
-                            && !charge_enum_dictionaries([item], bytes)?
+                            && !charge_dtype_payloads([item], bytes)?
                         {
                             return Ok(false);
                         }
@@ -311,7 +311,7 @@ fn expression_roots(exprs: &Object<'_>) -> PyResult<Vec<ExprId>> {
     exprs.try_iter()?.map(|expr| attr(&expr?, "node")).collect()
 }
 
-fn charge_enum_dictionaries<'py>(
+fn charge_dtype_payloads<'py>(
     dtypes: impl IntoIterator<Item = Object<'py>>,
     bytes: &mut usize,
 ) -> PyResult<bool> {
@@ -345,20 +345,36 @@ pub(super) fn charge_dictionaries<'py>(
                 let size = size.max(categories.len()?.saturating_mul(16));
                 // Polars writes the labels at each dtype occurrence.
                 *bytes = bytes.saturating_add(size);
-            }
-            "Categorical" if full_schema => {
-                for label in dtype.getattr("categories")?.try_iter()? {
-                    let label = label?;
-                    let size = if label.is_none() {
-                        0
-                    } else {
-                        label.cast::<PyString>()?.to_str()?.len()
-                    };
-                    *bytes = bytes.saturating_add(size.saturating_add(16));
+                if *bytes > budget {
+                    return Ok(false);
+                }
+                // The dictionary gets embedded in JSON, including its escaped labels.
+                for label in categories.try_iter()? {
+                    let label = label?.cast_into::<PyString>()?;
+                    let raw = label.to_str()?;
+                    *bytes = bytes.saturating_add(json_string_bytes(raw) - raw.len());
                     if *bytes > budget {
                         return Ok(false);
                     }
                 }
+            }
+            "Categorical" => {
+                // IPC carries the column's used labels. The dtype only names its registry.
+                let registry = dtype.getattr("categories")?;
+                for method in ["name", "namespace"] {
+                    let label = registry.call_method0(method)?.cast_into::<PyString>()?;
+                    *bytes = bytes.saturating_add(json_string_bytes(label.to_str()?));
+                }
+            }
+            "Extension" => {
+                for attr in ["_name", "_metadata"] {
+                    let value = dtype.getattr(attr)?;
+                    if !value.is_none() {
+                        let label = value.cast_into::<PyString>()?;
+                        *bytes = bytes.saturating_add(json_string_bytes(label.to_str()?));
+                    }
+                }
+                dtypes.push(dtype.getattr("_storage")?);
             }
             "List" | "Array" => dtypes.push(dtype.getattr("inner")?),
             "Struct" => {
@@ -382,6 +398,17 @@ pub(super) fn charge_dictionaries<'py>(
         }
     }
     Ok(true)
+}
+
+// JSON escapes ASCII control bytes and string delimiters. UTF-8 itself is copied.
+pub(super) fn json_string_bytes(value: &str) -> usize {
+    value.bytes().fold(0usize, |size, byte| {
+        size.saturating_add(match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+            0..=31 => 6,
+            _ => 1,
+        })
+    })
 }
 
 pub(super) fn charge_frame_payload(
@@ -468,7 +495,7 @@ fn charge_nested_columns(
             if !is_plain_dtype(&base)
                 && !matches!(
                     base.as_str(),
-                    "List" | "Array" | "Struct" | "Map" | "Categorical"
+                    "List" | "Array" | "Struct" | "Map" | "Categorical" | "Extension"
                 )
             {
                 return Ok(false);
@@ -506,12 +533,13 @@ fn charge_nested_columns(
             }
             "Array" => height.saturating_mul(dtype.getattr("size")?.extract()?),
             "Map" => {
-                // Polars stores a map as a list of key/value structs. Its
-                // physical view exposes the Arrow offsets to the list check.
+                // Keep the logical key/value dtypes so nested categorical
+                // labels remain visible to the payload check.
                 let entries = polars
                     .getattr("Series")?
                     .call_method1("_from_pyseries", (&column,))?
-                    .call_method0("to_physical")?;
+                    .getattr("map")?
+                    .call_method0("entries")?;
                 columns.push(entries.getattr("_s")?);
                 continue;
             }

@@ -786,8 +786,6 @@ def test_sql_cte_join_and_case(event_for):
             "total": {
                 dep("orders", "amount", "AGGREGATION"),
                 dep("orders", "amount", "TRANSFORMATION"),
-                # SQL SUM checks a masked count before returning the aggregate.
-                dep("orders", "amount", "CONDITIONAL", kind="INDIRECT", masking=True),
                 effect("customers", "active", "CONDITIONAL"),
                 *{
                     dep(table, "*", subtype, kind="INDIRECT", masking=True)

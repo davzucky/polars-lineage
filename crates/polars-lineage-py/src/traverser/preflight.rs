@@ -6,7 +6,9 @@ use pyo3::{prelude::*, types::PyString};
 
 use super::{
     attr,
-    join_validation::{charge_dictionaries, charge_frame_payload, charge_literal},
+    join_validation::{
+        charge_dictionaries, charge_frame_payload, charge_literal, json_string_bytes,
+    },
     kind,
     plan_json::PlanWriter,
     ExprId, Walker,
@@ -62,8 +64,15 @@ impl Walker<'_, '_> {
         for id in 0..=last {
             self.nt.call_method1("set_node", (id,))?;
             for expr in self.nt.call_method0("get_exprs")?.try_iter()? {
-                let id = attr(&expr?, "node")?;
+                let expr = expr?;
+                let id = attr(&expr, "node")?;
                 last_expr = last_expr.max(Some(id));
+                // Aliases live on expression roots even when absent from the final schema.
+                let name = expr.getattr("output_name")?.cast_into::<PyString>()?;
+                frame_bytes = frame_bytes.saturating_add(json_string_bytes(name.to_str()?));
+                if frame_bytes > budget {
+                    return Ok(false);
+                }
             }
             if let Ok(node) = self.nt.call_method0("view_current_node") {
                 match kind(&node)?.as_str() {
@@ -132,6 +141,11 @@ impl Walker<'_, '_> {
                         )?
                     {
                         return Ok(false);
+                    }
+                    if matches!(kind.as_str(), "Alias" | "Column") {
+                        let name = expr.getattr("name")?.cast_into::<PyString>()?;
+                        literal_bytes =
+                            literal_bytes.saturating_add(json_string_bytes(name.to_str()?));
                     }
                     if kind == "Literal"
                         && !charge_literal(expr.getattr("value")?, &mut literal_bytes, budget)?

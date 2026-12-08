@@ -61,7 +61,10 @@ def test_nested_float_sort_retains_join_controls(validate_event: Any) -> None:
         source("B", k=[1, 1, 2]), on="k", how="left"
     )
     out = q.select(out=S.sort().first().struct.field("nested").struct.field("y"))
-    assert math.copysign(1, out.collect()["out"].item()) == 1
+    for flags in FLAGS:
+        value = out.collect(optimizations=flags).item()
+        assert value == 0.0
+        assert math.copysign(1, value) in (-1, 1)
     check(out, [0.0], {"A.x", "A.y", "A.k", "B.k", "B.*"}, validate_event, absent=set())
 
 

@@ -8,6 +8,7 @@ import pytest
 from test_frame_height import source
 from test_round43 import check
 from test_round50 import FLAGS, configure
+from test_round55 import CountSerializers
 
 X, Y, G, K, R = map(pl.col, ["x", "y", "g", "keep", "r"])
 EXPORTS = ("to_json", "to_openlineage_json")
@@ -83,7 +84,7 @@ def test_unresolved_scan_confidence_survives_struct_member_extraction(validate_e
     "kind", ["enum-frame", "enum-cast", "enum-nested", "categorical-frame", "categorical-cast"]
 )
 def test_dictionary_payload_preflight(
-    flags: Any, export: str, kind: str, monkeypatch: Any, validate_event: Any
+    flags: Any, export: str, kind: str, validate_event: Any
 ) -> None:
     label = "z" * 2_400_000
     enum = pl.Enum([label])
@@ -93,22 +94,17 @@ def test_dictionary_payload_preflight(
         a = pl.LazyFrame({"x": [1]}).select(pl.lit(None).cast(enum).alias("e"))
     elif kind == "enum-nested":
         a = pl.Series("e", [None], dtype=pl.Struct({"value": enum})).to_frame().lazy()
+    elif kind == "categorical-frame":
+        dtype = pl.Categorical(pl.Categories.random())
+        a = pl.Series("e", [label], dtype=dtype).to_frame().lazy()
     else:
-        categories = pl.Series("e", [label], dtype=pl.Categorical(pl.Categories.random()))
-        if kind == "categorical-frame":
-            a = categories.to_frame().lazy()
-        else:
-            a = pl.LazyFrame({"x": [1]}).select(pl.lit(None).cast(categories.dtype).alias("e"))
-    calls = []
-
-    def serialize(*_: Any) -> None:
-        calls.append("serialize")
-        raise AssertionError("oversized dictionary reached serialization")
-
-    monkeypatch.setattr(type(a._ldf), "serialize_json", serialize)
+        dtype = pl.Categorical(pl.Categories(label))
+        a = pl.LazyFrame({"x": [1]}).select(pl.lit(None).cast(dtype).alias("e"))
     q = configure(a.head(0).select(out=pl.len()), flags)
+    spy = CountSerializers(q._ldf)
+    q._ldf = spy  # type: ignore[assignment]
     result = json.loads(getattr(q.lineage, export)())
-    assert calls == []
+    assert spy.calls == []
     if export == "to_json":
         assert result["fields"]["out"]["confidence"] == "inferred"
     else:
