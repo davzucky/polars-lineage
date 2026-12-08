@@ -75,6 +75,12 @@ pub(super) struct UnionNullCounts {
     pub null_end: Option<NullPadPosition>,
 }
 
+#[derive(Clone)]
+pub(super) struct StructEndpoint {
+    pub value: Rc<Provenance>,
+    pub extracted_field: bool,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Provenance {
     paths: BTreeMap<Path, BTreeSet<Transformation>>,
@@ -83,7 +89,7 @@ pub(super) struct Provenance {
     file_origin: FileOrigin,
     pub members: Option<Rc<Columns>>,
     // Endpoint provenance for a sorted struct materialized by a projection.
-    pub struct_endpoint: Option<Rc<Self>>,
+    pub struct_endpoint: Option<StructEndpoint>,
     // Uncertainty about the container can affect any extracted member.
     struct_container_inferred: bool,
     // An opaque choice can contribute to any field, even one introduced later.

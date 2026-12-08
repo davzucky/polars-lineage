@@ -6,7 +6,7 @@ use crate::model::TransformationSubtype::Transformation;
 use crate::LineageError;
 
 use super::expr::column;
-use super::provenance::{Columns, Provenance};
+use super::provenance::{Columns, Provenance, StructEndpoint};
 use super::{OrderEpoch, RowSources};
 
 pub(super) fn map_columns(
@@ -104,10 +104,21 @@ pub(super) fn map_columns(
                                     );
                                 }
                             }
+                            let mut member = value.struct_field(&child.name, "unnest");
+                            member.struct_endpoint =
+                                value
+                                    .struct_endpoint
+                                    .as_ref()
+                                    .map(|endpoint| StructEndpoint {
+                                        value: Rc::new(
+                                            endpoint.value.struct_field(&child.name, "unnest"),
+                                        ),
+                                        extracted_field: true,
+                                    });
                             children
                                 .entry(format!("{prefix}{}", child.name))
                                 .or_default()
-                                .push((value.struct_field(&child.name, "unnest"), scope));
+                                .push((member, scope));
                         }
                     }
                     _ => unspecified.push((prefix, value.direct(Transformation, "unnest", false))),
@@ -118,7 +129,13 @@ pub(super) fn map_columns(
             for field in schema {
                 if let Some(children) = children.remove(&field.name) {
                     let (values, scopes): (Vec<_>, Vec<_>) = children.into_iter().unzip();
-                    output.insert(field.name.clone(), Provenance::merge_choices(values));
+                    let endpoint = match values.as_slice() {
+                        [member] => member.struct_endpoint.clone(),
+                        _ => None,
+                    };
+                    let mut value = Provenance::merge_choices(values);
+                    value.struct_endpoint = endpoint;
+                    output.insert(field.name.clone(), value);
                     let scope = match scopes.as_slice() {
                         [scope] => scope.clone(),
                         scopes if scopes.iter().all(Option::is_some) => {

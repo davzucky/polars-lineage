@@ -44,6 +44,14 @@ impl Walker<'_, '_> {
         {
             return Ok(false);
         }
+        match writer
+            .borrow_mut()
+            .read_large_frame_shape(&binary.borrow(py))
+        {
+            Some(true) => return Ok(true),
+            None => return Ok(false),
+            Some(false) => {}
+        }
         Ok(self.serialize_plan("serialize_json", writer).is_ok())
     }
 
@@ -53,15 +61,10 @@ impl Walker<'_, '_> {
         const MAX_NODES: usize = 100_000;
         let mut last = self.root;
         let mut reachable = BTreeSet::new();
-        // Shape recovery on an untagged empty join input can serialize the
-        // same DSL before join validation runs. Apply the join guard there too.
-        let mut guard_selectors = budget <= super::join_validation::SCAN_BYTE_BUDGET;
-        if !self.visit_plan_occurrences(self.root, |id, node, _| {
-            if !guard_selectors {
-                if let Ok(node) = node {
-                    guard_selectors = kind(node)? == "Join";
-                }
-            }
+        // Polars lowers selectors before visit, describe_plan, or to_dot.
+        // An excluded name of any length can resolve to the same column as
+        // select("k"). Charge observable IR here and raw DSL in the writer.
+        if !self.visit_plan_occurrences(self.root, |id, _, _| {
             last = last.max(id);
             reachable.insert(id);
             Ok(last < MAX_NODES)
@@ -136,14 +139,6 @@ impl Walker<'_, '_> {
                     )? {
                         return Ok(false);
                     }
-                }
-                // Resolution expands selectors and discards their original text.
-                // A folded projection or distinct subset can therefore conceal
-                // an arbitrarily large DSL string even on a one-column frame.
-                "Select" | "SimpleProjection" | "Distinct" | "HStack"
-                    if guard_selectors && !reachable.contains(&id) =>
-                {
-                    return Ok(false);
                 }
                 "Join" => {
                     let predicate = node.getattr("predicate")?;

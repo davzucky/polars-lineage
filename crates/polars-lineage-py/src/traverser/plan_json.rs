@@ -23,27 +23,24 @@ pub(super) struct PlanWriter {
     byte_budget: Option<usize>,
     frame_bytes: Option<FrameBytes>,
     shape: bool,
+    binary_shape: Option<PlanShape>,
 }
 
 #[pymethods]
 impl PlanWriter {
     fn write(&mut self, data: &[u8]) -> PyResult<usize> {
         self.bytes_seen = self.bytes_seen.saturating_add(data.len());
-        // The shape writer omits frame arrays. Each byte in a JSON byte array
-        // takes up to four characters and is still charged to the stream limit.
-        let stream_budget = if self.shape {
-            self.budget().saturating_mul(4)
-        } else {
-            self.budget()
-        };
-        if self.bytes_seen > stream_budget {
+        if self.failed || self.bytes_seen > self.budget() {
             self.failed = true;
             return Err(PyValueError::new_err(
                 "Polars plan exceeds the serialization byte budget",
             ));
         }
         if self.shape {
-            self.write_shape(data)?;
+            if let Err(error) = self.write_shape(data) {
+                self.failed = true;
+                return Err(error);
+            }
             return Ok(data.len());
         }
         if let Some(buffer) = &mut self.buffer {
@@ -134,6 +131,9 @@ impl PlanWriter {
     }
 
     pub(super) fn binary_fits_budget(&self, frame_scale: usize) -> bool {
+        if self.failed {
+            return false;
+        }
         let binary = self.buffer.as_deref().unwrap_or_default();
         BinaryPlan::fits(binary, self.budget(), self.byte_budget.map(|_| frame_scale))
     }
@@ -142,8 +142,20 @@ impl PlanWriter {
         serde_json::from_slice(self.buffer.as_deref()?).ok()
     }
 
-    pub(super) fn plan_shape(&self) -> Option<PlanShape> {
-        PlanShape::parse(self.buffer.as_deref()?)
+    pub(super) fn read_large_frame_shape(&mut self, binary: &Self) -> Option<bool> {
+        let bytes = binary.buffer.as_deref()?;
+        if self.shape && !BinaryPlan::fits(bytes, self.budget(), None) {
+            // The compact plan fits, but expanding IPC frame bytes into JSON
+            // would exceed the stream cap. Read just its plan table instead.
+            self.binary_shape = Some(BinaryPlan::shape(bytes)?);
+        }
+        Some(self.binary_shape.is_some())
+    }
+
+    pub(super) fn plan_shape(&mut self) -> Option<PlanShape> {
+        self.binary_shape
+            .take()
+            .or_else(|| PlanShape::parse(self.buffer.as_deref()?))
     }
 
     pub(super) fn for_ipc() -> Self {
@@ -174,7 +186,7 @@ impl PlanWriter {
 
 // Child indices keep parsing and dropping deeply nested DSL independent of
 // the call stack. The writer bounds the total bytes before parsing.
-pub(super) struct PlanShape(Vec<ShapeValue>);
+pub(super) struct PlanShape(Vec<ShapeValue>, usize);
 
 enum ShapeValue {
     Object(std::collections::BTreeMap<String, usize>),
@@ -232,7 +244,7 @@ impl<'a> ShapeNode<'a> {
 
 impl PlanShape {
     pub(super) fn root(&self) -> ShapeNode<'_> {
-        ShapeNode(self, 0)
+        ShapeNode(self, self.1)
     }
 
     pub(super) fn parse(mut bytes: &[u8]) -> Option<Self> {
@@ -314,7 +326,7 @@ impl PlanShape {
                 Next(..) => return None,
             }
         }
-        trim_start(bytes).is_empty().then_some(Self(nodes))
+        trim_start(bytes).is_empty().then_some(Self(nodes, 0))
     }
 }
 
@@ -374,7 +386,7 @@ impl<'a> BinaryPlan<'a> {
             let before = plan.remaining.len();
             let size = plan.slot_size(frame_scale.map_or(budget, |_| usize::MAX))?;
             // Charge every occurrence. For shape matching the writer skips
-            // IPC arrays and bounds their stream at four times its budget.
+            // IPC arrays when only the compact plan shape is needed.
             // Metadata recovery charges the fully expanded frame bytes.
             let compact = before - plan.remaining.len();
             plan.frames
@@ -390,6 +402,92 @@ impl<'a> BinaryPlan<'a> {
             return None;
         }
         plan.plans.get(root).copied()
+    }
+
+    fn shape(binary: &'a [u8]) -> Option<PlanShape> {
+        let (mut plan, root) = Self::new(binary)?;
+        for _ in 0..plan.container_len(false)? {
+            plan.slot_size(usize::MAX)?;
+            plan.frames.push(0);
+        }
+        plan.read(b"\xa9dsl_plans")?;
+        let mut nodes = Vec::new();
+        for _ in 0..plan.container_len(false)? {
+            plan.read(b"\x82\xa5value")?;
+            let node = plan.shape_node(&mut nodes, 0)?;
+            plan.skip_version()?;
+            plan.plans.push(node);
+        }
+        Some(PlanShape(nodes, *plan.plans.get(root)?))
+    }
+
+    // Only follow plan links and metadata used by the zero-slice matcher.
+    // References point into earlier slots. Shared inputs stay shared.
+    fn shape_node(&mut self, nodes: &mut Vec<ShapeValue>, depth: usize) -> Option<usize> {
+        if depth > 64 {
+            return None;
+        }
+        if self.remaining.starts_with(b"\x82\xa3idx") {
+            let index = self.reference()?;
+            return self.plans.get(index).copied();
+        }
+        let marker = self.byte()?;
+        let node = match marker {
+            0x80..=0x8f | 0xde..=0xdf => {
+                let count = self.collection_size(marker, true)?;
+                let mut fields = std::collections::BTreeMap::new();
+                for _ in 0..count {
+                    let marker = self.byte()?;
+                    let key = std::str::from_utf8(self.string(marker)?).ok()?;
+                    if key == "NonEqui" {
+                        // The matcher only needs to know whether a predicate exists.
+                        let is_null = self.remaining.first() == Some(&0xc0);
+                        self.value_size(usize::MAX)?;
+                        fields.insert(key.to_owned(), nodes.len());
+                        nodes.push(ShapeValue::Scalar(if is_null {
+                            serde_json::Value::Null
+                        } else {
+                            true.into()
+                        }));
+                    } else if key != "df"
+                        && (count == 1
+                            || matches!(
+                                key,
+                                "dsl"
+                                    | "input"
+                                    | "inputs"
+                                    | "input_left"
+                                    | "input_right"
+                                    | "condition"
+                                    | "query"
+                                    | "slice"
+                                    | "len"
+                            ))
+                    {
+                        fields.insert(key.to_owned(), self.shape_node(nodes, depth + 1)?);
+                    } else if key == "df" {
+                        self.reference()?;
+                    } else {
+                        self.value_size(usize::MAX)?;
+                    }
+                }
+                ShapeValue::Object(fields)
+            }
+            0x90..=0x9f | 0xdc..=0xdd => {
+                let mut items = Vec::new();
+                for _ in 0..self.collection_size(marker, false)? {
+                    items.push(self.shape_node(nodes, depth + 1)?);
+                }
+                ShapeValue::Array(items)
+            }
+            0xa0..=0xbf | 0xd9..=0xdb => {
+                ShapeValue::Scalar(std::str::from_utf8(self.string(marker)?).ok()?.into())
+            }
+            0xc0 => ShapeValue::Scalar(serde_json::Value::Null),
+            _ => ShapeValue::Scalar(self.unsigned(marker)?.into()),
+        };
+        nodes.push(node);
+        Some(nodes.len() - 1)
     }
 
     fn read(&mut self, prefix: &[u8]) -> Option<()> {
@@ -1135,6 +1233,12 @@ mod tests {
         assert!(BinaryPlan::fits(&frame, budget, Some(1)));
         assert!(!BinaryPlan::fits(&frame, budget, Some(4)));
         assert!(BinaryPlan::fits(&frame, 2048, Some(4)));
+        let mut binary = PlanWriter::for_shape_preflight(budget);
+        binary.write(&frame).unwrap();
+        let mut writer = PlanWriter::for_plan_shape(budget);
+        assert_eq!(writer.read_large_frame_shape(&binary), Some(true));
+        let shape = writer.plan_shape().unwrap();
+        assert_eq!(shape.root().variant().unwrap().0, "DataFrameScan");
     }
 
     #[test]
@@ -1204,11 +1308,21 @@ mod tests {
         for (mut writer, budget) in [
             (PlanWriter::default(), SCAN_BYTE_BUDGET),
             (PlanWriter::for_ipc(), IPC_BYTE_BUDGET),
+            (
+                PlanWriter::for_shape_preflight(SCAN_BYTE_BUDGET),
+                SCAN_BYTE_BUDGET,
+            ),
+            (
+                PlanWriter::for_plan_shape(super::super::preflight::DSL_BYTE_BUDGET),
+                super::super::preflight::DSL_BYTE_BUDGET,
+            ),
         ] {
             for _ in 0..budget / chunk.len() {
                 assert_eq!(writer.write(&chunk).unwrap(), chunk.len());
             }
             assert!(writer.write(b" ").is_err());
+            assert!(writer.write(b"").is_err());
+            assert!(writer.buffer.as_ref().is_none_or(|buf| buf.len() <= budget));
             assert!(writer.take_joins().is_none());
             assert!(writer.take_ipc_scans().is_none());
         }

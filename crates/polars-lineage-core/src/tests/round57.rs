@@ -403,3 +403,131 @@ fn nullable_struct_endpoints_preserve_the_condition_and_preceding_keys() {
     .unwrap();
     assert_fields(&out, "out", &["p", "x", "y"]);
 }
+
+#[test]
+fn strict_nested_comparisons_and_negations_reject_only_outer_nulls() {
+    for dtype in ["List(Int64)", "Array(Int64, 2)", "Struct"] {
+        let mut scan = memory(0, &["x", "y"]);
+        let PlanNode::DataFrameScan { schema, .. } = &mut scan else {
+            unreachable!()
+        };
+        for field in schema {
+            field.dtype = dtype.into();
+        }
+        for (pred, expected) in [
+            (2, &[][..]),
+            (3, &[][..]),
+            (7, &[][..]),
+            (8, &[][..]),
+            (9, &["*", "x", "y"][..]),
+        ] {
+            let out = analyze(&plan(
+                [
+                    scan.clone(),
+                    filter(0, pred, &["x", "y"]),
+                    select(1, &[("out", 10)]),
+                ],
+                [
+                    col("x"),
+                    col("y"),
+                    binary(0, "Eq", 1),
+                    function("BooleanFunction.Not", vec![2], FunctionHeight::Elementwise),
+                    function(
+                        "BooleanFunction.IsNotNull",
+                        vec![1],
+                        FunctionHeight::Elementwise,
+                    ),
+                    function(
+                        "BooleanFunction.IsNotNull",
+                        vec![0],
+                        FunctionHeight::Elementwise,
+                    ),
+                    function("BooleanFunction.Not", vec![4], FunctionHeight::Elementwise),
+                    function("BooleanFunction.Not", vec![6], FunctionHeight::Elementwise),
+                    binary(2, "Xor", 5),
+                    binary(4, "Xor", 5),
+                    agg("null_count", 1),
+                ],
+            ))
+            .unwrap();
+            assert_fields(&out, "out", expected);
+        }
+    }
+}
+
+#[test]
+fn split_struct_conditional_endpoint_tracks_both_arms() {
+    let graph = plan(
+        [
+            memory(0, &["p", "x", "y", "u", "v", "z"]),
+            select(0, &[("w", 10)]),
+            select(1, &[("first_field", 13), ("last_field", 14)]),
+            select(2, &[("first", 16), ("last", 18)]),
+        ],
+        [
+            col("p"),
+            col("x"),
+            col("y"),
+            col("u"),
+            col("v"),
+            col("z"),
+            ExprNode::Struct {
+                fields: vec![named("x", 1), named("y", 2)],
+            },
+            ExprNode::Struct {
+                fields: vec![named("x", 3), named("y", 4)],
+            },
+            ExprNode::Ternary {
+                predicate: 0,
+                truthy: 6,
+                falsy: 7,
+            },
+            ExprNode::Struct {
+                fields: vec![named("n", 8), named("z", 5)],
+            },
+            ExprNode::Sort {
+                expr: 9,
+                descending: false,
+                nulls_last: Some(false),
+            },
+            col("w"),
+            field(11, "n"),
+            field(12, "x"),
+            field(12, "y"),
+            col("first_field"),
+            agg("first", 15),
+            col("last_field"),
+            agg("last", 17),
+        ],
+    );
+    let out = analyze(&graph).unwrap();
+    assert_fields(&out, "first", &["p", "u", "x"]);
+    assert_fields(&out, "last", &["p", "u", "v", "x", "y"]);
+
+    for dtype in ["Unknown", "Float64"] {
+        let mut mixed = graph.clone();
+        let PlanNode::DataFrameScan { schema, .. } = mixed.nodes.get_mut(&0).unwrap() else {
+            unreachable!();
+        };
+        schema
+            .iter_mut()
+            .find(|field| field.name == "u")
+            .unwrap()
+            .dtype = dtype.into();
+        assert_fields(
+            &analyze(&mixed).unwrap(),
+            "first",
+            &["p", "u", "v", "x", "y", "z"],
+        );
+    }
+    let mut reordered = graph;
+    let ExprNode::Struct { fields } = reordered.exprs.get_mut(&7).unwrap() else {
+        unreachable!();
+    };
+    fields.reverse();
+    assert_fields(
+        &analyze(&reordered).unwrap(),
+        "first",
+        &["p", "u", "v", "x", "y", "z"],
+    );
+}

@@ -11,7 +11,8 @@ use crate::model::TransformationSubtype::{Filter as FilterEffect, *};
 use crate::LineageError;
 
 use super::provenance::{
-    Columns, DistinctEnds, DistinctFlags, NullPadPosition, Provenance, UnionNullCounts,
+    Columns, DistinctEnds, DistinctFlags, NullPadPosition, Provenance, StructEndpoint,
+    UnionNullCounts,
 };
 use super::{
     broadcast_height, multiplied_height, postorder, slice_height, sliced_height, CollectedHeight,
@@ -282,14 +283,23 @@ enum DtypeSource<'a> {
     Field(&'a FieldSchema),
 }
 
+type StructLayout<'a> = Vec<(&'a str, Vec<DtypeSource<'a>>)>;
+
 enum StructSortSource {
     Inline { sorted: ExprId, receiver: ExprId },
-    Projected(Rc<Provenance>),
+    Projected(StructEndpoint),
 }
 
 struct StructSort<'a> {
     source: StructSortSource,
     path: Vec<&'a str>,
+}
+
+impl StructSort<'_> {
+    fn extracts_field(&self) -> bool {
+        !self.path.is_empty()
+            || matches!(&self.source, StructSortSource::Projected(p) if p.extracted_field)
+    }
 }
 
 struct StructRank<'a> {
@@ -3108,6 +3118,20 @@ impl<'a> Expressions<'a> {
         values.with_control(&controls.indirect(Aggregation, &format!("{name} input row count")))
     }
 
+    fn is_untyped_null(&self, mut id: ExprId) -> bool {
+        loop {
+            match self.unaliased(id) {
+                Ok(ExprNode::Cast { expr, .. }) => id = *expr,
+                Ok(ExprNode::Literal {
+                    dtype,
+                    is_series: false,
+                    ..
+                }) => return dtype == "Null",
+                _ => return false,
+            }
+        }
+    }
+
     fn dtype_source(&self, mut source: DtypeSource<'a>) -> Option<DtypeSource<'a>> {
         use ExprNode::*;
 
@@ -3131,12 +3155,10 @@ impl<'a> Expressions<'a> {
                     Agg { name, args } if is_endpoint(name) && args.len() == 1 => {
                         DtypeSource::Expr(args[0])
                     }
-                    // A null arm contributes outer validity. The other arm
-                    // supplies the field order of the resolved struct.
-                    Ternary { truthy, falsy, .. } if self.is_null_literal(*falsy) => {
+                    Ternary { truthy, falsy, .. } if self.is_untyped_null(*falsy) => {
                         DtypeSource::Expr(*truthy)
                     }
-                    Ternary { truthy, falsy, .. } if self.is_null_literal(*truthy) => {
+                    Ternary { truthy, falsy, .. } if self.is_untyped_null(*truthy) => {
                         DtypeSource::Expr(*falsy)
                     }
                     Struct { fields } if !path.is_empty() => {
@@ -3157,27 +3179,62 @@ impl<'a> Expressions<'a> {
         }
     }
 
-    fn struct_dtype_fields(
-        &self,
-        source: DtypeSource<'a>,
-    ) -> Option<Vec<(&'a str, DtypeSource<'a>)>> {
-        Some(match self.dtype_source(source)? {
-            DtypeSource::Expr(id) => {
-                let ExprNode::Struct { fields } = self.unaliased(id).ok()? else {
-                    return None;
-                };
-                fields
+    fn struct_dtype_fields(&self, sources: Vec<DtypeSource<'a>>) -> Option<StructLayout<'a>> {
+        let mut layout: Option<StructLayout> = None;
+        let mut pending = sources;
+        let mut visited = BTreeSet::new();
+        while let Some(source) = pending.pop() {
+            let fields: Vec<_> = match self.dtype_source(source)? {
+                DtypeSource::Expr(id) => {
+                    if !visited.insert(id) {
+                        continue;
+                    }
+                    match self.unaliased(id).ok()? {
+                        ExprNode::Ternary { truthy, falsy, .. } => {
+                            pending.extend([*truthy, *falsy].map(DtypeSource::Expr));
+                            continue;
+                        }
+                        ExprNode::Function { name, args, .. }
+                            if matches!(name.as_str(), "fill_null" | "coalesce") =>
+                        {
+                            pending.extend(args.iter().copied().map(DtypeSource::Expr));
+                            continue;
+                        }
+                        ExprNode::Literal { dtype, .. } if dtype == "Null" => continue,
+                        ExprNode::Struct { fields } => fields
+                            .iter()
+                            .map(|f| (f.output_name.as_str(), DtypeSource::Expr(f.expr)))
+                            .collect(),
+                        _ => return None,
+                    }
+                }
+                DtypeSource::Field(field) if field.dtype == "Struct" => field
+                    .children
                     .iter()
-                    .map(|f| (f.output_name.as_str(), DtypeSource::Expr(f.expr)))
-                    .collect()
+                    .map(|f| (f.name.as_str(), DtypeSource::Field(f)))
+                    .collect(),
+                _ => return None,
+            };
+            if let Some(layout) = &mut layout {
+                if layout.len() != fields.len() {
+                    return None;
+                }
+                for ((name, sources), (other, source)) in layout.iter_mut().zip(fields) {
+                    if *name != other {
+                        return None;
+                    }
+                    sources.push(source);
+                }
+            } else {
+                layout = Some(
+                    fields
+                        .into_iter()
+                        .map(|(name, source)| (name, vec![source]))
+                        .collect(),
+                );
             }
-            DtypeSource::Field(field) if field.dtype == "Struct" => field
-                .children
-                .iter()
-                .map(|f| (f.name.as_str(), DtypeSource::Field(f)))
-                .collect(),
-            _ => return None,
-        })
+        }
+        layout
     }
 
     fn struct_sort_receiver(&self, id: ExprId, reduction: &str) -> Option<StructSort<'a>> {
@@ -3210,7 +3267,7 @@ impl<'a> Expressions<'a> {
         &self,
         value: &mut Provenance,
         original: &Provenance,
-        fields: Vec<(&'a str, DtypeSource<'a>)>,
+        fields: StructLayout<'a>,
         rank: StructRank<'_>,
     ) {
         let (Some(members), Some(original_members)) = (&mut value.members, &original.members)
@@ -3235,7 +3292,7 @@ impl<'a> Expressions<'a> {
             let member_scope = rank.scope.as_ref().and_then(|rows| rows.member_scope(name));
             let preceding = scopes.len();
             scopes.extend(member_scope.iter().cloned());
-            let nested = self.struct_dtype_fields(dtype).filter(|fields| {
+            let nested = self.struct_dtype_fields(dtype.clone()).filter(|fields| {
                 member
                     .members
                     .as_ref()
@@ -3267,12 +3324,12 @@ impl<'a> Expressions<'a> {
                 member.clear_local_row_order();
                 member.defer_row_order(prefix.clone());
             } else {
-                let tie_safe = match dtype {
+                let tie_safe = dtype.into_iter().all(|dtype| match dtype {
                     DtypeSource::Expr(id) => self.has_exact_dtype(id, 0, ExactDtype::TieSafeOrder),
                     DtypeSource::Field(field) => {
                         field_has_exact_dtype(field, 0, ExactDtype::TieSafeOrder)
                     }
-                };
+                });
                 if !tie_safe || source.members.is_some() {
                     // An unrefined nested key retains every member.
                     // The full key can break ties between observably different
@@ -3303,7 +3360,7 @@ impl<'a> Expressions<'a> {
                 let mut value = self.get(sorted);
                 let source = self.get(receiver);
                 if let Some(fields) = self
-                    .struct_dtype_fields(DtypeSource::Expr(receiver))
+                    .struct_dtype_fields(vec![DtypeSource::Expr(receiver)])
                     .filter(|fields| {
                         source.members.as_ref().is_some_and(|m| {
                             m.len() == fields.len()
@@ -3332,7 +3389,7 @@ impl<'a> Expressions<'a> {
                 }
                 value
             }
-            StructSortSource::Projected(endpoint) => endpoint.as_ref().clone(),
+            StructSortSource::Projected(endpoint) => endpoint.value.as_ref().clone(),
         };
         for name in sort.path.into_iter().rev() {
             value = value.struct_field(name, &format!("StructFunction.FieldByName({name})"));
@@ -3343,9 +3400,14 @@ impl<'a> Expressions<'a> {
     pub(super) fn projected_struct_endpoint(
         &self,
         id: ExprId,
-    ) -> Result<Option<Rc<Provenance>>, LineageError> {
+    ) -> Result<Option<StructEndpoint>, LineageError> {
         self.struct_sort_receiver(id, "first")
-            .map(|sort| self.sorted_struct_endpoint(sort).map(Rc::new))
+            .map(|sort| {
+                Ok(StructEndpoint {
+                    extracted_field: sort.extracts_field(),
+                    value: Rc::new(self.sorted_struct_endpoint(sort)?),
+                })
+            })
             .transpose()
     }
 
@@ -3364,7 +3426,7 @@ impl<'a> Expressions<'a> {
         let sorts = matches!(description, "sort" | "sort by");
         if !sorts {
             if let Some(receiver) = self.struct_sort_receiver(expr, description) {
-                let extracts_field = !receiver.path.is_empty();
+                let extracts_field = receiver.extracts_field();
                 value = self.sorted_struct_endpoint(receiver)?;
                 if extracts_field {
                     value = value.observe_row_order();
@@ -4123,15 +4185,17 @@ impl<'a> Expressions<'a> {
             .map(|&(name, _, _)| name)
             .collect();
         let mut test_root = id;
+        let mut negated = false;
         while let ExprNode::Function { name, args, .. } = self.unaliased(test_root)? {
             if name != "BooleanFunction.Not" || args.len() != 1 {
                 break;
             }
+            negated = !negated;
             test_root = args[0];
         }
         let connective = matches!(self.unaliased(test_root)?,
             ExprNode::BinaryExpr { op, .. }
-                if matches!(boolean_connective(op), Some(BooleanConnective::And | BooleanConnective::Or)));
+                if boolean_connective(op).is_some());
         let strict_leaf = match self.unaliased(test_root)? {
             ExprNode::BinaryExpr { op, .. } => is_comparison(op) && !is_missing_comparison(op),
             ExprNode::Function { name, .. } => name == "BooleanFunction.IsBetween",
@@ -4172,14 +4236,12 @@ impl<'a> Expressions<'a> {
                 }
                 Ok(values[&id].rejects())
             };
-            let pure = match self.unaliased(id)? {
-                ExprNode::Function { name: op, args, .. }
-                    if op == "BooleanFunction.Not" && args.len() == 1 =>
-                {
-                    leaves[&args[0]].as_slice() == [(name, PadTruth::TRUE, true)]
-                }
-                _ => leaves[&id].as_slice() == [(name, PadTruth::FALSE, true)],
+            let rejected_truth = if negated {
+                PadTruth::TRUE
+            } else {
+                PadTruth::FALSE
             };
+            let pure = leaves[&test_root].as_slice() == [(name, rejected_truth, true)];
             if !pure
                 && !connective
                 && !strict_leaf
@@ -4223,11 +4285,17 @@ impl<'a> Expressions<'a> {
                 (args[0], PadTruth::NULL, false)
             }
             ExprNode::BinaryExpr { left, op, right }
-                if is_comparison(op)
-                    && !is_missing_comparison(op)
-                    && self.known_scalar(*left)?
-                    && self.known_scalar(*right)? =>
+                if is_comparison(op) && !is_missing_comparison(op) =>
             {
+                if !(self.known_scalar(*left)? && self.known_scalar(*right)?) {
+                    let mut columns = Vec::new();
+                    for operand in [*left, *right] {
+                        if let ExprNode::Column(name) = self.unaliased(operand)? {
+                            columns.push((name.as_str(), PadTruth::NULL, false));
+                        }
+                    }
+                    return Ok(columns);
+                }
                 return self.null_propagating_columns([*left, *right], PadTruth::NULL);
             }
             _ => return Ok(Vec::new()),
@@ -4422,7 +4490,7 @@ impl<'a> Expressions<'a> {
         );
         let selects_sorted_field = matches!(expr, ExprNode::Agg { name, args }
             if matches!(args.as_slice(), [arg] if self.struct_sort_receiver(*arg, name)
-                .is_some_and(|sort| !sort.path.is_empty())));
+                .is_some_and(|sort| sort.extracts_field())));
         let result = match expr {
             ExprNode::Column(name) => {
                 let mut value = column(self.columns, self.node, name)?.clone();

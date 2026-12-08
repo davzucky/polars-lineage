@@ -27,7 +27,7 @@ impl Walker<'_, '_> {
         if !self.serialize_preflighted_plan_json(writer.bind(py), DSL_BYTE_BUDGET)? {
             return Ok(BTreeMap::new());
         }
-        let writer = writer.borrow(py);
+        let mut writer = writer.borrow_mut(py);
         let Some(dsl) = writer.plan_shape() else {
             return Ok(BTreeMap::new());
         };

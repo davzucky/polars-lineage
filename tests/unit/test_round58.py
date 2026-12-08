@@ -91,13 +91,19 @@ def test_folded_selector_budget(validate_event: Any) -> None:
         a.drop(big, strict=False),
         a.select(pl.selectors.by_name("k", big, require_all=False)),
     ):
-        for q in (
-            folded_join(f, validate="m:1"),
-            f.head(0).join(a, on="k", how="left", validate="m:1").select(out=pl.len()),
+        binary = "serialize_binary"
+        for q, calls in (
+            (folded_join(f, validate="m:1"), [binary]),
+            # An untagged scan also needs shape recovery. This selector fits
+            # the 2 MiB shape budget and exceeds the 256 KiB validation budget.
+            (
+                f.head(0).join(a, on="k", how="left", validate="m:1").select(out=pl.len()),
+                [binary, "serialize_json", binary],
+            ),
         ):
             for flags in FLAGS:
                 assert q.collect(optimizations=flags).item() == 0
-                assert serializer_calls(configure(q, flags), validate_event) == ([], [])
+                assert serializer_calls(configure(q, flags), validate_event) == (calls, calls)
 
 
 @pytest.mark.parametrize(

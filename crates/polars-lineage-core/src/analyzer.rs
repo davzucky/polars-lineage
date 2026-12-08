@@ -2154,7 +2154,15 @@ impl Analyzer<'_> {
         }
         if !matches!(
             node,
-            Select { .. } | HStack { .. } | SimpleProjection { .. } | Cache { .. } | Sink { .. }
+            Select { .. }
+                | HStack { .. }
+                | SimpleProjection { .. }
+                | Cache { .. }
+                | Sink { .. }
+                | MapFunction {
+                    function: MapFunctionKind::Unnest { .. },
+                    ..
+                }
         ) {
             for column in value.columns.values_mut() {
                 column.struct_endpoint = None;
