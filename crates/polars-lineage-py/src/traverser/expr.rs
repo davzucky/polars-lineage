@@ -4,8 +4,8 @@ use polars_lineage_core::ir::{StableSortOptions, WindowOrderOptions};
 use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use super::{
-    attr, item, kind, plan_json::PlanWriter, string, visitor_result, ExprId, ExprNode, FieldSchema,
-    FunctionHeight, NamedExpr, NodeId, Object, SourceTag, Walker,
+    attr, item, kind, plan_json::PlanWriter, string, visitor_result, ExplainScope, ExprId,
+    ExprNode, FieldSchema, FunctionHeight, NamedExpr, NodeId, Object, SourceTag, Walker,
 };
 use pyo3::prelude::*;
 use serde_json::Value;
@@ -1281,13 +1281,16 @@ type Operand<'a> = (Option<&'a str>, Vec<String>, Option<String>);
 
 fn explained_operands<'a>(
     plan: &str,
-    explain_scope: Option<(&str, usize)>,
+    explain_scope: ExplainScope,
     source_tags: &BTreeMap<u128, SourceTag>,
     output_name: &str,
     markers: &'a [&'a str],
     scope: &[FieldSchema],
     (count, whole_expression): (usize, bool),
 ) -> Option<Vec<Operand<'a>>> {
+    if matches!(explain_scope, ExplainScope::PartitionKey) {
+        return None;
+    }
     // Raw names can spell multiple valid expression tokens in the plan display.
     // In this case even the set of referenced columns is ambiguous.
     if markers.contains(&".list.eval(")
@@ -1331,18 +1334,30 @@ fn explained_operands<'a>(
 
     let mut recovered: Option<Vec<Operand<'a>>> = None;
     let lines = expression_lines(&expressions, source_tags);
-    let scoped_line = explain_scope.and_then(|(label, ordinal)| {
-        let (index, line) = lines
+    let scoped_line = if let ExplainScope::Operator {
+        label,
+        ordinal,
+        expected,
+    } = explain_scope
+    {
+        let mut matching = lines
             .iter()
             .enumerate()
-            .filter(|(_, line)| line.starts_with(label))
-            .nth(ordinal)?;
+            .filter(|(_, line)| line.starts_with(label));
+        // Raw scan paths can themselves contain closing brackets and operator
+        // headers. Trust the ordinal only if the visitor confirms the count.
+        if matching.clone().count() != expected {
+            return None;
+        }
+        let (index, line) = matching.nth(ordinal)?;
         if matches!(label, "WITH_COLUMNS:" | "AGGREGATE") {
-            lines.get(index + 1).copied()
+            Some(*lines.get(index + 1)?)
         } else {
             Some(*line)
         }
-    });
+    } else {
+        None
+    };
     let lines = scoped_line
         .as_ref()
         .map_or(lines.as_slice(), std::slice::from_ref);
@@ -1442,8 +1457,17 @@ fn expression_lines<'a>(plan: &'a str, source_tags: &BTreeMap<u128, SourceTag>) 
     let mut depth = None;
     let mut lines = Vec::new();
     let mut start = 0;
+    let mut brackets = 0usize;
     for end in punctuation(plan)
-        .filter_map(|(i, ch)| (ch == '\n').then_some(i))
+        .filter_map(|(i, ch)| {
+            match ch {
+                '[' => brackets += 1,
+                ']' => brackets = brackets.saturating_sub(1),
+                '\n' if brackets == 0 => return Some(i),
+                _ => {}
+            }
+            None
+        })
         .chain(std::iter::once(plan.len()))
     {
         let line = &plan[start..end];
@@ -2657,6 +2681,29 @@ mod display_tests {
     use super::punctuation;
 
     #[test]
+    fn unescaped_closing_bracket_in_a_path_makes_filter_ordinal_ambiguous() {
+        let plan = "Parquet SCAN [part]\nFILTER col(\"a\").python_udf()\nend.parquet]\nPROJECT */1 COLUMNS\nFILTER col(\"b\").python_udf()";
+        assert!(super::explained_operands(
+            plan,
+            super::ExplainScope::Operator {
+                label: "FILTER ",
+                ordinal: 0,
+                expected: 1
+            },
+            &Default::default(),
+            "a",
+            &[".python_udf("],
+            &[super::FieldSchema {
+                name: "a".into(),
+                dtype: "Int64".into(),
+                children: vec![],
+            }],
+            (1, true),
+        )
+        .is_none());
+    }
+
+    #[test]
     fn scoped_filter_matches_literal_output_with_an_empty_column_operand() {
         let field = super::FieldSchema {
             name: String::new(),
@@ -2665,7 +2712,11 @@ mod display_tests {
         };
         let recovered = super::explained_operands(
             r#"FILTER (true & col("").python_udf())"#,
-            Some(("FILTER ", 0)),
+            super::ExplainScope::Operator {
+                label: "FILTER ",
+                ordinal: 0,
+                expected: 1,
+            },
             &Default::default(),
             "literal",
             &[".python_udf("],

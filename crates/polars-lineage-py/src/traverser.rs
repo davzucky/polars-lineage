@@ -92,7 +92,7 @@ pub(crate) fn graph<'py>(
         nodes: BTreeMap::new(),
         exprs: BTreeMap::new(),
         next_synthetic_node: usize::MAX,
-        explain_scope: None,
+        explain_scope: ExplainScope::Plan,
         source_tags: BTreeMap::new(),
         ipc_scans: BTreeMap::new(),
         join_validations: None,
@@ -169,6 +169,18 @@ fn normalize_node_ids(plan: &mut PlanGraph, offset: usize) {
         .collect();
 }
 
+#[derive(Clone, Copy)]
+enum ExplainScope {
+    Plan,
+    Operator {
+        label: &'static str,
+        ordinal: usize,
+        expected: usize,
+    },
+    // The display prints only the sink target kind, without its partition keys.
+    PartitionKey,
+}
+
 struct Walker<'a, 'py> {
     nt: Object<'py>,
     root: NodeId,
@@ -179,7 +191,7 @@ struct Walker<'a, 'py> {
     nodes: BTreeMap<NodeId, PlanNode>,
     exprs: BTreeMap<ExprId, ExprNode>,
     next_synthetic_node: NodeId,
-    explain_scope: Option<(&'static str, usize)>,
+    explain_scope: ExplainScope,
     source_tags: BTreeMap<u128, SourceTag>,
     ipc_scans: BTreeMap<NodeId, IpcScan>,
     join_validations: Option<BTreeMap<NodeId, JoinValidation>>,
@@ -453,7 +465,13 @@ impl<'py> Walker<'_, 'py> {
             explain_scope,
         } in postorder
         {
-            self.explain_scope = explain_scope;
+            self.explain_scope = explain_scope.map_or(ExplainScope::Plan, |(label, ordinal)| {
+                ExplainScope::Operator {
+                    label,
+                    ordinal,
+                    expected: occurrences[label],
+                }
+            });
             self.nt.call_method1("set_node", (id,))?;
             let plan = match node {
                 Ok(_)
@@ -561,10 +579,9 @@ impl<'py> Walker<'_, 'py> {
                         &scan_type,
                         &paths,
                         !hive_columns.is_empty()
-                            || (paths.len() > 1
-                                && opt_attr::<String>(&file_options, "missing_columns_policy")?
-                                    .as_deref()
-                                    == Some("insert")),
+                            || opt_attr::<String>(&file_options, "missing_columns_policy")?
+                                .as_deref()
+                                == Some("insert"),
                     )?,
                     paths,
                     hive_columns,
@@ -736,6 +753,7 @@ impl<'py> Walker<'_, 'py> {
         {
             let keys: Vec<Object<'py>> = self.nt.call_method0("get_exprs")?.extract()?;
             self.nt.call_method1("set_node", (input,))?;
+            self.explain_scope = ExplainScope::PartitionKey;
             for key in keys {
                 let expr = self.named_expr(&key, &input_schema)?;
                 if include {

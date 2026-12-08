@@ -37,6 +37,17 @@ impl IpcScan {
         })
     }
 
+    fn has_object_prefix(&self) -> bool {
+        self.paths.iter().any(|path| {
+            path.split_once("://").is_some_and(|(scheme, rest)| {
+                !["http", "https", "file"]
+                    .iter()
+                    .any(|s| scheme.eq_ignore_ascii_case(s))
+                    && rest.ends_with('/')
+            })
+        })
+    }
+
     fn has_local_directory(&self) -> bool {
         self.paths.iter().any(|path| match path.split_once("://") {
             None => Path::new(path).is_dir(),
@@ -106,11 +117,17 @@ pub(super) fn physical_schemas(
         .import("polars")?
         .getattr(format!("read_{format}_schema"))?;
     for path in paths {
+        if is_cloud_uri(path) {
+            continue;
+        }
         let local = local_file_uri_path(path).unwrap_or_else(|| path.clone());
         if !Path::new(&local).is_file() {
             continue;
         }
-        let schema = reader.call1((local,))?.cast_into::<PyDict>()?;
+        let file = py.import("builtins")?.call_method1("open", (local, "rb"))?;
+        let schema = reader.call1((&file,));
+        file.call_method0("close")?;
+        let schema = schema?.cast_into::<PyDict>()?;
         let fields = schema
             .iter()
             .map(|(name, dtype)| super::field_schema(name.extract()?, &dtype))
@@ -160,8 +177,12 @@ impl<'py> Walker<'_, 'py> {
             let possible_hive = scan.as_ref().is_some_and(|s| {
                 s.hive_enabled == Some(true) && s.paths.iter().any(|p| is_cloud_uri(p))
             });
+            let include_file_paths = scan.as_ref().and_then(|s| s.include_file_paths.clone());
+            let unknown_options = scan.is_none();
             if let Some(scan) = scan.filter(|s| {
                 !possible_hive
+                    && !s.has_object_prefix()
+                    && !s.has_local_directory()
                     && !(s.glob && s.has_glob_pattern() && s.paths.iter().any(|p| is_cloud_uri(p)))
             }) {
                 return Ok(PlanNode::Scan {
@@ -184,6 +205,8 @@ impl<'py> Walker<'_, 'py> {
                 schema,
                 predicate,
                 possible_hive,
+                include_file_paths,
+                unknown_options,
             });
         }
         if let (true, [input]) = (
@@ -213,6 +236,7 @@ impl<'py> Walker<'_, 'py> {
             let mut schema = self.input_schema(&inputs);
             let keys = self.nt.call_method0("get_exprs")?;
             self.nt.call_method1("set_node", (*input,))?;
+            self.explain_scope = super::ExplainScope::PartitionKey;
             let partition_keys = self.named_exprs(&keys, &schema)?;
             schema.retain(|field| {
                 !partition_keys
@@ -596,6 +620,30 @@ fn align_ipc_occurrence<'a>(
 mod tests {
     use super::*;
     use url::Url;
+
+    #[test]
+    fn only_object_store_directories_are_prefixes() {
+        for (path, prefix) in [
+            ("s3://bucket/parts/", true),
+            ("gs://bucket/", true),
+            ("az://bucket/dir/", true),
+            ("abfs://bucket/dir/", true),
+            ("hf://bucket/dir/", true),
+            ("s3://bucket/file.ipc", false),
+            ("https://host/dir/", false),
+            ("file:///dir/", false),
+        ] {
+            let scan = IpcScan {
+                paths: vec![path.into()],
+                glob: false,
+                include_file_paths: None,
+                row_index: None,
+                hive_enabled: None,
+                hive_columns: vec![],
+            };
+            assert_eq!(scan.has_object_prefix(), prefix, "{path}");
+        }
+    }
 
     #[test]
     #[cfg(not(windows))]

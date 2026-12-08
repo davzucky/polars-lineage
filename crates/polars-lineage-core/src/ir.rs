@@ -164,6 +164,10 @@ pub enum PlanNode {
         schema: Vec<FieldSchema>,
         predicate: Option<NamedExpr>,
         possible_hive: bool,
+        #[serde(default)]
+        include_file_paths: Option<String>,
+        #[serde(default)]
+        unknown_options: bool,
     },
     /// A literal zero slice lowered to a scan by Polars before traversal.
     EmptySliceScan {

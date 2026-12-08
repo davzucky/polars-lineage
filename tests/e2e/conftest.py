@@ -18,6 +18,17 @@ def http_files() -> Iterator[str]:
     class Handler(BaseHTTPRequestHandler):
         def respond(self, body: bool) -> None:
             raw = parquet.getvalue() if self.path.endswith(".parquet") else ipc.getvalue()
+            if self.path.startswith("/bucket?list-type=2"):
+                entries = "".join(
+                    f"<Contents><Key>parts/{name}.ipc</Key>"
+                    "<LastModified>2026-01-01T00:00:00.000Z</LastModified>"
+                    f"<Size>{len(raw)}</Size><ETag>fixture</ETag></Contents>"
+                    for name in ("a", "b")
+                )
+                raw = (
+                    "<ListBucketResult><Name>bucket</Name><Prefix>parts/</Prefix>"
+                    f"<IsTruncated>false</IsTruncated>{entries}</ListBucketResult>"
+                ).encode()
             start, end = 0, len(raw) - 1
             requested = self.headers.get("Range")
             if requested:

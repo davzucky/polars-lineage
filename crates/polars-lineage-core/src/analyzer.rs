@@ -1081,14 +1081,23 @@ impl Analyzer<'_> {
             } if inputs.is_empty() && !schema.is_empty() => {
                 // Some scans (for example CSV backed by BytesIO) expose a schema
                 // but no inspectable source handle.
-                self.opaque_scan(id, schema, description, false)
+                self.opaque_scan(id, schema, description, false, None, false)
             }
             UnresolvedIpcScan {
                 predicate,
                 possible_hive,
+                include_file_paths,
+                unknown_options,
                 ..
             } => {
-                let mut value = self.opaque_scan(id, schema, "ipc scan", *possible_hive);
+                let mut value = self.opaque_scan(
+                    id,
+                    schema,
+                    "ipc scan",
+                    *possible_hive,
+                    include_file_paths.as_deref(),
+                    *unknown_options,
+                );
                 self.scan_filter(id, &mut value, predicate.as_ref())?;
                 value
             }
@@ -2506,23 +2515,38 @@ impl Analyzer<'_> {
         schema: &[FieldSchema],
         description: &str,
         possible_hive: bool,
+        include_file_paths: Option<&str>,
+        unknown_options: bool,
     ) -> NodeLineage {
         let dataset = parse_dataset_uri(None, &format!("scan_{id}"), None);
-        let partition = possible_hive.then(|| {
+        let path_origin = |description: &str| {
             Provenance::source(
                 [&dataset],
                 "*",
                 Transformation {
                     r#type: TransformationType::Direct,
                     subtype: Some(Transform),
-                    description: "possible hive partition path".into(),
+                    description: description.into(),
                     masking: false,
                 },
             )
-        });
-        let mut value = self.source(vec![dataset], schema, &[], &BTreeMap::new());
+        };
+        let partition = possible_hive.then(|| path_origin("possible hive partition path"));
+        let file_path = path_origin("source file path");
+        let generated: Vec<_> = include_file_paths.into_iter().collect();
+        let mut value = self.source(vec![dataset], schema, &generated, &BTreeMap::new());
         let description = format!("inferred: {description}");
-        for column in value.columns.values_mut() {
+        for field in schema {
+            let column = value.columns.get_mut(&field.name).expect("source schema");
+            if include_file_paths == Some(&field.name) {
+                *column = file_path.clone();
+                column.inferred = true;
+                continue;
+            }
+            // With hidden scan options any String field could be include_file_paths.
+            if unknown_options && field.dtype == "String" {
+                *column = Provenance::merge([std::mem::take(column), file_path.clone()]);
+            }
             let mut origin = std::mem::take(column);
             if let Some(partition) = &partition {
                 origin = Provenance::merge([origin, partition.clone()]);
