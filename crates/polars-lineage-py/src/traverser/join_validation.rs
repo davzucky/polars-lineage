@@ -318,12 +318,31 @@ pub(super) fn charge_node_metadata(
     bytes: &mut usize,
     budget: usize,
 ) -> PyResult<bool> {
-    let attr = match kind(node)?.as_str() {
-        "Join" => "options",
-        "MapFunction" => "function",
+    let attrs: &[&str] = match kind(node)?.as_str() {
+        "Join" | "Distinct" | "HConcat" => &["options"],
+        "Sort" => &["sort_options"],
+        "MergeSorted" => &["key"],
+        "Sink" => &["payload"],
+        "MapFunction" => &["function"],
         _ => return Ok(true),
     };
-    charge_metadata(node.getattr(attr)?, bytes, budget)
+    charge_attrs(node, attrs, bytes, budget)
+}
+
+pub(super) fn charge_attrs(
+    node: &Object<'_>,
+    attrs: &[&str],
+    bytes: &mut usize,
+    budget: usize,
+) -> PyResult<bool> {
+    for &attr in attrs {
+        if let Some(value) = node.getattr_opt(attr)? {
+            if !charge_metadata(value, bytes, budget)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 pub(super) fn charge_metadata(
@@ -356,11 +375,17 @@ pub(super) fn charge_metadata(
             }
         } else if item.is_instance_of::<PyInt>() || item.is_instance_of::<PyFloat>() {
             *bytes = bytes.saturating_add(json_string_bytes(item.str()?.to_str()?));
+        } else if kind(&item)? == "PyDataFrame" {
+            if !charge_frame(&item, bytes, budget, 4, true)? {
+                return Ok(false);
+            }
         } else if matches!(kind(&item)?.as_str(), "PySeries" | "Series") {
             if !charge_literal(item, bytes, budget)? {
                 return Ok(false);
             }
-        } else if item.hasattr("base_type")? && !charge_dictionaries([item], bytes, budget, true)? {
+        } else if item.hasattr("base_type")?
+            && !charge_dictionaries([item], bytes, budget, DtypeBudget::OwnedSchema)?
+        {
             return Ok(false);
         }
         if *bytes > budget {
@@ -375,18 +400,27 @@ fn charge_dtype_payloads<'py>(
     bytes: &mut usize,
 ) -> PyResult<bool> {
     // The join and IPC preflight charges categorical column payloads separately.
-    charge_dictionaries(dtypes, bytes, SCAN_BYTE_BUDGET, false)
+    charge_dictionaries(dtypes, bytes, SCAN_BYTE_BUDGET, DtypeBudget::Payload)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DtypeBudget {
+    Payload,
+    OwnedSchema,
+    // The IR also reports inferred and inherited dictionaries. Explicit labels
+    // are charged at their owners (frames, literals, casts and scan options).
+    ArenaSchema,
 }
 
 pub(super) fn charge_dictionaries<'py>(
     dtypes: impl IntoIterator<Item = Object<'py>>,
     bytes: &mut usize,
     budget: usize,
-    full_schema: bool,
+    mode: DtypeBudget,
 ) -> PyResult<bool> {
     let mut dtypes: Vec<_> = dtypes.into_iter().collect();
     while let Some(dtype) = dtypes.pop() {
-        if full_schema {
+        if mode != DtypeBudget::Payload {
             if !dtype.hasattr("base_type")? {
                 continue;
             }
@@ -398,7 +432,7 @@ pub(super) fn charge_dictionaries<'py>(
             }
         }
         match string(&dtype.call_method0("base_type")?)?.as_str() {
-            "Enum" => {
+            "Enum" if mode != DtypeBudget::ArenaSchema => {
                 let categories = dtype.getattr("categories")?;
                 let size: usize = categories.call_method0("estimated_size")?.extract()?;
                 let size = size.max(categories.len()?.saturating_mul(16));
@@ -439,7 +473,7 @@ pub(super) fn charge_dictionaries<'py>(
             "Struct" => {
                 for field in dtype.getattr("fields")?.try_iter()? {
                     let field = field?;
-                    if full_schema {
+                    if mode != DtypeBudget::Payload {
                         let name = field.getattr("name")?.cast_into::<PyString>()?;
                         *bytes = bytes.saturating_add(name.to_str()?.len().saturating_mul(6));
                         if *bytes > budget {
@@ -468,6 +502,41 @@ pub(super) fn json_string_bytes(value: &str) -> usize {
             _ => 1,
         })
     })
+}
+
+// Charge frame metadata and the expanded IPC payload separately. Reachable
+// scans get their row-slot estimate from the subsequent binary preflight.
+pub(super) fn charge_frame(
+    frame: &Object<'_>,
+    bytes: &mut usize,
+    budget: usize,
+    frame_scale: usize,
+    charge_row_slots: bool,
+) -> PyResult<bool> {
+    let names = frame.call_method0("columns")?;
+    *bytes = bytes.saturating_add(names.len()?.saturating_add(1).saturating_mul(4096));
+    for name in names.try_iter()? {
+        let name = name?.cast_into::<PyString>()?;
+        *bytes = bytes.saturating_add(name.to_str()?.len().saturating_mul(6));
+    }
+    let mut payload = 0;
+    if *bytes > budget
+        || !charge_frame_payload(
+            frame,
+            &mut payload,
+            budget.saturating_sub(*bytes) / frame_scale,
+            charge_row_slots,
+        )?
+    {
+        return Ok(false);
+    }
+    *bytes = bytes.saturating_add(payload.saturating_mul(frame_scale));
+    charge_dictionaries(
+        frame.call_method0("dtypes")?.extract::<Vec<_>>()?,
+        bytes,
+        budget,
+        DtypeBudget::OwnedSchema,
+    )
 }
 
 pub(super) fn charge_frame_payload(

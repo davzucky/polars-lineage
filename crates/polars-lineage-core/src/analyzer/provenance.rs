@@ -545,7 +545,7 @@ impl Provenance {
             .filter(|&width| parts.iter().all(|part| part.fixed_list_len == Some(width)));
         let outer_nulls = parts
             .iter()
-            .any(|part| part.outer_nulls.is_some())
+            .any(|part| part.outer_nulls.is_some() || (!union && part.members.is_some()))
             .then(|| Self::merge(parts.iter().map(Self::outer_null_sources)));
         if parts.iter().any(|part| part.members.is_some()) {
             for part in &mut parts {

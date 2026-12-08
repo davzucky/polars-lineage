@@ -2,13 +2,16 @@
 
 use std::collections::BTreeSet;
 
-use pyo3::{prelude::*, types::PyString};
+use pyo3::{
+    prelude::*,
+    types::{PyDict, PyString},
+};
 
 use super::{
     attr,
     join_validation::{
-        charge_dictionaries, charge_frame_payload, charge_literal, charge_metadata,
-        charge_node_metadata, json_string_bytes,
+        charge_attrs, charge_dictionaries, charge_frame, charge_literal, charge_node_metadata,
+        json_string_bytes, DtypeBudget,
     },
     kind,
     plan_json::PlanWriter,
@@ -89,6 +92,22 @@ impl Walker<'_, '_> {
                     return Ok(false);
                 }
             }
+            // Even opaque scans (including IPC) expose their arena schema.
+            let schema = self.nt.call_method0("get_schema")?.cast_into::<PyDict>()?;
+            for (name, dtype) in schema.iter() {
+                let name = name.cast_into::<PyString>()?;
+                frame_bytes = frame_bytes.saturating_add(name.to_str()?.len().saturating_mul(6));
+                if frame_bytes > budget
+                    || !charge_dictionaries(
+                        [dtype],
+                        &mut frame_bytes,
+                        budget,
+                        DtypeBudget::ArenaSchema,
+                    )?
+                {
+                    return Ok(false);
+                }
+            }
             let node = match self.nt.call_method0("view_current_node") {
                 Ok(node) => node,
                 Err(error) => {
@@ -106,36 +125,43 @@ impl Walker<'_, '_> {
             }
             match kind(&node)?.as_str() {
                 "DataFrameScan" => {
-                    let frame = node.getattr("df")?;
-                    let names = frame.call_method0("columns")?;
-                    frame_bytes = frame_bytes
-                        .saturating_add(names.len()?.saturating_add(1).saturating_mul(4096));
-                    for name in names.try_iter()? {
-                        let name = name?.cast_into::<PyString>()?;
-                        frame_bytes =
-                            frame_bytes.saturating_add(name.to_str()?.len().saturating_mul(6));
-                    }
-                    if frame_bytes > budget {
-                        return Ok(false);
-                    }
-                    // The binary estimate can size reachable frames. Charge the
-                    // hidden rows before Polars serializes their folded inputs,
-                    // and budget four JSON bytes per byte of the IPC payload.
-                    let mut payload = 0;
-                    if !charge_frame_payload(
-                        &frame,
-                        &mut payload,
-                        budget.saturating_sub(frame_bytes) / frame_scale,
+                    if !charge_frame(
+                        &node.getattr("df")?,
+                        &mut frame_bytes,
+                        budget,
+                        frame_scale,
                         !reachable.contains(&id),
                     )? {
                         return Ok(false);
                     }
-                    frame_bytes = frame_bytes.saturating_add(payload.saturating_mul(frame_scale));
-                    if !charge_dictionaries(
-                        frame.call_method0("dtypes")?.extract::<Vec<_>>()?,
+                }
+                "PythonScan" => return Ok(false), // Serializing the callback can invoke pickling.
+                "Scan" => {
+                    if !charge_attrs(
+                        &node,
+                        &[
+                            "paths",
+                            "scan_type",
+                            "file_info",
+                            "hive_parts",
+                            "source_sizes",
+                        ],
                         &mut frame_bytes,
                         budget,
-                        true,
+                    )? || !charge_attrs(
+                        &node.getattr("file_options")?,
+                        &[
+                            "hive_options",
+                            "row_index",
+                            "include_file_paths",
+                            "with_columns",
+                            "column_mapping",
+                            "default_values",
+                            "deletion_files",
+                            "table_statistics",
+                        ],
+                        &mut frame_bytes,
+                        budget,
                     )? {
                         return Ok(false);
                     }
@@ -157,40 +183,49 @@ impl Walker<'_, '_> {
             }
             let mut literal_bytes = 0usize;
             for id in 0..=last_expr {
-                if let Ok(expr) = self.nt.call_method1("view_expression", (id,)) {
-                    let kind = kind(&expr)?;
-                    if matches!(kind.as_str(), "Literal" | "Cast")
-                        && !charge_dictionaries(
-                            [expr.getattr("dtype")?],
-                            &mut frame_bytes,
-                            budget,
-                            true,
-                        )?
-                    {
-                        return Ok(false);
-                    }
-                    if matches!(kind.as_str(), "Alias" | "Column") {
-                        let name = expr.getattr("name")?.cast_into::<PyString>()?;
+                let expr = match self.nt.call_method1("view_expression", (id,)) {
+                    Ok(expr) => expr,
+                    Err(error) => {
+                        let message = error.value(self.nt.py()).str()?;
                         literal_bytes =
-                            literal_bytes.saturating_add(json_string_bytes(name.to_str()?));
+                            literal_bytes.saturating_add(json_string_bytes(message.to_str()?));
+                        if frame_bytes.saturating_add(literal_bytes) > budget {
+                            return Ok(false);
+                        }
+                        continue;
                     }
-                    if kind == "Function"
-                        && !charge_metadata(
-                            expr.getattr("function_data")?,
-                            &mut literal_bytes,
-                            budget,
-                        )?
-                    {
-                        return Ok(false);
-                    }
-                    if kind == "Literal"
-                        && !charge_literal(expr.getattr("value")?, &mut literal_bytes, budget)?
-                    {
-                        return Ok(false);
-                    }
-                    if frame_bytes.saturating_add(literal_bytes) > budget {
-                        return Ok(false);
-                    }
+                };
+                let kind = kind(&expr)?;
+                if matches!(kind.as_str(), "Literal" | "Cast")
+                    && !charge_dictionaries(
+                        [expr.getattr("dtype")?],
+                        &mut frame_bytes,
+                        budget,
+                        DtypeBudget::OwnedSchema,
+                    )?
+                {
+                    return Ok(false);
+                }
+                if matches!(kind.as_str(), "Alias" | "Column") {
+                    let name = expr.getattr("name")?.cast_into::<PyString>()?;
+                    literal_bytes = literal_bytes.saturating_add(json_string_bytes(name.to_str()?));
+                }
+                let attrs: &[&str] = match kind.as_str() {
+                    "Function" => &["function_data", "options"],
+                    "SortBy" => &["sort_options", "by"],
+                    "Agg" => &["name", "options"],
+                    _ => &[],
+                };
+                if !charge_attrs(&expr, attrs, &mut literal_bytes, budget)? {
+                    return Ok(false);
+                }
+                if kind == "Literal"
+                    && !charge_literal(expr.getattr("value")?, &mut literal_bytes, budget)?
+                {
+                    return Ok(false);
+                }
+                if frame_bytes.saturating_add(literal_bytes) > budget {
+                    return Ok(false);
                 }
             }
         }

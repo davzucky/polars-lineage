@@ -457,7 +457,11 @@ fn strict_nested_comparisons_and_negations_reject_only_outer_nulls() {
 
 #[test]
 fn split_struct_conditional_endpoint_tracks_both_arms() {
-    let graph = plan(
+    check_conditional_endpoints(conditional_endpoint_plan());
+}
+
+fn conditional_endpoint_plan() -> PlanGraph {
+    plan(
         [
             memory(0, &["p", "x", "y", "u", "v", "z"]),
             select(0, &[("w", 10)]),
@@ -499,7 +503,81 @@ fn split_struct_conditional_endpoint_tracks_both_arms() {
             col("last_field"),
             agg("last", 17),
         ],
+    )
+}
+
+#[test]
+fn projected_conditional_field_tracks_each_arm_layout() {
+    let mut graph = conditional_endpoint_plan();
+    graph.exprs.extend([
+        (
+            19,
+            ExprNode::Struct {
+                fields: vec![named("inner", 6)],
+            },
+        ),
+        (
+            20,
+            ExprNode::Struct {
+                fields: vec![named("inner", 7)],
+            },
+        ),
+        (
+            21,
+            ExprNode::Ternary {
+                predicate: 0,
+                truthy: 19,
+                falsy: 20,
+            },
+        ),
+        (8, field(21, "inner")),
+    ]);
+    let mut missing = graph.clone();
+    let ExprNode::Struct { fields } = missing.exprs.get_mut(&7).unwrap() else {
+        unreachable!()
+    };
+    fields.pop();
+    assert_fields(
+        &analyze(&missing).unwrap(),
+        "first",
+        &["p", "u", "x", "y", "z"],
     );
+    check_conditional_endpoints(graph);
+}
+
+#[test]
+fn projected_struct_endpoints_survive_row_preserving_maps() {
+    for function in [
+        MapFunctionKind::Hint,
+        MapFunctionKind::Rechunk,
+        MapFunctionKind::RowIndex {
+            name: "idx".into(),
+            offset: 0,
+        },
+    ] {
+        let mut graph = conditional_endpoint_plan();
+        let mut output = schema(&["first_field", "last_field"]);
+        if matches!(function, MapFunctionKind::RowIndex { .. }) {
+            output.extend(schema(&["idx"]));
+        }
+        let final_select = select(3, &[("first", 16), ("last", 18)]);
+        graph.nodes.insert(
+            3,
+            PlanNode::MapFunction {
+                input: 2,
+                function,
+                schema: output,
+            },
+        );
+        graph.nodes.insert(4, final_select);
+        graph.root = 4;
+        let out = analyze(&graph).unwrap();
+        assert_fields(&out, "first", &["p", "u", "x"]);
+        assert_fields(&out, "last", &["p", "u", "v", "x", "y"]);
+    }
+}
+
+fn check_conditional_endpoints(graph: PlanGraph) {
     let out = analyze(&graph).unwrap();
     assert_fields(&out, "first", &["p", "u", "x"]);
     assert_fields(&out, "last", &["p", "u", "v", "x", "y"]);

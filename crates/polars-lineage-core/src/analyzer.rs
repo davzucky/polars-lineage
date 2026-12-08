@@ -2152,22 +2152,6 @@ impl Analyzer<'_> {
                 *column = Provenance::default();
             }
         }
-        if !matches!(
-            node,
-            Select { .. }
-                | HStack { .. }
-                | SimpleProjection { .. }
-                | Cache { .. }
-                | Sink { .. }
-                | MapFunction {
-                    function: MapFunctionKind::Unnest { .. },
-                    ..
-                }
-        ) {
-            for column in value.columns.values_mut() {
-                column.struct_endpoint = None;
-            }
-        }
         if matches!(node, Sort { .. }) {
             for column in value.columns.values_mut() {
                 column.forget_multiset_order();
@@ -2193,6 +2177,11 @@ impl Analyzer<'_> {
                     ..
                 }
         );
+        if !preserves_positions || matches!(node, Sort { .. }) {
+            for column in value.columns.values_mut() {
+                column.struct_endpoint = None;
+            }
+        }
         if !preserves_positions {
             let preserves_unique = matches!(
                 node,

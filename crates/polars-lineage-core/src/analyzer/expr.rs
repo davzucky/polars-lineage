@@ -1947,12 +1947,19 @@ impl<'a> Expressions<'a> {
                 {
                     pending.extend(fields.iter().map(|field| child(field.expr, depth, kind)));
                 }
-                Some(StructField { .. }) => match self.dtype_source(DtypeSource::Expr(id)) {
-                    Some(DtypeSource::Expr(field)) => pending.push(child(field, depth, kind)),
-                    Some(DtypeSource::Field(field))
-                        if field_has_exact_dtype(field, depth, kind) => {}
-                    _ => return false,
-                },
+                Some(StructField { .. }) => {
+                    let Some(sources) = self.dtype_sources(vec![DtypeSource::Expr(id)]) else {
+                        return false;
+                    };
+                    for source in sources {
+                        match source {
+                            DtypeSource::Expr(field) => pending.push(child(field, depth, kind)),
+                            DtypeSource::Field(field)
+                                if field_has_exact_dtype(field, depth, kind) => {}
+                            _ => return false,
+                        }
+                    }
+                }
                 Some(Window { .. })
                     if self
                         .window_exact
@@ -3132,14 +3139,25 @@ impl<'a> Expressions<'a> {
         }
     }
 
-    fn dtype_source(&self, mut source: DtypeSource<'a>) -> Option<DtypeSource<'a>> {
+    fn dtype_sources(&self, sources: Vec<DtypeSource<'a>>) -> Option<Vec<DtypeSource<'a>>> {
         use ExprNode::*;
 
-        let mut path = Vec::new();
+        let mut pending: Vec<_> = sources.into_iter().map(|s| (s, Vec::new())).collect();
+        let mut resolved = Vec::new();
         let mut visited = BTreeSet::new();
-        loop {
-            source = match source {
-                DtypeSource::Expr(id) if visited.insert(id) => match self.unaliased(id).ok()? {
+        while let Some((source, mut path)) = pending.pop() {
+            let mut push_arms = |id, arms: &[ExprId]| {
+                // A shared conditional may be reached through different field projections.
+                if visited.insert((id, path.clone())) {
+                    pending.extend(
+                        arms.iter()
+                            .filter(|&&arm| !self.is_untyped_null(arm))
+                            .map(|&arm| (DtypeSource::Expr(arm), path.clone())),
+                    );
+                }
+            };
+            let next = match source {
+                DtypeSource::Expr(id) => match self.unaliased(id).ok()? {
                     StructField { expr, name } => {
                         path.push(name.as_str());
                         DtypeSource::Expr(*expr)
@@ -3155,59 +3173,50 @@ impl<'a> Expressions<'a> {
                     Agg { name, args } if is_endpoint(name) && args.len() == 1 => {
                         DtypeSource::Expr(args[0])
                     }
-                    Ternary { truthy, falsy, .. } if self.is_untyped_null(*falsy) => {
-                        DtypeSource::Expr(*truthy)
+                    Ternary { truthy, falsy, .. } => {
+                        push_arms(id, &[*truthy, *falsy]);
+                        continue;
                     }
-                    Ternary { truthy, falsy, .. } if self.is_untyped_null(*truthy) => {
-                        DtypeSource::Expr(*falsy)
+                    Function { name, args, .. }
+                        if matches!(name.as_str(), "fill_null" | "coalesce") =>
+                    {
+                        push_arms(id, args);
+                        continue;
                     }
                     Struct { fields } if !path.is_empty() => {
                         let name = path.pop()?;
                         DtypeSource::Expr(fields.iter().find(|f| f.output_name == name)?.expr)
                     }
-                    _ if path.is_empty() => return Some(source),
+                    _ if path.is_empty() => {
+                        resolved.push(source);
+                        continue;
+                    }
                     _ => return None,
                 },
                 DtypeSource::Field(field) => {
                     let Some(name) = path.pop() else {
-                        return Some(source);
+                        resolved.push(source);
+                        continue;
                     };
                     DtypeSource::Field(field.children.iter().find(|f| f.name == name)?)
                 }
-                _ => return None,
             };
+            pending.push((next, path));
         }
+        (!resolved.is_empty()).then_some(resolved)
     }
 
     fn struct_dtype_fields(&self, sources: Vec<DtypeSource<'a>>) -> Option<StructLayout<'a>> {
         let mut layout: Option<StructLayout> = None;
-        let mut pending = sources;
-        let mut visited = BTreeSet::new();
-        while let Some(source) = pending.pop() {
-            let fields: Vec<_> = match self.dtype_source(source)? {
-                DtypeSource::Expr(id) => {
-                    if !visited.insert(id) {
-                        continue;
-                    }
-                    match self.unaliased(id).ok()? {
-                        ExprNode::Ternary { truthy, falsy, .. } => {
-                            pending.extend([*truthy, *falsy].map(DtypeSource::Expr));
-                            continue;
-                        }
-                        ExprNode::Function { name, args, .. }
-                            if matches!(name.as_str(), "fill_null" | "coalesce") =>
-                        {
-                            pending.extend(args.iter().copied().map(DtypeSource::Expr));
-                            continue;
-                        }
-                        ExprNode::Literal { dtype, .. } if dtype == "Null" => continue,
-                        ExprNode::Struct { fields } => fields
-                            .iter()
-                            .map(|f| (f.output_name.as_str(), DtypeSource::Expr(f.expr)))
-                            .collect(),
-                        _ => return None,
-                    }
-                }
+        for source in self.dtype_sources(sources)? {
+            let fields: Vec<_> = match source {
+                DtypeSource::Expr(id) => match self.unaliased(id).ok()? {
+                    ExprNode::Struct { fields } => fields
+                        .iter()
+                        .map(|f| (f.output_name.as_str(), DtypeSource::Expr(f.expr)))
+                        .collect(),
+                    _ => return None,
+                },
                 DtypeSource::Field(field) if field.dtype == "Struct" => field
                     .children
                     .iter()
