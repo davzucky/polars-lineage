@@ -19,7 +19,7 @@ use super::{
     CollectedHeights, ElementOrder, OrderEpoch, ReverseDomain, RowSources, SortDomain,
 };
 
-const MAX_COLLECTION_SLOTS: usize = 4096;
+pub(super) const MAX_COLLECTION_SLOTS: usize = 4096;
 
 #[derive(Default)]
 pub(super) struct ProjectionHeight {
@@ -881,6 +881,8 @@ impl<'a> Expressions<'a> {
         value.list_elements = None;
         value.alternative_slots = None;
         value.fixed_list_len = None;
+        value.max_known_len = None;
+        value.shift_padding = 0;
         value.invalidate_positional_nulls();
         value.outer_non_null = false;
         value.outer_nulls = None;
@@ -902,54 +904,37 @@ impl<'a> Expressions<'a> {
                 return Ok(Some(receiver.clone().reverse_fixed_list()));
             }
         }
-        let Some(slots) = &receiver.list_elements else {
-            return Ok(None);
-        };
         let node = self.expression(function)?.clone();
-        if let ExprNode::Gather {
-            expr,
-            idx,
-            scalar: true,
-        } = node
-        {
-            if matches!(self.expression(expr)?, ExprNode::Element) {
-                if let Some(k) = self.integer_literal(idx)? {
-                    // A strict out-of-bounds get raises. Every successful out-of-bounds get returns null.
-                    return Ok(Some(collection_slot(k, slots.len()).map_or_else(
-                        Provenance::all_null,
-                        |i| {
-                            receiver
-                                .selected_element(Some(i), &Provenance::default(), true)
-                                .project_value("get")
-                        },
-                    )));
-                }
+        let index = match &node {
+            ExprNode::Gather {
+                expr,
+                idx,
+                scalar: true,
+            } if matches!(self.expression(*expr)?, ExprNode::Element) => {
+                self.integer_literal(*idx)?.map(|k| (k, "get"))
+            }
+            ExprNode::Agg { name, args }
+                if matches!(name.as_str(), "first" | "last")
+                    && matches!(args.as_slice(),[arg] if matches!(self.expression(*arg)?,ExprNode::Element)) =>
+            {
+                Some((if name == "first" { 0 } else { -1 }, name.as_str()))
+            }
+            _ => None,
+        };
+        if let Some((k, op)) = index {
+            if let Some(item) = receiver.known_element(k, &Provenance::default()) {
+                return Ok(Some(if op == "get" {
+                    item.project_value(op)
+                } else {
+                    item.project_with_subtype(crate::model::TransformationSubtype::Aggregation, op)
+                }));
             }
         }
-        if slots.is_empty() {
+        if receiver.list_elements.is_none() && receiver.alternative_slots.is_none() {
             return Ok(None);
         }
         let arg = match &node {
             ExprNode::Element => return Ok(Some(receiver.clone())),
-            ExprNode::Agg { name, args }
-                if args.len() == 1
-                    && matches!(name.as_str(), "first" | "last")
-                    && matches!(self.expression(args[0])?, ExprNode::Element) =>
-            {
-                let i = if name == "first" {
-                    Some(0)
-                } else {
-                    Some(slots.len() - 1)
-                };
-                return Ok(Some(
-                    receiver
-                        .selected_element(i, &Provenance::default(), true)
-                        .project_with_subtype(
-                            crate::model::TransformationSubtype::Aggregation,
-                            name,
-                        ),
-                ));
-            }
             ExprNode::Function { name, args, .. }
                 if name == "reverse"
                     && args.len() == 1
@@ -978,26 +963,69 @@ impl<'a> Expressions<'a> {
             {
                 args[0]
             }
+            node if node.is_scalar_element_operation() => function,
             _ => return Ok(None),
         };
-        if !matches!(self.expression(arg)?, ExprNode::Element) {
+        let order = postorder(
+            function,
+            |_| false,
+            |id| self.children(id),
+            LineageError::ExpressionCycle,
+        )?;
+        // Replay only pointwise expression trees. Even a height-preserving
+        // reduction broadcast or permutation can read other positions.
+        if arg == function
+            && !order
+                .iter()
+                .any(|id| matches!(self.expression(*id), Ok(ExprNode::Element)))
+        {
             return Ok(None);
         }
-        let mut value = receiver.clone();
-        let mut mapped = Vec::with_capacity(slots.len());
-        for i in 0..slots.len() {
-            let slot = receiver.selected_element(Some(i), &Provenance::default(), true);
-            self.memo.insert((arg, self.nonempty_group), Rc::new(slot));
-            mapped.push(self.evaluate(function, None)?.as_ref().clone());
+        if arg == function
+            && !order.iter().all(|id| {
+                self.expression(*id)
+                    .is_ok_and(ExprNode::is_scalar_element_operation)
+            })
+        {
+            return Ok(None);
         }
-        let element = if mapped.len() == 1 {
-            mapped[0].clone()
-        } else {
-            Provenance::merge_choices(mapped.iter().cloned())
+        if arg != function && !matches!(self.expression(arg)?, ExprNode::Element) {
+            return Ok(None);
+        }
+        let mut map = |item: Provenance| -> Result<Provenance, LineageError> {
+            for &id in &order {
+                if matches!(self.expression(id)?, ExprNode::Element) {
+                    self.memo
+                        .insert((id, self.nonempty_group), Rc::new(item.clone()));
+                } else {
+                    self.record_value(id, None)?;
+                }
+            }
+            Ok(self.get(function))
         };
+        let Some(base) = &receiver.element else {
+            return Ok(None);
+        };
+        let element = map(base.as_ref().clone())?;
         let flat = element.output_value().with_control(&receiver.list_length());
-        value = value.replace_container_value(flat, element);
-        value.list_elements = Some(Rc::new(mapped));
+        let mut value = receiver.clone().replace_container_value(flat, element);
+        if let Some(slots) = &receiver.list_elements {
+            value.list_elements = Some(Rc::new(
+                slots
+                    .iter()
+                    .cloned()
+                    .map(&mut map)
+                    .collect::<Result<_, _>>()?,
+            ));
+        }
+        if let Some(slots) = &receiver.alternative_slots {
+            value.alternative_slots = Some(Rc::new(
+                slots
+                    .iter()
+                    .map(|(&k, v)| Ok((k, map(v.clone())?)))
+                    .collect::<Result<_, LineageError>>()?,
+            ));
+        }
         Ok(Some(value))
     }
 
@@ -1031,6 +1059,8 @@ impl<'a> Expressions<'a> {
             value.alternative_slots = None;
             value.element = None;
             value.fixed_list_len = None;
+            value.max_known_len = None;
+            value.shift_padding = 0;
             value.outer_all_null = receiver.outer_all_null && !uncertain;
             value.list_order.insert(0, Rc::new(order));
             value = value.with_list_length(Some(rows.all()));
@@ -4257,7 +4287,26 @@ impl<'a> Expressions<'a> {
                         op: other,
                     }),
                 ) if op == other => pending.extend([(*a, *c), (*b, *d)]),
-                _ => return false,
+                (Ok(ExprNode::Struct { fields: a }), Ok(ExprNode::Struct { fields: b }))
+                    if a.len() == b.len()
+                        && a.iter().zip(b).all(|(x, y)| x.output_name == y.output_name) =>
+                {
+                    pending.extend(a.iter().zip(b).map(|(x, y)| (x.expr, y.expr)))
+                }
+                _ => {
+                    let (Ok(Some(x)), Ok(Some(y))) =
+                        (self.scalar_concat_args(a), self.scalar_concat_args(b))
+                    else {
+                        return false;
+                    };
+                    if x.len() != y.len()
+                        || std::mem::discriminant(self.unaliased(a).unwrap())
+                            != std::mem::discriminant(self.unaliased(b).unwrap())
+                    {
+                        return false;
+                    }
+                    pending.extend(x.iter().copied().zip(y.iter().copied()));
+                }
             }
         }
         true
@@ -4267,7 +4316,7 @@ impl<'a> Expressions<'a> {
         &self,
         value: &mut Provenance,
         arms: &[ExprId],
-        projection: Option<&str>,
+        projections: &[&str],
     ) -> Result<(), LineageError> {
         if value.list_elements.is_none() && value.alternative_slots.is_none() {
             return Ok(());
@@ -4319,7 +4368,7 @@ impl<'a> Expressions<'a> {
         for (i, key, shared) in positions {
             if shared {
                 let mut slot = source.selected_element(Some(i), &Provenance::default(), true);
-                if let Some(description) = projection {
+                for description in projections {
                     slot = slot.project_value(description);
                 }
                 if let Some(slots) = &mut value.list_elements {
@@ -4336,6 +4385,7 @@ impl<'a> Expressions<'a> {
         &self,
         value: &mut Provenance,
         choices: &[ExprId],
+        projection: Option<&str>,
     ) -> Result<(), LineageError> {
         let Some((&first, rest)) = choices.split_first() else {
             return Ok(());
@@ -4369,11 +4419,25 @@ impl<'a> Expressions<'a> {
                 .iter()
                 .all(|&id| self.identical_slot(field.expr, id))
             {
-                Rc::make_mut(members).insert(name.clone(), original[name].clone());
+                Rc::make_mut(members).insert(
+                    name.clone(),
+                    projection.map_or_else(
+                        || original[name].clone(),
+                        |op| original[name].clone().project_value(op),
+                    ),
+                );
             } else if let Some(member) = Rc::make_mut(members).get_mut(name) {
-                self.restore_common_members(member, &children)?;
+                self.restore_common_members(member, &children, projection)?;
                 if member.outer_non_null {
-                    self.restore_common_slots(member, &children, None)?;
+                    self.restore_common_slots(
+                        member,
+                        &children,
+                        if projection.is_some() {
+                            &["as_struct", "conditional value"]
+                        } else {
+                            &["as_struct"]
+                        },
+                    )?;
                 }
             }
         }
@@ -5106,6 +5170,262 @@ impl<'a> Expressions<'a> {
         })
     }
 
+    fn concat_collection(
+        &self,
+        args: &[ExprId],
+        length_args: &[ExprId],
+        array: bool,
+    ) -> Result<Provenance, LineageError> {
+        if length_args.iter().any(|&arg| self.get(arg).outer_all_null) {
+            return Ok(Provenance::all_null());
+        }
+        let shape_operands: Vec<_> = length_args
+            .iter()
+            .copied()
+            .filter(|&arg| {
+                let value = self.get(arg);
+                !value.outer_non_null || (!array && value.fixed_list_len.is_none())
+            })
+            .collect();
+        let length = Provenance::merge(shape_operands.iter().map(|&arg| {
+            let value = self.get(arg);
+            if array {
+                value.outer_null_sources()
+            } else {
+                value.list_length()
+            }
+        }))
+        .with_control(&self.paired_control(shape_operands, false)?);
+        let construction = if array {
+            "ArrayFunction.Concat"
+        } else {
+            "ListFunction.Concat"
+        };
+        let mut value = Provenance::merge_choices(
+            args.iter()
+                .map(|&arg| self.get(arg).without_list_length().observe_nulls()),
+        )
+        .transform_struct(construction)
+        .with_list_length(Some(length));
+        let elements = args
+            .iter()
+            .map(|arg| {
+                let item = self.get(*arg);
+                if length_args.contains(arg) {
+                    item.element.as_deref().cloned()
+                } else {
+                    Some(item)
+                }
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(items) = elements {
+            let mut slots = Vec::new();
+            let exact = args.iter().all(|arg| {
+                let input = self.get(*arg);
+                if length_args.contains(arg) {
+                    let Some(nested) = &input.list_elements else {
+                        return false;
+                    };
+                    if slots.len() + nested.len() > MAX_COLLECTION_SLOTS {
+                        return false;
+                    }
+                    slots
+                        .extend((0..nested.len()).map(|i| {
+                            input.selected_element(Some(i), &Provenance::default(), true)
+                        }));
+                } else {
+                    if slots.len() == MAX_COLLECTION_SLOTS {
+                        return false;
+                    }
+                    slots.push(input);
+                }
+                true
+            });
+            value.list_elements = exact.then(|| {
+                Rc::new(
+                    slots
+                        .into_iter()
+                        .map(|s| s.project_value(construction))
+                        .collect(),
+                )
+            });
+            let element = match (
+                items.as_slice(),
+                value.list_elements.as_deref().map(Vec::as_slice),
+            ) {
+                ([_], Some([slot])) if length_args.is_empty() => slot.clone(),
+                ([only], _) => only.clone().project_value(construction),
+                _ => Provenance::merge_choices(items).project_value(construction),
+            };
+            value.element = Some(Rc::new(element));
+        }
+        value.outer_all_null = false;
+        value.renew_list_order();
+        // A scalar contributes one element even when it is null.
+        value.fixed_list_len = args.iter().try_fold(0usize, |width, arg| {
+            width.checked_add(if length_args.contains(arg) {
+                self.get(*arg).fixed_list_len?
+            } else {
+                1
+            })
+        });
+        value.max_known_len = args.iter().try_fold(0usize, |width, arg| {
+            width.checked_add(if length_args.contains(arg) {
+                self.get(*arg).width_bound()?
+            } else {
+                1
+            })
+        });
+        value.outer_non_null = length_args.iter().all(|arg| self.get(*arg).outer_non_null);
+        value.outer_nulls = Some(Rc::new(Provenance::merge(
+            length_args
+                .iter()
+                .map(|arg| self.get(*arg).outer_null_sources()),
+        )));
+        if value.list_elements.is_none() {
+            let mut positions = BTreeMap::new();
+            for suffix in [false, true] {
+                let mut offset = 0usize;
+                for i in 0..args.len() {
+                    let arg = args[if suffix { args.len() - 1 - i } else { i }];
+                    let operand = self.get(arg);
+                    let nested = length_args.contains(&arg);
+                    let width = if nested {
+                        operand.fixed_list_len
+                    } else {
+                        Some(1)
+                    };
+                    // A subsequent operand may fill a missing position of this
+                    // varying-width operand. Only the final operand in this
+                    // direction has no such competing source.
+                    if width.is_none() && i + 1 < args.len() {
+                        break;
+                    }
+                    let limit = width
+                        .or(operand.width_bound())
+                        .unwrap_or(MAX_COLLECTION_SLOTS)
+                        .min(MAX_COLLECTION_SLOTS - offset);
+                    for j in 0..limit {
+                        let key = |n: usize| if suffix { -1 - n as i64 } else { n as i64 };
+                        let slot = if nested {
+                            operand.known_element(i128::from(key(j)), &Provenance::default())
+                        } else {
+                            Some(operand.clone())
+                        };
+                        let Some(slot) = slot else { break };
+                        positions.insert(key(offset + j), slot.project_value(construction));
+                    }
+                    let Some(width) = width else { break };
+                    offset = offset.saturating_add(width);
+                    if offset >= MAX_COLLECTION_SLOTS {
+                        break;
+                    }
+                }
+            }
+            value.alternative_slots = (!positions.is_empty()).then(|| Rc::new(positions));
+        }
+        Ok(value)
+    }
+
+    fn repeat_by(&self, item: ExprId, count: ExprId) -> Result<Provenance, LineageError> {
+        let name = "repeat_by";
+        let count_value = self.present_fallback(count)?;
+        let empty = self.integer_literal(count_value)? == Some(0);
+        let element = if empty {
+            Provenance::all_null()
+        } else {
+            self.get(item)
+        };
+        let size = self.get(count);
+        Ok(if size.outer_all_null {
+            Provenance::all_null()
+        } else {
+            let mut list = element
+                .output_value()
+                .with_control(&size)
+                .transform_struct(name)
+                .with_list_length(Some(size.clone().project_value(name)));
+            list.outer_all_null = false;
+            list.outer_non_null = size.outer_non_null;
+            list.outer_nulls = Some(Rc::new(size.outer_null_sources()));
+            list.fixed_list_len = self
+                .integer_literal(count_value)?
+                .and_then(|n| usize::try_from(n).ok());
+            list.element = Some(Rc::new(element.project_value(name)));
+            if list.fixed_list_len.is_none() {
+                let availability = size.clone().indirect(
+                    Conditional,
+                    "repeat count determines whether element 0 exists",
+                );
+                list.outer_nulls = Some(Rc::new(size.outer_null_sources().indirect(
+                    Conditional,
+                    "repeat count determines whether element 0 exists",
+                )));
+                list.alternative_slots = Some(Rc::new(
+                    [0, -1]
+                        .into_iter()
+                        .map(|k| {
+                            (
+                                k,
+                                list.element
+                                    .as_deref()
+                                    .unwrap()
+                                    .clone()
+                                    .nullable_selection(&availability),
+                            )
+                        })
+                        .collect(),
+                ));
+            }
+            list
+        })
+    }
+
+    fn list_operation_bounds(
+        &self,
+        values: &mut Provenance,
+        name: &str,
+        args: &[ExprId],
+        list_bound: Option<usize>,
+    ) -> Result<(), LineageError> {
+        let operation = list_operation(name);
+        if matches!(
+            operation,
+            Some("Sort" | "Unique" | "Unique(stable)" | "DropNulls" | "Slice" | "Shift")
+        ) {
+            // The merged flat value describes one possible output element.
+            // Its own nested dimensions are independent of the result list.
+            if values.element.is_none() {
+                values.element = Some(Rc::new(values.clone().into_list_value()));
+            }
+            values.max_known_len = list_bound;
+            if let ("ListFunction.Slice", [_, off, len]) = (name, args) {
+                if let Some(off) = self.integer_literal(*off)? {
+                    values.max_known_len = list_bound.map(|n| {
+                        if off >= 0 {
+                            n.saturating_sub(usize::try_from(off).unwrap_or(usize::MAX))
+                        } else {
+                            n.min(usize::try_from(off.unsigned_abs()).unwrap_or(usize::MAX))
+                        }
+                    });
+                }
+                if let Some(limit) = self
+                    .integer_literal(*len)?
+                    .and_then(|n| usize::try_from(n).ok())
+                {
+                    values.max_known_len = Some(values.max_known_len.unwrap_or(limit).min(limit));
+                }
+            }
+            if let ("ListFunction.Shift", [_, shift]) = (name, args) {
+                if let Some(k) = self.integer_literal(*shift)? {
+                    values.shift_padding = k;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     fn evaluate(
         &mut self,
         id: ExprId,
@@ -5340,101 +5660,11 @@ impl<'a> Expressions<'a> {
             | ExprNode::ConcatArray {
                 args,
                 array_args: length_args,
-            } => {
-                let array = matches!(expr, ExprNode::ConcatArray { .. });
-                if length_args.iter().any(|&arg| self.get(arg).outer_all_null) {
-                    return Ok(Rc::new(Provenance::all_null()));
-                }
-                let shape_operands: Vec<_> = length_args
-                    .iter()
-                    .copied()
-                    .filter(|&arg| {
-                        let value = self.get(arg);
-                        !value.outer_non_null || (!array && value.fixed_list_len.is_none())
-                    })
-                    .collect();
-                let length = Provenance::merge(shape_operands.iter().map(|&arg| {
-                    let value = self.get(arg);
-                    if array {
-                        value.outer_null_sources()
-                    } else {
-                        value.list_length()
-                    }
-                }))
-                .with_control(&self.paired_control(shape_operands, false)?);
-                let construction = if array {
-                    "ArrayFunction.Concat"
-                } else {
-                    "ListFunction.Concat"
-                };
-                let mut value = Provenance::merge_choices(
-                    args.iter()
-                        .map(|&arg| self.get(arg).without_list_length().observe_nulls()),
-                )
-                .transform_struct(construction)
-                .with_list_length(Some(length));
-                let elements = args
-                    .iter()
-                    .map(|arg| {
-                        let item = self.get(*arg);
-                        if length_args.contains(arg) {
-                            item.element.as_deref().cloned()
-                        } else {
-                            Some(item)
-                        }
-                    })
-                    .collect::<Option<Vec<_>>>();
-                if let Some(items) = elements {
-                    let mut slots = Vec::new();
-                    let exact = args.iter().all(|arg| {
-                        let input = self.get(*arg);
-                        if length_args.contains(arg) {
-                            let Some(nested) = &input.list_elements else {
-                                return false;
-                            };
-                            if slots.len() + nested.len() > MAX_COLLECTION_SLOTS {
-                                return false;
-                            }
-                            slots.extend((0..nested.len()).map(|i| {
-                                input.selected_element(Some(i), &Provenance::default(), true)
-                            }));
-                        } else {
-                            if slots.len() == MAX_COLLECTION_SLOTS {
-                                return false;
-                            }
-                            slots.push(input);
-                        }
-                        true
-                    });
-                    value.list_elements = exact.then(|| {
-                        Rc::new(
-                            slots
-                                .into_iter()
-                                .map(|s| s.project_value(construction))
-                                .collect(),
-                        )
-                    });
-                    value.element = Some(Rc::new(
-                        if items.len() == 1 {
-                            items[0].clone()
-                        } else {
-                            Provenance::merge_choices(items)
-                        }
-                        .project_value(construction),
-                    ));
-                }
-                value.outer_all_null = false;
-                value.renew_list_order();
-                // A scalar contributes one element even when it is null.
-                value.fixed_list_len = args.iter().try_fold(0usize, |width, arg| {
-                    width.checked_add(if length_args.contains(arg) {
-                        self.get(*arg).fixed_list_len?
-                    } else {
-                        1
-                    })
-                });
-                value
-            }
+            } => self.concat_collection(
+                args,
+                length_args,
+                matches!(expr, ExprNode::ConcatArray { .. }),
+            )?,
             ExprNode::Function {
                 name,
                 args,
@@ -5510,7 +5740,8 @@ impl<'a> Expressions<'a> {
                 }
                 (name, [list, rest @ ..])
                     if matches!(list_operation(name), Some("Get" | "First" | "Last"))
-                        && self.get(*list).element.is_some() =>
+                        && (self.get(*list).element.is_some()
+                            || self.get(*list).alternative_slots.is_some()) =>
                 {
                     let container = self.get(*list);
                     let position = match rest {
@@ -5519,26 +5750,24 @@ impl<'a> Expressions<'a> {
                         [] => Some(0),
                         _ => None,
                     };
-                    if let Some(selected) = position.and_then(|k| {
-                        container.alternative_element(i64::try_from(k).ok()?, &self.many(rest))
-                    }) {
-                        return Ok(Rc::new(selected.project_value(name)));
-                    }
-                    let slot = position
-                        .zip(container.fixed_list_len)
-                        .and_then(|(k, len)| collection_slot(k, len));
-                    if position.is_some()
-                        && (container.fixed_list_len.is_some()
-                            || container.alternative_slots.is_some())
-                        && slot.is_none()
-                        && (rest.is_empty() || options.as_deref() == Some("null_on_oob"))
-                    {
-                        Provenance::all_null()
-                    } else {
-                        container
-                            .selected_element(slot, &self.many(rest), slot.is_some())
-                            .project_value(name)
-                    }
+                    let index = self.many(rest);
+                    position
+                        .filter(|&k| {
+                            rest.is_empty()
+                                || options.as_deref() == Some("null_on_oob")
+                                || container
+                                    .width_bound()
+                                    .is_none_or(|w| collection_slot(k, w).is_some())
+                        })
+                        .and_then(|k| container.known_element(k, &index))
+                        .unwrap_or_else(|| {
+                            if container.element.is_some() {
+                                container.selected_element(None, &index, false)
+                            } else {
+                                container.clone().into_list_value().with_control(&index)
+                            }
+                        })
+                        .project_value(name)
                 }
                 ("ListFunction.Gather", [list, indices])
                     if self.get(*list).element.is_some()
@@ -5556,13 +5785,16 @@ impl<'a> Expressions<'a> {
                     let empty = container.fixed_list_len == Some(0)
                         && options.as_deref() == Some("null_on_oob");
                     let select = |position: Option<i128>, index: &Provenance| {
-                        if let Some((k, width)) = position.zip(container.fixed_list_len) {
-                            if let Some(i) = collection_slot(k, width) {
-                                return container.selected_element(Some(i), index, true);
-                            }
-                            if options.as_deref() == Some("null_on_oob") {
-                                return Provenance::all_null();
-                            }
+                        if let Some(slot) = position
+                            .filter(|&k| {
+                                options.as_deref() == Some("null_on_oob")
+                                    || container
+                                        .width_bound()
+                                        .is_none_or(|w| collection_slot(k, w).is_some())
+                            })
+                            .and_then(|k| container.known_element(k, index))
+                        {
+                            return slot;
                         }
                         container.selected_element(None, index, false)
                     };
@@ -5633,33 +5865,7 @@ impl<'a> Expressions<'a> {
                     result.list_elements = slots.map(Rc::new);
                     result.project_value(name)
                 }
-                ("repeat_by", [item, count]) => {
-                    let count_value = self.present_fallback(*count)?;
-                    let empty = self.integer_literal(count_value)? == Some(0);
-                    let element = if empty {
-                        Provenance::all_null()
-                    } else {
-                        self.get(*item)
-                    };
-                    let size = self.get(*count);
-                    if size.outer_all_null {
-                        Provenance::all_null()
-                    } else {
-                        let mut list = element
-                            .output_value()
-                            .with_control(&size)
-                            .transform_struct(name)
-                            .with_list_length(Some(size.clone().project_value(name)));
-                        list.outer_all_null = false;
-                        list.outer_non_null = size.outer_non_null;
-                        list.outer_nulls = Some(Rc::new(size.outer_null_sources()));
-                        list.fixed_list_len = self
-                            .integer_literal(count_value)?
-                            .and_then(|n| usize::try_from(n).ok());
-                        list.element = Some(Rc::new(element.project_value(name)));
-                        list
-                    }
-                }
+                ("repeat_by", [item, count]) => self.repeat_by(*item, *count)?,
                 ("ListFunction.Reverse", [arg])
                     if self.get(*arg).list_elements.is_some()
                         || self.get(*arg).alternative_slots.is_some() =>
@@ -5768,10 +5974,10 @@ impl<'a> Expressions<'a> {
                         value.list_length = Some(Rc::default());
                     }
                     if value.outer_non_null {
-                        self.restore_common_slots(&mut value, &choices, None)?;
+                        self.restore_common_slots(&mut value, &choices, &[])?;
                     }
                     value.restore_constant_members(value.outer_non_null);
-                    self.restore_common_members(&mut value, &choices)?;
+                    self.restore_common_members(&mut value, &choices, None)?;
                     value.project_value(name)
                 }
                 ("ListFunction.Concat", _) => {
@@ -6034,6 +6240,7 @@ impl<'a> Expressions<'a> {
                         })
                         .unwrap_or_default();
                     let operation = list_operation(name);
+                    let list_bound = first.width_bound();
                     let list_order = if first.list_order.is_empty() {
                         Vec::new()
                     } else if self.list_ignores_element_order(name, args)
@@ -6110,6 +6317,7 @@ impl<'a> Expressions<'a> {
                     }
                     .direct(subtype, name, is_masking(name))
                     .with_list_length(length);
+                    self.list_operation_bounds(&mut values, name, args, list_bound)?;
                     values.list_order = list_order;
                     if matches!(operation, Some("Reverse" | "DropNulls")) {
                         values.renew_list_order();
@@ -6458,6 +6666,8 @@ impl<'a> Expressions<'a> {
                         .transform_values(Aggregation, name)
                         .with_control(&membership)
                         .with_list_length(Some(size));
+                    list.max_known_len = None;
+                    list.shift_padding = 0;
                     list.fixed_list_len = args.first().and_then(|&id| self.exact_height(id));
                     list = list.with_non_null_outer();
                     list.outer_nulls = None;
@@ -6566,7 +6776,12 @@ impl<'a> Expressions<'a> {
                                 .projection_height([*predicate])?
                                 .preserves_input_height()))
                 {
-                    return Ok(Rc::new(self.get(*truthy)));
+                    let value = self.get(*truthy);
+                    return Ok(Rc::new(if value.members.is_some() {
+                        value.project_value("conditional value")
+                    } else {
+                        value
+                    }));
                 }
                 let shared_mask = self.same_trailing_padding_mask(*truthy, *falsy)
                     && self.projection_height([*truthy])?.preserves_input_height()
@@ -6609,6 +6824,8 @@ impl<'a> Expressions<'a> {
                                 source.outer_null_sources().with_control(&predicate),
                             ));
                             value.fixed_list_len = source.fixed_list_len;
+                            value.max_known_len = source.max_known_len;
+                            value.shift_padding = source.shift_padding;
                             value.list_length =
                                 Some(Rc::new(source.list_length().with_control(&predicate)));
                             value.element = source.element;
@@ -6630,9 +6847,13 @@ impl<'a> Expressions<'a> {
                     self.restore_common_slots(
                         &mut value,
                         &[*truthy, *falsy],
+                        &["conditional value"],
+                    )?;
+                    self.restore_common_members(
+                        &mut value,
+                        &[*truthy, *falsy],
                         Some("conditional value"),
                     )?;
-                    self.restore_common_members(&mut value, &[*truthy, *falsy])?;
                 }
                 value.restore_constant_members(left.outer_non_null && right.outer_non_null);
                 if shared_mask {
@@ -6954,6 +7175,8 @@ impl<'a> Expressions<'a> {
                     // The display fallback can represent a window that returns the
                     // original nullable list instead of wrapping it in a new list.
                     value.fixed_list_len = None;
+                    value.max_known_len = None;
+                    value.shift_padding = 0;
                     // The window adds a list level. Slots from its body address the inner level.
                     value.element = None;
                     value.list_elements = None;
@@ -7800,7 +8023,7 @@ pub(super) fn column<'a>(
         })
 }
 
-fn collection_slot(index: i128, width: usize) -> Option<usize> {
+pub(super) fn collection_slot(index: i128, width: usize) -> Option<usize> {
     let index = if index < 0 {
         width as i128 + index
     } else {

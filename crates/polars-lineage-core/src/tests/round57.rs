@@ -1203,3 +1203,46 @@ fn differing_width_get_preserves_strict_bounds_and_nullable_container() {
     assert_fields(&out, "null", &[]);
     assert_fields(&out, "masked", &[]);
 }
+
+#[test]
+fn signed_padding_and_length_bounds_survive_list_projection() {
+    let literal = |value: i64| ExprNode::Literal {
+        value: value.to_string(),
+        dtype: "Int64".into(),
+        is_series: false,
+        non_null: Some(true),
+        known_len: None,
+    };
+    let function = |name: &str, args: Vec<usize>| ExprNode::Function {
+        name: format!("ListFunction.{name}"),
+        args,
+        height: FunctionHeight::Elementwise,
+        options: (name == "Get").then(|| "null_on_oob".into()),
+    };
+    let out = analyze(&plan(
+        [
+            memory(0, &["u", "v"]),
+            select(0, &[("padding", 7), ("value", 8), ("oob", 10)]),
+        ],
+        [
+            col("u"),
+            col("u"),
+            ExprNode::ConcatList {
+                args: vec![0, 1],
+                length_args: vec![],
+            },
+            literal(1),
+            literal(-1),
+            literal(0),
+            function("Shift", vec![2, 4]),
+            function("Get", vec![6, 4]),
+            function("Get", vec![6, 5]),
+            function("Slice", vec![2, 3, 3]),
+            function("Get", vec![9, 3]),
+        ],
+    ))
+    .unwrap();
+    assert_fields(&out, "padding", &[]);
+    assert_fields(&out, "value", &["u"]);
+    assert_fields(&out, "oob", &[]);
+}

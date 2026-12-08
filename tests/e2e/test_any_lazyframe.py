@@ -1285,3 +1285,126 @@ def test_collection_projection_controls(flags, event_for):
                 ("repeat_by", "TRANSFORMATION"),
                 ("ListFunction.Length", "AGGREGATION"),
             ]
+
+
+@pytest.mark.parametrize("flags", [pl.QueryOptFlags(), pl.QueryOptFlags.none()])
+def test_composed_collection_projections(flags, event_for):
+    frame = source("A", p=[True, False], u=[1, 2], v=[3, 4], w=[5, 6], xs=[None, [1]])
+    cat = pl.concat_list
+    choice = pl.when("p").then(cat("u")).otherwise(cat("v", "w"))
+    pair = cat("u", "v")
+    e = pl.element()
+
+    def nested(y):
+        return pl.struct(a=pl.struct(x="v", y=pl.lit(y)), b="u")
+
+    different = pl.when("p").then(nested(1)).otherwise(nested(2)).struct.field("a")
+    cases = [
+        (choice.list.gather([0, -1]).list.first(), {"p", "u", "v"}),
+        (choice.list.gather([4], null_on_oob=True), set()),
+        (choice.list.eval(e.get(1, null_on_oob=True)), {"p", "w"}),
+        (choice.list.eval(e.get(4, null_on_oob=True)), set()),
+        (pair.list.eval(e.cast(pl.String) + '"\n').list.first(), {"u"}),
+        (choice.list.eval(e.cast(pl.String) + "a\nb").list.first(), {"u", "v", "p"}),
+        (pair.list.eval(e.sort()).list.first(), {"u", "v"}),
+        (pair.list.eval((e + 1).abs()).list.last(), {"v"}),
+        (pair.list.eval(e - e.sum()).list.first(), {"u", "v"}),
+        (different, {"p", "v"}),
+        (different.struct.field("x"), {"v"}),
+        (choice.list.shift(1).list.first(), set()),
+        (choice.list.shift(-1).list.last(), set()),
+        (cat("u", "u").list.shift(1).list.last(), {"u"}),
+        (choice.list.concat(cat("w")).list.last(), {"w"}),
+        (cat([pl.when("p").then(pl.col("xs")), cat("w")]).list.last(), {"p", "xs", "w"}),
+    ]
+    for expression, expected in cases:
+        query = frame.select(out=expression)
+        configured = pl.LazyFrame._from_pyldf(query._ldf.with_optimizations(flags._pyoptflags))
+        deps = facet(event_for(configured))["fields"]["out"]["inputFields"]
+        assert {d["field"] for d in deps} == expected, expression
+
+
+@pytest.mark.parametrize("flags", [pl.QueryOptFlags(), pl.QueryOptFlags.none()])
+def test_nested_projection_histories(flags, event_for):
+    frame = source("A", p=[True, False], u=[1, 2], v=[3, 4], w=[5, 6], n=[1, 0])
+    cat = pl.concat_list
+    choose = pl.when("p").then
+    width = choose(cat("u")).otherwise(cat("v", "w"))
+    concat = "ListFunction.Concat"
+    get = "ListFunction.Get"
+    condition = "conditional value"
+    pair = cat("u", "v")
+    inner = pl.struct(x="v")
+    same = choose(pl.struct(a=inner, b="u")).otherwise(pl.struct(a=inner, b="w"))
+    cases = [
+        (same.struct.field("a"), {"v": ["as_struct", condition, "StructFunction.FieldByName(a)"]}),
+        (
+            pair.list.eval(pl.element().cast(pl.String) + "a\nb").list.first(),
+            {"u": [concat, "cast to String", "Operator.Plus", get]},
+        ),
+        (
+            width.cast(pl.List(pl.Float64)).list.reverse().list.first(),
+            {
+                "p": ["conditional predicate"],
+                "u": [concat, condition, "cast to Float64", "ListFunction.Reverse", get],
+                "w": [concat, condition, "cast to Float64", "ListFunction.Reverse", get],
+            },
+        ),
+        (
+            pl.col("v").repeat_by("n").list.first(),
+            {"v": ["repeat_by", get], "n": ["repeat count determines whether element 0 exists"]},
+        ),
+        (pl.col("v").repeat_by("n").list.len(), {"n": ["repeat_by", "ListFunction.Length"]}),
+        (cat([pair, width, cat("w")]).list.first(), {"u": [concat, get]}),
+        (cat([pair, width, cat("w")]).list.last(), {"w": [concat, get]}),
+    ]
+    for op in (
+        width.list.drop_nulls(),
+        width.list.sort(),
+        width.list.unique(maintain_order=True),
+        width.list.head(1),
+        width.list.tail(1),
+        width.list.slice(1, 1),
+    ):
+        cases.append((op.list.get(2, null_on_oob=True), {}))
+    for expression, expected in cases:
+        raw = frame.select(out=expression)
+        query = pl.LazyFrame._from_pyldf(raw._ldf.with_optimizations(flags._pyoptflags))
+        canonical = json.loads(query.lineage.to_json())["fields"]["out"]
+        assert canonical["confidence"] == "exact"
+        deps = facet(event_for(query))["fields"]["out"]["inputFields"]
+        assert {d["field"]: d["transformations"] for d in deps} == {
+            d["field"]: d["transformations"] for d in canonical["input_fields"]
+        }
+        assert {
+            d["field"]: [s["description"] for s in d["transformations"]] for d in deps
+        } == expected
+        for dep in deps:
+            for step in dep["transformations"]:
+                indirect = step["description"] in (
+                    "conditional predicate",
+                    "repeat count determines whether element 0 exists",
+                )
+                subtype = "CONDITIONAL" if indirect else "TRANSFORMATION"
+                if step["description"] == "ListFunction.Length":
+                    subtype = "AGGREGATION"
+                assert (step["type"], step["subtype"], step["masking"]) == (
+                    "INDIRECT" if indirect else "DIRECT",
+                    subtype,
+                    step["description"] == "ListFunction.Length",
+                )
+
+
+@pytest.mark.parametrize("literal", ['"\n', '\\"\n', '\\\\"\n', "x\ny"])
+def test_multiline_literal_keeps_adjacent_projection_scope(literal, event_for):
+    frame = source("A", u=[1], v=[2], w=[3], n=[4])
+    projected = frame.select(
+        a=pl.concat_list("u", "v").list.eval(pl.element().cast(pl.String) + literal),
+        b=pl.concat_list("w", "n").list.eval(pl.element().last()),
+    )
+    for flags in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+        for key, expected in [("a", {"u"}), ("b", {"n"})]:
+            raw = projected.select(out=pl.col(key).list.first())
+            configured = pl.LazyFrame._from_pyldf(raw._ldf.with_optimizations(flags._pyoptflags))
+            deps = facet(event_for(configured))["fields"]["out"]["inputFields"]
+            assert {d["field"] for d in deps} == expected

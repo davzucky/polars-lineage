@@ -2752,7 +2752,7 @@ def test_scalar_list_selection_nulls_depend_on_input_presence(
     [
         pytest.param(lambda e: e.list.sort(), "exact", "exact", id="sort"),
         pytest.param(lambda e: e.list.reverse(), "inferred", "exact", id="reverse"),
-        pytest.param(lambda e: e.list.unique(), "inferred", "inferred", id="unique"),
+        pytest.param(lambda e: e.list.unique(), "exact", "exact", id="unique"),
         pytest.param(lambda e: e.list.drop_nulls(), "exact", "exact", id="drop_nulls"),
         pytest.param(lambda e: e.list.head(2), "exact", "exact", id="head"),
         pytest.param(lambda e: e.list.tail(2), "exact", "exact", id="tail"),
@@ -5488,7 +5488,7 @@ def test_list_transforms_keep_observable_element_order(
         items.list.head(2),
         items.list.tail(2),
         items.list.reverse(),
-        items.list.shift(1),
+        items.list.shift(-1),
         items.list.gather([0, 1]),
         items.list.sample(n=3, seed=5),
         items.list.set_union([9]),
@@ -5499,6 +5499,9 @@ def test_list_transforms_keep_observable_element_order(
     ):
         query = frame.select(out=transformed.list.first())
         assert "A.w" in _round20_refs(query, validate_event), transformed
+    query = frame.select(out=items.list.shift(1).list.first())
+    assert query.collect()["out"].to_list() == [None] * 3
+    assert _round20_refs(query, validate_event) == set()
     query = frame.select(out=items.list.unique().list.first())
     assert query.collect()["out"].to_list() == [2 if reverse else 4] * 3
     for transformed in (items, items.list.unique(), items.list.reverse(), items.list.drop_nulls()):

@@ -102,6 +102,9 @@ pub(super) struct Provenance {
     pub list_length: Option<Rc<Self>>,
     // Number of elements in a non-null outer container.
     pub fixed_list_len: Option<usize>,
+    // Upper bound for varying widths, and signed null padding from list.shift.
+    pub max_known_len: Option<usize>,
+    pub shift_padding: i128,
     // Permutations change positions without changing the multiset.
     pub row_order: Option<Rc<Self>>,
     // Carried on deferred order provenance for a known permutation.
@@ -303,6 +306,38 @@ impl Provenance {
         self.select_with_outer_controls(element, index, in_bounds, true)
     }
 
+    pub fn width_bound(&self) -> Option<usize> {
+        self.fixed_list_len.or(self.max_known_len)
+    }
+
+    pub fn known_element(&self, position: i128, index: &Self) -> Option<Self> {
+        if (0..self.shift_padding).contains(&position)
+            || (self.shift_padding..0).contains(&position)
+        {
+            return Some(Self::all_null());
+        }
+        if let Some(width) = self.width_bound() {
+            if super::expr::collection_slot(position, width).is_none() {
+                return Some(Self::all_null());
+            }
+        }
+        if let Some(slot) = i64::try_from(position)
+            .ok()
+            .and_then(|k| self.alternative_element(k, index))
+        {
+            return Some(slot);
+        }
+        if let Some(slot) = self
+            .fixed_list_len
+            .and_then(|n| super::expr::collection_slot(position, n))
+        {
+            if self.element.is_some() || self.list_elements.is_some() {
+                return Some(self.selected_element(Some(slot), index, true));
+            }
+        }
+        None
+    }
+
     pub fn alternative_element(&self, key: i64, index: &Self) -> Option<Self> {
         let element = self.alternative_slots.as_ref()?.get(&key)?;
         // These slots already include width-dependent nulls from shorter arms.
@@ -443,6 +478,7 @@ impl Provenance {
                     .collect(),
             ));
         }
+        self.shift_padding = self.shift_padding.saturating_neg();
         self.renew_list_order();
         self.project_value("ListFunction.Reverse")
     }
@@ -719,7 +755,13 @@ impl Provenance {
         let max_width = |p: &Self| {
             p.alternative_slots
                 .as_ref()
-                .map(|s| s.len() / 2)
+                .and_then(|s| {
+                    p.width_bound().filter(|n| {
+                        *n <= super::expr::MAX_COLLECTION_SLOTS
+                            && s.len() == 2 * n
+                            && s.keys().all(|k| (-(*n as i64)..*n as i64).contains(k))
+                    })
+                })
                 .or_else(|| {
                     p.list_elements
                         .as_ref()
@@ -727,6 +769,10 @@ impl Provenance {
                         .filter(|n| Some(*n) == p.fixed_list_len)
                 })
         };
+        let bound = parts
+            .iter()
+            .filter(|p| !p.outer_all_null)
+            .try_fold(0, |max, p| Some(max.max(p.width_bound()?)));
         let alternatives =
             if width.is_none() && !parts.is_empty() && parts.iter().all(|p| max_width(p).is_some())
             {
@@ -785,6 +831,7 @@ impl Provenance {
         value.outer_non_null = outer_non_null;
         value.outer_all_null = outer_all_null;
         value.fixed_list_len = width;
+        value.max_known_len = bound;
         value.outer_nulls = outer_nulls.map(Rc::new);
         value
     }
@@ -826,6 +873,8 @@ impl Provenance {
             self = self.with_control(&length);
         }
         self.fixed_list_len = None;
+        self.max_known_len = None;
+        self.shift_padding = 0;
         self
     }
 
@@ -1189,6 +1238,8 @@ impl Provenance {
     pub fn with_element_shape(mut self, element: &Self) -> Self {
         self.invalidate_positional_nulls();
         self.fixed_list_len = element.fixed_list_len;
+        self.max_known_len = element.max_known_len;
+        self.shift_padding = element.shift_padding;
         self.list_length = element.list_length.clone();
         self.outer_non_null = element.outer_non_null;
         self.outer_all_null = element.outer_all_null;
@@ -1201,6 +1252,8 @@ impl Provenance {
     pub fn explode(mut self) -> Self {
         self.list_length = None;
         self.fixed_list_len = None;
+        self.max_known_len = None;
+        self.shift_padding = 0;
         if !self.list_order.is_empty() {
             let order = self.list_order.remove(0);
             self.defer_row_order(order.as_ref().clone());
@@ -1472,14 +1525,48 @@ impl Provenance {
                     .collect(),
             )
         });
+        // Singleton constructors store the same nested slots twice, under the
+        // element summary and the positional slot. Project their shared children once.
+        let element = self.element.take().map(Rc::unwrap_or_clone);
+        let singleton = self
+            .list_elements
+            .as_deref()
+            .and_then(|slots| match slots.as_slice() {
+                [s] => Some(s),
+                _ => None,
+            });
+        let shared_slots = element
+            .as_ref()
+            .and_then(|e| e.list_elements.as_ref())
+            .zip(singleton.and_then(|s| s.list_elements.as_ref()))
+            .is_some_and(|(a, b)| Rc::ptr_eq(a, b));
+        let shared_element = element
+            .as_ref()
+            .and_then(|e| e.element.as_ref())
+            .zip(singleton.and_then(|s| s.element.as_ref()))
+            .is_some_and(|(a, b)| Rc::ptr_eq(a, b));
         let slots = self
             .list_elements
             .take()
-            .map(|slots| Rc::new(slots.iter().cloned().map(&project).collect()));
-        let element = self
-            .element
-            .take()
-            .map(|e| Rc::new(project(e.as_ref().clone())));
+            .map(|s| Rc::new(s.iter().cloned().map(&project).collect::<Vec<_>>()));
+        let element = element.map(|mut e| {
+            if shared_slots {
+                e.list_elements = None;
+            }
+            if shared_element {
+                e.element = None;
+            }
+            let mut projected = project(e);
+            if let Some(slot) = slots.as_ref().and_then(|s| s.first()) {
+                if shared_slots {
+                    projected.list_elements = slot.list_elements.clone();
+                }
+                if shared_element {
+                    projected.element = slot.element.clone();
+                }
+            }
+            Rc::new(projected)
+        });
         self.map_members(project);
         let members = self.members.take();
         let opaque = self.opaque_members.take();
@@ -1503,6 +1590,8 @@ impl Provenance {
         let opaque_members = self.opaque_members.take();
         let list_length = self.list_length.take();
         let width = self.fixed_list_len.take();
+        let bound = self.max_known_len.take();
+        let pad = self.shift_padding;
         let positional_nulls = self.take_positional_nulls();
         let outer_nulls = self.outer_nulls.take();
         let outer_non_null = self.outer_non_null;
@@ -1523,6 +1612,8 @@ impl Provenance {
         });
         value.list_length = list_length;
         value.fixed_list_len = width;
+        value.max_known_len = bound;
+        value.shift_padding = pad;
         value.opaque_members = opaque_members.map(|fallback| {
             Rc::new(
                 fallback
@@ -1547,6 +1638,8 @@ impl Provenance {
         let opaque_members = self.opaque_members.take();
         let length = self.list_length.take();
         let width = self.fixed_list_len.take();
+        let bound = self.max_known_len.take();
+        let pad = self.shift_padding;
         let outer_nulls = self.outer_nulls.take();
         let outer_non_null = self.outer_non_null;
         let outer_all_null = self.outer_all_null;
@@ -1615,6 +1708,8 @@ impl Provenance {
             outer_nulls.map(|nulls| Rc::new(Self::merge([nulls.as_ref().clone(), control.clone()])))
         };
         value.fixed_list_len = width;
+        value.max_known_len = bound;
+        value.shift_padding = pad;
         value.with_list_length(
             length.map(|length| Self::merge([length.as_ref().clone(), control.clone()])),
         )
@@ -1723,6 +1818,8 @@ impl Provenance {
         }
         self.list_length = None;
         self.fixed_list_len = None;
+        self.max_known_len = None;
+        self.shift_padding = 0;
         self.outer_nulls = None;
         self.outer_non_null = false;
         self.zero_or_one = None;

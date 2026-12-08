@@ -1389,18 +1389,22 @@ fn expression_lines<'a>(plan: &'a str, source_tags: &BTreeMap<u128, SourceTag>) 
 fn punctuation(expr: &str) -> impl Iterator<Item = (usize, char)> + '_ {
     let mut in_string = false;
     let mut escaped = false;
-    expr.char_indices().filter(move |&(_, ch)| {
+    let mut verbatim_eval_literal = false;
+    expr.char_indices().filter(move |&(pos, ch)| {
         if in_string {
             if escaped {
                 escaped = false;
             } else if ch == '\\' {
                 escaped = true;
-            } else if ch == '"' {
+            } else if ch == '"' && !(verbatim_eval_literal && expr[pos + 1..].starts_with('\n')) {
                 in_string = false;
             }
             return false;
         }
         if ch == '"' {
+            // describe_plan prints this literal verbatim, including a raw quote
+            // immediately before a newline. Column and alias tokens use escapes.
+            verbatim_eval_literal = expr[..pos].ends_with("element().strict_cast(String) + ");
             in_string = true;
             return false;
         }
@@ -1525,6 +1529,20 @@ fn recover_fixed_list_eval(
         return None;
     }
     let element_type = dtype.strip_prefix("List(")?.strip_suffix(')')?;
+    if !agg && matches!(body, "element().unique_stable()" | "element().unique()") {
+        nodes.push(ExprNode::Function {
+            name: if body.contains("stable") {
+                "ListFunction.Unique(stable)"
+            } else {
+                "ListFunction.Unique"
+            }
+            .into(),
+            args: vec![input],
+            options: None,
+            height: FunctionHeight::Elementwise,
+        });
+        return Some(nodes.len() - 1);
+    }
     let element = nodes.len();
     nodes.push(ExprNode::Element);
     let get_index = body
@@ -1535,8 +1553,15 @@ fn recover_fixed_list_eval(
         _ if body.starts_with("element().strict_cast(String) + ") => {
             let text = body.strip_prefix("element().strict_cast(String) + ")?;
             // Polars displays physical newlines inside literals. Require exactly one string argument.
-            let escaped = text.replace('\n', "\\n");
-            let literal: String = serde_json::from_str(&escaped).ok()?;
+            let literal = serde_json::from_str::<String>(&text.replace('\n', "\\n"))
+                .ok()
+                .or_else(|| {
+                    // describe_plan also prints verbatim quotes inside multiline literals.
+                    let raw = text.strip_prefix('"')?.strip_suffix('"')?;
+                    raw.char_indices()
+                        .all(|(i, c)| c != '"' || raw[i + 1..].starts_with('\n'))
+                        .then(|| raw.to_owned())
+                })?;
             let cast = nodes.len();
             nodes.push(ExprNode::Cast {
                 expr: element,
@@ -1594,7 +1619,14 @@ fn recover_fixed_list_eval(
             });
             nodes.len() - 1
         }
-        _ => {
+        _ if [
+            "element().arr.get(",
+            "element().array.get(",
+            "element().list.concat(",
+        ]
+        .iter()
+        .any(|prefix| body.starts_with(prefix)) =>
+        {
             let (prefix, arg) = body.strip_suffix("])")?.split_once("([")?;
             let n = arg
                 .strip_prefix("dyn int: ")
@@ -1640,6 +1672,18 @@ fn recover_fixed_list_eval(
             });
             nodes.len() - 1
         }
+        _ if !projected => {
+            let start = nodes.len();
+            let function = recover_builtin(body, scope, nodes, 0, false)?;
+            let tree = &nodes[start..];
+            if !tree.iter().any(|node| matches!(node, ExprNode::Element))
+                || !tree.iter().all(ExprNode::is_scalar_element_operation)
+            {
+                return None;
+            }
+            function
+        }
+        _ => return None,
     };
     nodes.push(ExprNode::ListAgg { input, function });
     if let ExprNode::Column(name) = &nodes[input] {
@@ -1712,6 +1756,54 @@ fn recover_collection(
     if level != 0 {
         return None;
     }
+    if display == "[]" {
+        nodes.push(ExprNode::Literal {
+            value: "[]".into(),
+            dtype: "List(Null)".into(),
+            non_null: Some(true),
+            known_len: Some(0),
+            is_series: false,
+        });
+        return Some((nodes.len() - 1, "List(Null)".into()));
+    }
+    if let Some(pos) = dot {
+        let (receiver, method) = display.split_at(pos);
+        if let Some(target) = method
+            .strip_prefix(".strict_cast(")
+            .or_else(|| method.strip_prefix(".cast("))
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let (expr, source) = recover_collection(receiver, scope, nodes, depth + 1)?;
+            nodes.push(ExprNode::Cast {
+                expr,
+                source_dtype: Some(source),
+                dtype: target.into(),
+                options: Some(if method.starts_with(".strict_cast") {
+                    0
+                } else {
+                    1
+                }),
+            });
+            return Some((nodes.len() - 1, target.into()));
+        }
+        if let Some(other) = method
+            .strip_prefix(".fill_null([")
+            .and_then(|s| s.strip_suffix("])"))
+        {
+            let (expr, source) = recover_collection(receiver, scope, nodes, depth + 1)?;
+            let (fallback, ty) = recover_collection(other, scope, nodes, depth + 1)?;
+            if source != ty {
+                return None;
+            }
+            nodes.push(ExprNode::Function {
+                name: "fill_null".into(),
+                args: vec![expr, fallback],
+                height: FunctionHeight::Elementwise,
+                options: None,
+            });
+            return Some((nodes.len() - 1, source));
+        }
+    }
     if let Some(mask) = display
         .strip_prefix("when(")
         .filter(|_| dot.is_some_and(|i| display[i..].starts_with(".otherwise(")))
@@ -1758,7 +1850,7 @@ fn recover_collection(
             (nodes.len() - 1, dtype.to_owned())
         } else {
             let (other, dtype) = recover_collection(fallback, scope, nodes, depth + 1)?;
-            if dtype != ty {
+            if dtype != ty && ty != "List(Null)" && dtype != "List(Null)" {
                 return None;
             }
             (other, dtype)
@@ -2323,4 +2415,16 @@ fn named_columns(mut expr: &str) -> Vec<String> {
         }
     }
     columns
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::punctuation;
+
+    #[test]
+    fn escaped_quote_and_escaped_backslash_have_different_line_boundaries() {
+        let lines = |text: &str| punctuation(text).filter(|(_, ch)| *ch == '\n').count();
+        assert_eq!(lines("\"a\\\"\nb\"\n"), 1);
+        assert_eq!(lines("\"a\\\\\"\n\"b\"\n"), 2);
+    }
 }

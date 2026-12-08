@@ -485,6 +485,36 @@ pub enum ExprNode {
     },
 }
 
+impl ExprNode {
+    /// Whether this node can be replayed on a single list element when every
+    /// operand also satisfies this check. Series literals depend on position.
+    pub fn is_scalar_element_operation(&self) -> bool {
+        match self {
+            Self::Element
+            | Self::Literal {
+                is_series: false, ..
+            }
+            | Self::Cast { .. }
+            | Self::BinaryExpr { .. }
+            | Self::Alias { .. } => true,
+            Self::Function {
+                name,
+                height: FunctionHeight::Elementwise,
+                ..
+            } => matches!(
+                name.as_str(),
+                "abs"
+                    | "negate"
+                    | "StringFunction.Uppercase"
+                    | "StringFunction.Lowercase"
+                    | "StringFunction.Contains"
+                    | "StringFunction.ToInteger"
+            ),
+            _ => false,
+        }
+    }
+}
+
 fn is_false(value: &bool) -> bool {
     !value
 }
