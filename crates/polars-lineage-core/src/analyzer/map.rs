@@ -59,7 +59,15 @@ pub(super) fn map_columns(
             columns: exploded, ..
         } => {
             for name in exploded {
-                let mut value = lookup(name)?.explode();
+                let container = lookup(name)?;
+                let mut value =
+                    if container.fixed_list_len == Some(1) && container.element.is_some() {
+                        container
+                            .selected_element(Some(0), &Provenance::default(), true)
+                            .project_value("explode")
+                    } else {
+                        container.explode()
+                    };
                 value.is_frame_constant_scalar = false;
                 output.insert(name.clone(), value);
             }

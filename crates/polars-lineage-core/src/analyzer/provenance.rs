@@ -403,6 +403,14 @@ impl Provenance {
         }
     }
 
+    pub fn reverse_fixed_list(mut self) -> Self {
+        if let Some(slots) = &mut self.list_elements {
+            Rc::make_mut(slots).reverse();
+        }
+        self.renew_list_order();
+        self.project_value("ListFunction.Reverse")
+    }
+
     pub fn renew_list_order(&mut self) {
         for order in &mut self.list_order {
             let mut renewed = order.as_ref().clone();
@@ -1025,7 +1033,7 @@ impl Provenance {
         if self.padding_position == NullPadPosition::Shifted {
             return self.expose_null_padding();
         }
-        self.outer_non_null |= self.padding_is_only_null_source();
+        self.set_outer_non_null(self.outer_non_null || self.padding_is_only_null_source());
         self.null_padding = None;
         if let Some(group) = self.padding_group.take() {
             let position = self.padding_position;
@@ -1172,9 +1180,13 @@ impl Provenance {
         }
     }
 
+    pub fn set_outer_non_null(&mut self, non_null: bool) {
+        self.outer_non_null = non_null;
+        self.outer_all_null &= !non_null;
+    }
+
     pub fn with_non_null_outer(mut self) -> Self {
-        self.outer_non_null = true;
-        self.outer_all_null = false;
+        self.set_outer_non_null(true);
         self
     }
 

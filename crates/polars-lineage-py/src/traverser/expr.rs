@@ -446,12 +446,21 @@ impl<'py> Walker<'_, 'py> {
                     }
                 }
                 let mut nodes = Vec::new();
-                if let Some(root) = recover_builtin(&display, scope, &mut nodes, 0, false) {
+                let exact = recover_fixed_list_eval(&display, scope, &mut nodes);
+                if let Some(root) = exact.or_else(|| {
+                    nodes.clear();
+                    recover_builtin(&display, scope, &mut nodes, 0, false)
+                }) {
                     let offset = *next;
                     *next += nodes.len();
                     for (index, mut node) in nodes.into_iter().enumerate() {
                         visit_children(&mut node, |child| *child += offset);
                         self.exprs.insert(index + offset, node);
+                    }
+                    if exact.is_some() {
+                        let node = self.exprs[&(root + offset)].clone();
+                        self.exprs.insert(id, node);
+                        continue;
                     }
                     self.exprs.insert(
                         id,
@@ -1204,6 +1213,11 @@ fn explained_operands<'a>(
     scope: &[FieldSchema],
     (count, whole_expression): (usize, bool),
 ) -> Option<Vec<Operand<'a>>> {
+    // Raw names can spell multiple valid expression tokens in the plan display.
+    // In this case even the set of referenced columns is ambiguous.
+    if markers.contains(&".list.eval(") && scope.iter().any(|field| field.name.contains('"')) {
+        return None;
+    }
     let mut expressions = plan.to_owned();
     // Polars displays column names verbatim, including quotes and newlines.
     // Escape them before scanning the surrounding expression.
@@ -1464,6 +1478,218 @@ fn opaque_operands<'a>(expr: &str, markers: &'a [&'a str]) -> Vec<Operand<'a>> {
 fn displayed_column(display: &str) -> Option<String> {
     let (name, end) = quoted(display.strip_prefix("col(")?)?;
     (display.get(4 + end..) == Some(")")).then_some(name)
+}
+
+// The visitor stops at Eval on both supported Polars versions. Only promote
+// complete fixed-collection displays whose receiver and body we can reconstruct.
+fn recover_fixed_list_eval(
+    display: &str,
+    scope: &[FieldSchema],
+    nodes: &mut Vec<ExprNode>,
+) -> Option<ExprId> {
+    let (receiver, body, agg) = display
+        .rsplit_once(".list.agg(")
+        .map(|(r, b)| (r, b, true))
+        .or_else(|| {
+            display
+                .rsplit_once(".list.eval(")
+                .map(|(r, b)| (r, b, false))
+        })?;
+    let body = body.strip_suffix(')')?;
+    let (input, dtype) = recover_collection(receiver, scope, nodes, 0)?;
+    let projected = matches!(nodes[input], ExprNode::Column(_));
+    if projected && body == "element().reverse()" && !agg {
+        // The ordinary reverse recovery also models ordering of variable-width lists.
+        return None;
+    }
+    let element_type = dtype.strip_prefix("List(")?.strip_suffix(')')?;
+    let element = nodes.len();
+    nodes.push(ExprNode::Element);
+    let function = match body {
+        "element()" => element,
+        "element().reverse()" => {
+            nodes.push(ExprNode::Function {
+                name: "reverse".into(),
+                args: vec![element],
+                options: None,
+                height: FunctionHeight::Preserving,
+            });
+            nodes.len() - 1
+        }
+        "element().first()" | "element().last()" if agg => {
+            nodes.push(ExprNode::Agg {
+                name: if body == "element().first()" {
+                    "first"
+                } else {
+                    "last"
+                }
+                .into(),
+                args: vec![element],
+            });
+            nodes.len() - 1
+        }
+        _ => {
+            let (prefix, arg) = body.strip_suffix("])")?.split_once("([")?;
+            let n = arg
+                .strip_prefix("dyn int: ")
+                .unwrap_or(arg)
+                .parse::<i64>()
+                .ok()?;
+            let lit = nodes.len();
+            nodes.push(ExprNode::Literal {
+                value: n.to_string(),
+                dtype: "Int64".into(),
+                non_null: Some(true),
+                known_len: None,
+                is_series: false,
+            });
+            nodes.push(match prefix {
+                "element().arr.get" | "element().array.get"
+                    if element_type
+                        .strip_prefix("Array(")
+                        .and_then(|s| s.strip_suffix(')'))
+                        .and_then(|s| match s.rsplit_once(", shape=(") {
+                            Some((_, shape)) => shape.split(',').next(),
+                            None => s.rsplit_once(", ").map(|(_, width)| width),
+                        })
+                        .and_then(|width| width.parse::<i64>().ok())
+                        .is_some_and(|width| (-width..width).contains(&n)) =>
+                {
+                    ExprNode::Function {
+                        name: "ArrayFunction.Get".into(),
+                        args: vec![element, lit],
+                        options: None,
+                        height: FunctionHeight::Elementwise,
+                    }
+                }
+                "element().list.concat" => ExprNode::ConcatList {
+                    args: vec![element, lit],
+                    length_args: if element_type.starts_with("List(") {
+                        vec![element]
+                    } else {
+                        vec![]
+                    },
+                },
+                _ => return None,
+            });
+            nodes.len() - 1
+        }
+    };
+    nodes.push(ExprNode::ListAgg { input, function });
+    if let ExprNode::Column(name) = &nodes[input] {
+        // Only the analyzer knows whether a projected column has fixed slots.
+        nodes.push(ExprNode::Inferred {
+            expr: nodes.len() - 1,
+            null_inputs: Some(vec![name.clone()]),
+        });
+    }
+    Some(nodes.len() - 1)
+}
+
+// Track the collection type while rebuilding concat so an array inside a list
+// contributes one element, and a list inside a list contributes its elements.
+fn recover_collection(
+    display: &str,
+    scope: &[FieldSchema],
+    nodes: &mut Vec<ExprNode>,
+    depth: usize,
+) -> Option<(ExprId, String)> {
+    if depth >= 64 {
+        return None;
+    }
+    if let Some(name) = displayed_column(display) {
+        let dtype = scope.iter().find(|field| field.name == name)?.dtype.clone();
+        nodes.push(ExprNode::Column(name));
+        return Some((nodes.len() - 1, dtype));
+    }
+    if let Some(mask) = display.strip_prefix("when(") {
+        if let Some((mask, dtype)) = mask
+            .strip_suffix("))")
+            .and_then(|s| s.rsplit_once(").otherwise(null.cast("))
+        {
+            let (pred, arm) = mask.split_once(").then(")?;
+            let (predicate, _) = recover_collection(pred, scope, nodes, depth + 1)?;
+            let (truthy, arm_type) = recover_collection(arm, scope, nodes, depth + 1)?;
+            if dtype != arm_type {
+                return None;
+            }
+            let falsy = nodes.len();
+            nodes.push(ExprNode::Literal {
+                value: "None".into(),
+                dtype: dtype.into(),
+                known_len: None,
+                is_series: false,
+                non_null: Some(false),
+            });
+            nodes.push(ExprNode::Ternary {
+                predicate,
+                truthy,
+                falsy,
+            });
+            return Some((nodes.len() - 1, arm_type));
+        }
+    }
+    let mut level = 0usize;
+    let mut dot = None;
+    for (pos, c) in punctuation(display) {
+        match c {
+            '(' | '[' | '{' => level += 1,
+            ')' | ']' | '}' => level = level.checked_sub(1)?,
+            '.' if level == 0 => dot = Some(pos),
+            _ => {}
+        }
+    }
+    if level != 0 {
+        return None;
+    }
+    let (prefix, args) = display.split_at(dot?);
+    let args = args.strip_prefix('.')?.strip_suffix(')')?;
+    let (recv, ns) = prefix.rsplit_once('.')?;
+    let array = match ns {
+        "arr" | "array" => true,
+        "list" => false,
+        _ => return None,
+    };
+    let args = args.strip_prefix("concat(")?;
+    let mut operands = vec![recv];
+    if !args.is_empty() {
+        let (parts, rest) = split_expressions(args.strip_prefix('[')?);
+        if !rest.is_empty() {
+            return None;
+        }
+        operands.extend(parts);
+    }
+    let mut ids = Vec::new();
+    let mut inner = None;
+    for op in operands {
+        let (id, ty) = recover_collection(op, scope, nodes, depth + 1)?;
+        // A flattened operand or heterogeneous arguments need Polars' resolved dtype.
+        if ty.starts_with(if array { "Array(" } else { "List(" })
+            || inner.as_ref().is_some_and(|prior| prior != &ty)
+        {
+            return None;
+        }
+        inner = Some(ty);
+        ids.push(id);
+    }
+    let ty = inner?;
+    let dtype = if array {
+        format!("Array({ty}, {})", ids.len())
+    } else {
+        format!("List({ty})")
+    };
+    nodes.push(if array {
+        ExprNode::ConcatArray {
+            args: ids,
+            array_args: vec![],
+        }
+    } else {
+        ExprNode::ConcatList {
+            args: ids,
+            length_args: vec![],
+        }
+    });
+    Some((nodes.len() - 1, dtype))
 }
 
 // Polars exposes these built-ins in explain(), but its visitor omits their

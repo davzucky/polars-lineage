@@ -1035,3 +1035,14 @@ def test_struct_field_after_union_keeps_only_matching_members(event_for):
         event_for(query),
         {"a": {dep("left", "a", "TRANSFORMATION"), dep("right", "c", "TRANSFORMATION")}},
     )
+
+
+def test_projected_gather_indices_preserve_constant_slot(event_for):
+    frame = pl.LazyFrame({"u": [4, 5], "v": [8, 9], "i": [0, 1]}).lineage.add_source(name="A")
+    query = frame.select(
+        xs=pl.concat_list("u", "v"),
+        indices=pl.concat_list(pl.lit(1), "i"),
+    ).select(out=pl.col("xs").list.gather("indices").list.first())
+    assert query.collect()["out"].to_list() == [8, 9]
+    field = event_for(query)["outputs"][0]["facets"]["columnLineage"]["fields"]["out"]
+    assert {(dep["name"], dep["field"]) for dep in field["inputFields"]} == {("A", "v")}

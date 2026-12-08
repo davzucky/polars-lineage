@@ -4112,3 +4112,84 @@ fn filtering_a_window_observes_null_positions_without_filled_payloads() {
         }
     }
 }
+
+#[test]
+fn imploded_null_indices_use_filtered_row_count() {
+    let graph = plan(
+        [
+            memory(0, &["x", "keep"]),
+            filter(0, 1, &["x", "keep"]),
+            select(1, &[("indices", 4), ("size", 5)]),
+        ],
+        [
+            col("x"),
+            col("keep"),
+            ExprNode::Cast {
+                expr: 0,
+                dtype: "Null".into(),
+                source_dtype: None,
+                options: None,
+            },
+            agg("implode", 2),
+            function(
+                "BooleanFunction.IsNull",
+                vec![3],
+                FunctionHeight::Elementwise,
+            ),
+            function("ListFunction.Length", vec![3], FunctionHeight::Elementwise),
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    assert!(deps(&result, "indices").is_empty());
+    assert_eq!(
+        refs(deps(&result, "size")),
+        [("dataframe_0", "*"), ("dataframe_0", "keep")]
+    );
+}
+
+#[test]
+fn collected_list_body_does_not_export_inner_nullness_or_slots_as_outer_facts() {
+    let concat = |args, length_args| ExprNode::ConcatList { args, length_args };
+    let get = |list| {
+        function(
+            "ListFunction.Get",
+            vec![list, 4],
+            FunctionHeight::Elementwise,
+        )
+    };
+    let mut input = memory(0, &["xs", "v"]);
+    if let PlanNode::DataFrameScan { schema, .. } = &mut input {
+        schema[0].dtype = "List(Int64)".into();
+    }
+    let graph = plan(
+        [input, select(0, &[("width", 7), ("second", 10)])],
+        [
+            col("xs"),
+            col("v"),
+            ExprNode::Element,
+            ExprNode::Cast {
+                expr: 2,
+                dtype: "Null".into(),
+                source_dtype: None,
+                options: None,
+            },
+            literal(),
+            ExprNode::ListAgg {
+                input: 0,
+                function: 3,
+            },
+            concat(vec![5, 1], vec![5]),
+            function("ListFunction.Length", vec![6], FunctionHeight::Elementwise),
+            concat(vec![2, 4], vec![]),
+            ExprNode::ListAgg {
+                input: 0,
+                function: 8,
+            },
+            get(9),
+        ],
+    );
+    let result = analyze(&graph).unwrap();
+    for field in ["width", "second"] {
+        assert!(refs(deps(&result, field)).contains(&("dataframe_0", "xs")));
+    }
+}

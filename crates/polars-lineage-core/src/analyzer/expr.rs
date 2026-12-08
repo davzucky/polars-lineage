@@ -151,6 +151,7 @@ struct ListElement {
 type ExactDtypes = Vec<BTreeSet<ExactDtype>>;
 
 struct ListAggregation {
+    fixed_result: bool,
     exact: ExactDtypes,
     broadcast_height: Option<Provenance>,
 }
@@ -794,9 +795,14 @@ impl<'a> Expressions<'a> {
                     self.record_value(expr, None)?;
                 }
             } else if let Some((parent, remaining, expr, function)) = parents.pop() {
-                let inner = std::mem::replace(self, parent);
+                let mut inner = std::mem::replace(self, parent);
                 if let ExprNode::ListAgg { input, .. } = *self.expression(expr)? {
-                    let (value, aggregation) = inner.list_agg_result(function, self.get(input))?;
+                    let receiver = self.get(input);
+                    let (general, mut aggregation) =
+                        inner.list_agg_result(function, receiver.clone())?;
+                    let fixed = inner.fixed_list_body(function, &receiver)?;
+                    aggregation.fixed_result = fixed.is_some();
+                    let value = fixed.unwrap_or(general);
                     let key = (expr, self.nonempty_group);
                     self.list_aggregations.insert(key, aggregation);
                     self.record_exact_height(expr)?;
@@ -867,10 +873,96 @@ impl<'a> Expressions<'a> {
             .with_list_length(None)
             .without_row_order()
             .with_control(&length);
+        value.element = None;
+        value.list_elements = None;
+        value.fixed_list_len = None;
         value.invalidate_positional_nulls();
         value.outer_non_null = false;
         value.outer_nulls = None;
         (rows, Some(ListElement { value, exact }))
+    }
+
+    // For a fixed collection, only bodies whose output position is known may
+    // reuse one slot. Changing-height or ordering-sensitive bodies use the full scope.
+    fn fixed_list_body(
+        &mut self,
+        function: ExprId,
+        receiver: &Provenance,
+    ) -> Result<Option<Provenance>, LineageError> {
+        let Some(slots) = &receiver.list_elements else {
+            return Ok(None);
+        };
+        if slots.is_empty() {
+            return Ok(None);
+        }
+        let node = self.expression(function)?.clone();
+        let arg = match &node {
+            ExprNode::Element => return Ok(Some(receiver.clone())),
+            ExprNode::Agg { name, args }
+                if args.len() == 1
+                    && matches!(name.as_str(), "first" | "last")
+                    && matches!(self.expression(args[0])?, ExprNode::Element) =>
+            {
+                let i = if name == "first" {
+                    Some(0)
+                } else {
+                    Some(slots.len() - 1)
+                };
+                return Ok(Some(
+                    receiver
+                        .selected_element(i, &Provenance::default(), true)
+                        .project_value(name),
+                ));
+            }
+            ExprNode::Function { name, args, .. }
+                if name == "reverse"
+                    && args.len() == 1
+                    && matches!(self.expression(args[0])?, ExprNode::Element) =>
+            {
+                return Ok(Some(receiver.clone().reverse_fixed_list()))
+            }
+            ExprNode::Function { name, args, .. }
+                if name == "ArrayFunction.Get"
+                    && args.len() == 2
+                    && self.integer_literal(args[1])?.is_some() =>
+            {
+                args[0]
+            }
+            ExprNode::ConcatList { args, .. }
+                if args.len() >= 2
+                    && args[1..].iter().all(|&id| {
+                        matches!(
+                            self.expression(id),
+                            Ok(ExprNode::Literal {
+                                is_series: false,
+                                ..
+                            })
+                        )
+                    }) =>
+            {
+                args[0]
+            }
+            _ => return Ok(None),
+        };
+        if !matches!(self.expression(arg)?, ExprNode::Element) {
+            return Ok(None);
+        }
+        let mut value = receiver.clone();
+        let mut mapped = Vec::with_capacity(slots.len());
+        for i in 0..slots.len() {
+            let slot = receiver.selected_element(Some(i), &Provenance::default(), true);
+            self.memo.insert((arg, self.nonempty_group), Rc::new(slot));
+            mapped.push(self.evaluate(function, None)?.as_ref().clone());
+        }
+        let element = if mapped.len() == 1 {
+            mapped[0].clone()
+        } else {
+            Provenance::merge_choices(mapped.iter().cloned())
+        };
+        let flat = element.output_value().with_control(&receiver.list_length());
+        value = value.replace_container_value(flat, element);
+        value.list_elements = Some(Rc::new(mapped));
+        Ok(Some(value))
     }
 
     fn list_agg_result(
@@ -897,6 +989,12 @@ impl<'a> Expressions<'a> {
                 std::iter::once(rows.ordering.clone())
                     .chain(value.row_order.take().as_deref().cloned()),
             );
+            // The body describes one output element. Its width, slots and
+            // validity do not describe the list that collects those elements.
+            value.list_elements = None;
+            value.element = None;
+            value.fixed_list_len = None;
+            value.outer_all_null = receiver.outer_all_null && !uncertain;
             value.list_order.insert(0, Rc::new(order));
             value = value.with_list_length(Some(rows.all()));
             if !exact.is_empty() {
@@ -909,7 +1007,7 @@ impl<'a> Expressions<'a> {
             .with_aggregated_null_paths(&value);
         if collects && !uncertain {
             value.invalidate_positional_nulls();
-            value.outer_non_null = receiver.outer_non_null;
+            value.set_outer_non_null(receiver.outer_non_null);
             value.outer_nulls = Some(Rc::new(nulls.clone()));
         } else {
             // Polars can emit a null placeholder when broadcasting over a null list.
@@ -920,6 +1018,7 @@ impl<'a> Expressions<'a> {
         Ok((
             value,
             ListAggregation {
+                fixed_result: false,
                 exact,
                 broadcast_height,
             },
@@ -3171,7 +3270,7 @@ impl<'a> Expressions<'a> {
                 | "BooleanFunction.IsSorted"
                 | "entropy"
         ) {
-            value.outer_non_null = true;
+            value = value.with_non_null_outer();
         }
         Ok(value)
     }
@@ -4048,6 +4147,41 @@ impl<'a> Expressions<'a> {
         value.mask_identity = mask.mask_identity;
     }
 
+    fn scalar_concat_args(&self, id: ExprId) -> Result<Option<&[ExprId]>, LineageError> {
+        let (ExprNode::ConcatList {
+            args,
+            length_args: nested,
+        }
+        | ExprNode::ConcatArray {
+            args,
+            array_args: nested,
+        }) = self.unaliased(id)?
+        else {
+            return Ok(None);
+        };
+        Ok(nested.is_empty().then_some(args))
+    }
+
+    fn identical_slot(&self, a: ExprId, b: ExprId) -> bool {
+        // Canonical sort keys also recognize order-equivalent transforms. Only
+        // use them as value identities on these deterministic scalar expressions.
+        let leaf = |id| {
+            matches!(
+                self.unaliased(id),
+                Ok(ExprNode::Column(_)
+                    | ExprNode::Literal {
+                        is_series: false,
+                        ..
+                    })
+            )
+        };
+        let scalar = |id| {
+            leaf(id)
+                || matches!(self.unaliased(id), Ok(ExprNode::BinaryExpr {left,right,..}) if leaf(*left) && leaf(*right))
+        };
+        scalar(a) && scalar(b) && self.same_canonical_key(a, b)
+    }
+
     fn singleton_concat_input(
         &self,
         id: ExprId,
@@ -4207,7 +4341,7 @@ impl<'a> Expressions<'a> {
             && (self.input_nonempty || self.nonempty_group)
             && height.preserves_input_height()
         {
-            value.outer_non_null = true;
+            value.set_outer_non_null(true);
             value.outer_nulls = None;
             value.has_positional_null_mask = false;
         } else {
@@ -4806,11 +4940,16 @@ impl<'a> Expressions<'a> {
                         _ => None,
                     };
                 }
+                value.integer_bounds = self.integer_literal(id)?.map(|n| (n, n));
                 value.fixed_list_len = array_width(dtype).or_else(|| {
                     (!is_series && dtype.starts_with("List("))
                         .then_some(*known_len)
                         .flatten()
                 });
+                if value.fixed_list_len == Some(0) && value.outer_non_null && !is_series {
+                    value.list_elements = Some(Rc::new(Vec::new()));
+                    value.element = Some(Rc::new(Provenance::default()));
+                }
                 value
             }
             ExprNode::Len | ExprNode::Agg { .. }
@@ -4829,6 +4968,22 @@ impl<'a> Expressions<'a> {
             ExprNode::Inferred { expr, null_inputs } => {
                 let mut value = self.get(*expr);
                 if let Some(inputs) = null_inputs {
+                    if let ExprNode::ListAgg { input, .. } = self.expression(*expr)? {
+                        if matches!(self.expression(*input)?, ExprNode::Column(_))
+                            && self.list_aggregations[&(*expr, self.nonempty_group)].fixed_result
+                        {
+                            return Ok(Rc::new(value));
+                        }
+                    }
+                    if let ExprNode::Function { name, args, .. } = self.expression(*expr)? {
+                        if name == "ListFunction.Reverse"
+                            && args.len() == 1
+                            && matches!(self.expression(args[0])?, ExprNode::Column(_))
+                            && value.list_elements.is_some()
+                        {
+                            return Ok(Rc::new(value));
+                        }
+                    }
                     // Polars also exposes built-ins such as list.reverse as list.eval.
                     // Recovered null-preserving operations already carry their operand's mask.
                     let preserves_nulls = matches!(
@@ -5065,7 +5220,7 @@ impl<'a> Expressions<'a> {
                     } else {
                         length.direct(Transformation, name, false)
                     };
-                    length.outer_non_null = receiver.outer_non_null;
+                    length.set_outer_non_null(receiver.outer_non_null);
                     length.outer_nulls = Some(Rc::new(receiver.outer_null_sources()));
                     length
                 }
@@ -5082,6 +5237,23 @@ impl<'a> Expressions<'a> {
                     let mut value = self.get(source).project_value(name);
                     self.preserve_mask(source, &mut value);
                     value
+                }
+                ("ListFunction.Get", [list, index])
+                    if self.integer_literal(*index)? == Some(-1)
+                        && matches!(self.unaliased(*list)?, ExprNode::ConcatList {args, length_args} if args.last().is_some_and(|arg| !length_args.contains(arg))) =>
+                {
+                    let ExprNode::ConcatList { args, .. } = self.unaliased(*list)? else {
+                        unreachable!()
+                    };
+                    let control = self.paired_control(args.iter().copied(), false)?;
+                    let last = self.get(*args.last().unwrap()).with_control(&control);
+                    let container = self.get(*list);
+                    if container.outer_non_null {
+                        last.project_value(name)
+                    } else {
+                        last.nullable_selection(&container.outer_null_sources())
+                            .project_value(name)
+                    }
                 }
                 (name, [list, rest @ ..])
                     if matches!(list_operation(name), Some("Get" | "First" | "Last"))
@@ -5113,31 +5285,54 @@ impl<'a> Expressions<'a> {
                     // Gather returns a list with the shape of the indices. An invalid
                     // index nullifies its element, while a null input list nullifies the result.
                     let container = self.get(*list);
-                    let slots = if let Some(source_slots) = container.list_elements.as_ref() {
-                        self.literal_gather_indices(*indices)?
-                            .and_then(|positions| {
-                                positions
-                                    .into_iter()
-                                    .map(|position| {
-                                        let Some(k) = position else {
-                                            return Some(Provenance::all_null());
-                                        };
-                                        match collection_slot(k, source_slots.len()) {
-                                            Some(i) => Some(container.selected_element(
-                                                Some(i),
-                                                &Provenance::default(),
-                                                true,
-                                            )),
-                                            None if options.as_deref() == Some("null_on_oob") => {
-                                                Some(Provenance::all_null())
-                                            }
-                                            None => None,
-                                        }
-                                    })
-                                    .collect::<Option<Vec<_>>>()
-                            })
+                    let select = |position: Option<i128>, index: &Provenance| {
+                        if let Some((k, width)) = position.zip(container.fixed_list_len) {
+                            if let Some(i) = collection_slot(k, width) {
+                                return container.selected_element(Some(i), index, true);
+                            }
+                            if options.as_deref() == Some("null_on_oob") {
+                                return Provenance::all_null();
+                            }
+                        }
+                        container.selected_element(None, index, false)
+                    };
+                    let slots = if let Some(positions) = self.literal_gather_indices(*indices)? {
+                        Some(
+                            positions
+                                .into_iter()
+                                .map(|k| match k {
+                                    Some(_) => select(k, &Provenance::default()),
+                                    None => Provenance::all_null(),
+                                })
+                                .collect::<Vec<_>>(),
+                        )
                     } else {
-                        None
+                        let indices = self.get(*indices);
+                        indices.list_elements.as_ref().map(|slots| {
+                            (0..slots.len())
+                                .map(|i| {
+                                    let index = indices.selected_element(
+                                        Some(i),
+                                        &Provenance::default(),
+                                        true,
+                                    );
+                                    if index.outer_all_null {
+                                        Provenance::all_null()
+                                    } else {
+                                        let position = index
+                                            .integer_bounds
+                                            .filter(|(lo, hi)| lo == hi)
+                                            .map(|(lo, _)| lo);
+                                        let mut selected = select(position, &index);
+                                        if !index.outer_non_null {
+                                            selected = selected
+                                                .nullable_selection(&index.outer_null_sources());
+                                        }
+                                        selected
+                                    }
+                                })
+                                .collect()
+                        })
                     };
                     let indices = self.get(*indices);
                     let element = match slots.as_deref() {
@@ -5169,6 +5364,30 @@ impl<'a> Expressions<'a> {
                     result.fixed_list_len = slots.as_ref().map(Vec::len).or(indices.fixed_list_len);
                     result.list_elements = slots.map(Rc::new);
                     result
+                }
+                ("repeat_by", [item, count]) => {
+                    let element = self.get(*item);
+                    let size = self.get(*count);
+                    if size.outer_all_null {
+                        Provenance::all_null()
+                    } else {
+                        let mut list = element
+                            .output_value()
+                            .with_control(&size)
+                            .transform_struct(name)
+                            .with_list_length(Some(size.clone()));
+                        list.outer_all_null = false;
+                        list.outer_non_null = size.outer_non_null;
+                        list.outer_nulls = Some(Rc::new(size.outer_null_sources()));
+                        list.fixed_list_len = self
+                            .integer_literal(*count)?
+                            .and_then(|n| usize::try_from(n).ok());
+                        list.element = Some(Rc::new(element));
+                        list
+                    }
+                }
+                ("ListFunction.Reverse", [arg]) if self.get(*arg).list_elements.is_some() => {
+                    self.get(*arg).reverse_fixed_list()
                 }
                 ("ListFunction.SetOperation", [left, right]) => {
                     let left = self.get(*left);
@@ -5240,8 +5459,26 @@ impl<'a> Expressions<'a> {
                     let mut value = Provenance::merge_choices(
                         args.iter().map(|&arg| self.get(arg).observe_nulls()),
                     )
-                    .transform_struct(name);
-                    value.outer_non_null = args.iter().any(|&arg| self.get(arg).outer_non_null);
+                    .project_value(name);
+                    value.set_outer_non_null(args.iter().any(|&arg| self.get(arg).outer_non_null));
+                    if value.fixed_list_len.is_some() && value.outer_non_null {
+                        value.list_length = Some(Rc::default());
+                    }
+                    if let Some((_, earlier)) = args.split_last() {
+                        let control = Provenance::merge(
+                            earlier
+                                .iter()
+                                .map(|&arg| self.get(arg).outer_null_sources()),
+                        );
+                        if let Some(element) = &mut value.element {
+                            *element = Rc::new(element.as_ref().clone().with_control(&control));
+                        }
+                        if let Some(slots) = &mut value.list_elements {
+                            for slot in Rc::make_mut(slots) {
+                                *slot = std::mem::take(slot).with_control(&control);
+                            }
+                        }
+                    }
                     value
                 }
                 ("ListFunction.Concat", _) => {
@@ -5471,7 +5708,7 @@ impl<'a> Expressions<'a> {
                     let mut value = self.with_operand_height(value, name, [*expr], true)?;
                     if non_null {
                         if amount == 0 {
-                            value.outer_non_null = true;
+                            value = value.with_non_null_outer();
                         } else {
                             let rows = self
                                 .projection_height([*expr])?
@@ -5574,7 +5811,7 @@ impl<'a> Expressions<'a> {
                         values.renew_list_order();
                     }
                     if let Some((non_null, sources)) = nulls {
-                        values.outer_non_null = non_null;
+                        values.set_outer_non_null(non_null);
                         values.outer_nulls = Some(Rc::new(sources));
                     } else if let [arg] = args.as_slice() {
                         let source = self.get(*arg);
@@ -5610,7 +5847,8 @@ impl<'a> Expressions<'a> {
                         }
                     } else if name == "log" && args.len() == 2 {
                         let sources = args.iter().map(|&arg| self.get(arg));
-                        values.outer_non_null = sources.clone().all(|value| value.outer_non_null);
+                        values
+                            .set_outer_non_null(sources.clone().all(|value| value.outer_non_null));
                         values.outer_nulls = Some(Rc::new(Provenance::merge(
                             sources.map(|value| value.outer_null_sources()),
                         )));
@@ -5763,7 +6001,7 @@ impl<'a> Expressions<'a> {
                         controls
                     };
                     let mut value = Self::with_row_count(values, name, controls);
-                    value.outer_non_null = true;
+                    value = value.with_non_null_outer();
                     value
                 }
             }
@@ -5811,7 +6049,7 @@ impl<'a> Expressions<'a> {
                         if nullable {
                             value.outer_nulls = Some(Rc::new(rows));
                         } else {
-                            value.outer_non_null = true;
+                            value = value.with_non_null_outer();
                         }
                         value
                     }
@@ -5854,7 +6092,7 @@ impl<'a> Expressions<'a> {
                             if reduction_can_return_null_on_empty(name) {
                                 value.outer_nulls = Some(Rc::new(rows));
                             } else {
-                                value.outer_non_null = true;
+                                value = value.with_non_null_outer();
                             }
                             value
                         }
@@ -5910,13 +6148,17 @@ impl<'a> Expressions<'a> {
                         .all()
                         .without_covered_row_counts(&values)
                         .indirect(Aggregation, "implode input rows");
+                    let element = values.outer_all_null.then(Provenance::all_null);
                     let mut list = values
                         .observe_nulls()
                         .transform_values(Aggregation, name)
                         .with_control(&membership)
                         .with_list_length(Some(size));
                     list.fixed_list_len = args.first().and_then(|&id| self.exact_height(id));
-                    list.outer_non_null = true;
+                    list = list.with_non_null_outer();
+                    list.outer_nulls = None;
+                    list.element = element.map(Rc::new);
+                    list.list_elements = None;
                     list.list_order.insert(0, order);
                     list
                 } else {
@@ -6066,6 +6308,43 @@ impl<'a> Expressions<'a> {
                                 Some(Rc::new(source.list_length().with_control(&predicate)));
                             value.element = source.element;
                             value.list_elements = source.list_elements;
+                        }
+                    }
+                }
+                let left = self.get(*truthy);
+                let right = self.get(*falsy);
+                if left.outer_non_null
+                    && right.outer_non_null
+                    && left.fixed_list_len.is_some()
+                    && left.fixed_list_len == right.fixed_list_len
+                {
+                    value.list_length = Some(Rc::default());
+                    if let (Some(a), Some(b), Some(slots)) = (
+                        self.scalar_concat_args(*truthy)?,
+                        self.scalar_concat_args(*falsy)?,
+                        &mut value.list_elements,
+                    ) {
+                        // Equal input types at every position imply equal concat coercions.
+                        let pairs = a.iter().copied().zip(b.iter().copied());
+                        if pairs.clone().all(|(a, b)| {
+                            self.identical_slot(a, b)
+                                || (matches!(
+                                    (self.unaliased(a), self.unaliased(b)),
+                                    (Ok(ExprNode::Column(_)), Ok(ExprNode::Column(_)))
+                                ) && self
+                                    .integer_dtype(a)
+                                    .zip(self.integer_dtype(b))
+                                    .is_some_and(|(a, b)| a == b))
+                        }) {
+                            for (i, (a, b)) in pairs.enumerate() {
+                                if self.identical_slot(a, b) {
+                                    Rc::make_mut(slots)[i] = left.selected_element(
+                                        Some(i),
+                                        &Provenance::default(),
+                                        true,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -7054,7 +7333,7 @@ impl<'a> Expressions<'a> {
                         .chain(divisor.map(|arg| self.get(arg).output_value()))
                         .chain(padding),
                 );
-                result.outer_non_null = nullable.is_empty() && divisor.is_none();
+                result.set_outer_non_null(nullable.is_empty() && divisor.is_none());
                 result.outer_nulls = Some(Rc::new(nulls));
             }
         }

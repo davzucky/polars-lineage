@@ -2748,20 +2748,20 @@ def test_scalar_list_selection_nulls_depend_on_input_presence(
 
 
 @pytest.mark.parametrize(
-    ("op", "confidence"),
+    ("op", "variable_confidence", "fixed_confidence"),
     [
-        pytest.param(lambda e: e.list.sort(), "exact", id="sort"),
-        pytest.param(lambda e: e.list.reverse(), "inferred", id="reverse"),
-        pytest.param(lambda e: e.list.unique(), "inferred", id="unique"),
-        pytest.param(lambda e: e.list.drop_nulls(), "exact", id="drop_nulls"),
-        pytest.param(lambda e: e.list.head(2), "exact", id="head"),
-        pytest.param(lambda e: e.list.tail(2), "exact", id="tail"),
-        pytest.param(lambda e: e.list.slice(0, 2), "exact", id="slice"),
-        pytest.param(lambda e: e.list.gather_every(2), "exact", id="gather_every"),
+        pytest.param(lambda e: e.list.sort(), "exact", "exact", id="sort"),
+        pytest.param(lambda e: e.list.reverse(), "inferred", "exact", id="reverse"),
+        pytest.param(lambda e: e.list.unique(), "inferred", "inferred", id="unique"),
+        pytest.param(lambda e: e.list.drop_nulls(), "exact", "exact", id="drop_nulls"),
+        pytest.param(lambda e: e.list.head(2), "exact", "exact", id="head"),
+        pytest.param(lambda e: e.list.tail(2), "exact", "exact", id="tail"),
+        pytest.param(lambda e: e.list.slice(0, 2), "exact", "exact", id="slice"),
+        pytest.param(lambda e: e.list.gather_every(2), "exact", "exact", id="gather_every"),
     ],
 )
 def test_list_transforms_preserve_outer_nulls(
-    op: Any, confidence: str, validate_event: Any
+    op: Any, variable_confidence: str, fixed_confidence: str, validate_event: Any
 ) -> None:
     query = pl.LazyFrame(
         {"x": [3, None, 4], "items": [[None], [], None]},
@@ -2774,10 +2774,9 @@ def test_list_transforms_preserve_outer_nulls(
     facet = _validated_facet(query, validate_event)
     assert not facet["fields"]["constructed"]["inputFields"]
     assert {step[0] for step in _steps(facet, "nullable")} == {"items"}
-    assert all(
-        field["confidence"] == confidence
-        for field in json.loads(query.lineage.to_json())["fields"].values()
-    )
+    fields = json.loads(query.lineage.to_json())["fields"]
+    assert fields["nullable"]["confidence"] == variable_confidence
+    assert fields["constructed"]["confidence"] == fixed_confidence
 
 
 def test_ipc_footer_enum_columns_do_not_spend_serialization_budget(
