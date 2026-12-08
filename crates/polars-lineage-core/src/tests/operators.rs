@@ -1087,9 +1087,7 @@ fn unpivot_keeps_opaque_struct_fallback_for_later_and_unknown_fields() {
                 ExprNode::Struct {
                     fields: vec![named("k", 0)],
                 },
-                ExprNode::Struct {
-                    fields: vec![named("extra", 1)],
-                },
+                col("x"),
                 ExprNode::Cast {
                     source_dtype: None,
                     options: None,

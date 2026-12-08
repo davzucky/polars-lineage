@@ -727,34 +727,112 @@ fn promoted_null_preserves_only_proven_valid_siblings() {
         (true, false, "Int8", vec!["u", "v"]),
         (false, true, "Int64", vec!["u", "v"]),
     ] {
+        for sibling_dtype in ["Null", "Struct({'k': Int64})"] {
+            let graph = plan(
+                [memory(0, &["u", "v"]), select(0, &[("out", 9)])],
+                [
+                    col("u"),
+                    col("v"),
+                    zero(),
+                    ExprNode::Literal {
+                        dtype: sibling_dtype.into(),
+                        value: "null".into(),
+                        is_series: false,
+                        known_len: None,
+                        non_null: Some(false),
+                    },
+                    function("fill_null", vec![0, 2], FunctionHeight::Elementwise),
+                    ExprNode::Struct {
+                        fields: vec![named("n", 3), named("m", if filled { 4 } else { 0 })],
+                    },
+                    ExprNode::Cast {
+                        expr: 5,
+                        dtype: format!("Struct({{'n': Struct({{'k': Int64}}), 'm': {dtype}}})"),
+                        source_dtype: Some(format!("Struct({{'n': {sibling_dtype}, 'm': Int64}})")),
+                        options: Some(if strict { 0 } else { 1 }),
+                    },
+                    field(6, "m"),
+                    field(6, "n"),
+                    function("coalesce", vec![7, 1], FunctionHeight::Elementwise),
+                ],
+            );
+            assert_fields(&analyze(&graph).unwrap(), "out", &expected);
+        }
+    }
+}
+
+#[test]
+fn struct_cast_routes_nullable_and_missing_members_by_name() {
+    let graph = plan(
+        [
+            memory(0, &["u", "v"]),
+            select(0, &[("valid", 8), ("nullable", 9), ("missing", 10)]),
+        ],
+        [
+            col("u"),
+            col("v"),
+            zero(),
+            ExprNode::Struct {
+                fields: vec![named("nullable", 0), named("valid", 2)],
+            },
+            ExprNode::Cast {
+                expr: 3,
+                dtype: "Struct({'missing': Int64, 'valid': Int128, 'nullable': Int64})".into(),
+                source_dtype: Some("Struct({'nullable': Int64, 'valid': Int64})".into()),
+                options: Some(1),
+            },
+            field(4, "valid"),
+            field(4, "nullable"),
+            field(4, "missing"),
+            function("fill_null", vec![5, 1], FunctionHeight::Elementwise),
+            function("fill_null", vec![6, 1], FunctionHeight::Elementwise),
+            function("fill_null", vec![7, 1], FunctionHeight::Elementwise),
+        ],
+    );
+    let out = analyze(&graph).unwrap();
+    assert_fields(&out, "valid", &[]);
+    assert_fields(&out, "nullable", &["u", "v"]);
+    assert_fields(&out, "missing", &["v"]);
+}
+
+#[test]
+fn container_cast_coalesce_checks_outer_shape() {
+    for (source, target, keep_fallback) in [
+        ("List(String)", "List(Int64)", false),
+        (
+            "Array(String, shape=(2,))",
+            "Array(Int64, shape=(2,))",
+            false,
+        ),
+        ("List(Int64)", "Array(Int64, shape=(2,))", true),
+        ("Array(Int64, shape=(1,))", "Array(Int64, shape=(2,))", true),
+    ] {
         let graph = plan(
-            [memory(0, &["u", "v"]), select(0, &[("out", 9)])],
+            [memory(0, &["u", "v"]), select(0, &[("out", 5)])],
             [
                 col("u"),
                 col("v"),
-                zero(),
                 ExprNode::Literal {
-                    dtype: "Null".into(),
-                    value: "null".into(),
+                    dtype: source.into(),
+                    value: "['1']".into(),
                     is_series: false,
                     known_len: None,
-                    non_null: Some(false),
+                    non_null: Some(true),
                 },
                 function("fill_null", vec![0, 2], FunctionHeight::Elementwise),
-                ExprNode::Struct {
-                    fields: vec![named("n", 3), named("m", if filled { 4 } else { 0 })],
-                },
                 ExprNode::Cast {
-                    expr: 5,
-                    dtype: format!("Struct({{'n': Struct({{'k': Int64}}), 'm': {dtype}}})"),
-                    source_dtype: Some("Struct({'n': Null, 'm': Int64})".into()),
-                    options: Some(if strict { 0 } else { 1 }),
+                    expr: 3,
+                    dtype: target.into(),
+                    source_dtype: Some(source.into()),
+                    options: Some(1),
                 },
-                field(6, "m"),
-                field(6, "n"),
-                function("coalesce", vec![7, 1], FunctionHeight::Elementwise),
+                function("coalesce", vec![4, 1], FunctionHeight::Elementwise),
             ],
         );
-        assert_fields(&analyze(&graph).unwrap(), "out", &expected);
+        assert_fields(
+            &analyze(&graph).unwrap(),
+            "out",
+            if keep_fallback { &["u", "v"] } else { &["u"] },
+        );
     }
 }

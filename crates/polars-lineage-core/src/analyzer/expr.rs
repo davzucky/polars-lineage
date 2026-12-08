@@ -3161,9 +3161,8 @@ impl<'a> Expressions<'a> {
         }
     }
 
-    // A conditional supertype cast can turn a literal Null member into a
-    // typed null struct. Keep that member separate from its siblings while
-    // ordinary casts retain their conservative value and nullability facts.
+    // Polars matches struct fields by name. A missing target member is null,
+    // including when every target name differs from the input.
     fn cast_struct_members(
         &self,
         id: ExprId,
@@ -3171,35 +3170,37 @@ impl<'a> Expressions<'a> {
         source: &Provenance,
         source_dtype: Option<&str>,
         strict: bool,
-    ) -> Option<(Columns, bool)> {
+    ) -> Option<Columns> {
+        let targets = display_struct_fields(target)?;
         let ExprNode::Struct { fields } = self.unaliased(id).ok()? else {
             return None;
         };
-        let mut promoted = false;
+        let inputs: BTreeMap<_, _> = fields
+            .iter()
+            .map(|f| (f.output_name.as_str(), f.expr))
+            .collect();
+        let source_fields: BTreeMap<_, _> = source_dtype
+            .and_then(display_struct_fields)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
         let mut members = Columns::new();
-        let mut inputs = fields.iter();
-        let mut source_fields = source_dtype.and_then(display_struct_fields);
-        for field in display_struct_fields(target)? {
+        for field in targets {
             let (name, dtype) = field?;
-            let input = inputs.next().filter(|input| input.output_name == name)?;
-            let inner = input.expr;
+            let Some(&inner) = inputs.get(name) else {
+                members.insert(name.to_owned(), Provenance::all_null());
+                continue;
+            };
             let value = source.struct_field(name, "as_struct");
             let from = source_fields
-                .as_mut()
-                .and_then(|fields| fields.next().flatten())
-                .filter(|(key, _)| *key == name)
-                .map(|(_, dtype)| dtype)
+                .get(name)
+                .copied()
                 .or_else(|| self.integer_dtype(inner));
             let nested = self.cast_struct_members(inner, dtype, &value, from, strict);
             let non_null = value.outer_non_null
-                && (strict
-                    || from.is_some_and(|from| {
-                        from == dtype
-                            || lossless_numeric_cast(from, dtype)
-                            || (from.starts_with("Struct({") && dtype.starts_with("Struct({"))
-                    }));
-            let null = dtype.starts_with("Struct({") && self.is_untyped_null(inner);
-            promoted |= null || nested.as_ref().is_some_and(|(_, promoted)| *promoted);
+                && (strict || from.is_some_and(|from| cast_preserves_outer_nulls(from, dtype)));
+            let null = value.outer_all_null || self.is_untyped_null(inner);
             let mut cast = value.into_list_value().observe_nulls().direct(
                 Transformation,
                 &format!("cast to {dtype}"),
@@ -3207,10 +3208,10 @@ impl<'a> Expressions<'a> {
             );
             cast.outer_non_null = non_null;
             cast.outer_all_null = null;
-            cast.members = nested.map(|(members, _)| Rc::new(members));
+            cast.members = nested.map(Rc::new);
             members.insert(name.to_owned(), cast);
         }
-        Some((members, promoted))
+        Some(members)
     }
 
     fn dtype_sources(
@@ -4775,29 +4776,21 @@ impl<'a> Expressions<'a> {
                 // container validity, even when a non-strict member cast fails.
                 let preserves_nulls = *options == Some(0)
                     || constant.is_some()
+                    || source_dtype
+                        .as_deref()
+                        .is_some_and(|from| cast_preserves_outer_nulls(from, dtype))
                     || (dtype.starts_with("Struct({")
-                        && (source_dtype
-                            .as_deref()
-                            .is_some_and(|d| d.starts_with("Struct({"))
-                            || matches!(self.unaliased(*expr)?, ExprNode::Struct { .. })));
+                        && matches!(self.unaliased(*expr)?, ExprNode::Struct { .. }));
                 let positional_nulls = preserves_nulls
                     .then(|| value.take_positional_nulls())
                     .flatten();
-                let promoted = if dtype
-                    .strip_prefix("Struct({")
-                    .is_some_and(|d| d.contains("Struct({"))
-                {
-                    self.cast_struct_members(
-                        *expr,
-                        dtype,
-                        &value,
-                        source_dtype.as_deref(),
-                        *options == Some(0),
-                    )
-                    .and_then(|(members, promoted)| promoted.then_some(members))
-                } else {
-                    None
-                };
+                let members = self.cast_struct_members(
+                    *expr,
+                    dtype,
+                    &value,
+                    source_dtype.as_deref(),
+                    *options == Some(0),
+                );
                 let mut cast = if is_list_dtype(dtype) {
                     value.transform_struct(&description)
                 } else {
@@ -4805,7 +4798,7 @@ impl<'a> Expressions<'a> {
                         .into_list_value()
                         .direct(Transformation, &description, false)
                 };
-                if let Some(members) = promoted {
+                if let Some(members) = members {
                     cast.members = Some(Rc::new(members));
                 }
                 // The visitor marks strict and proven infallible casts as option 0.
@@ -6929,6 +6922,16 @@ fn integer_dtype_bounds(dtype: &str) -> Option<(i128, i128)> {
     })
 }
 
+fn cast_preserves_outer_nulls(source: &str, target: &str) -> bool {
+    source == target
+        || lossless_numeric_cast(source, target)
+        || (source.starts_with("List(") && target.starts_with("List("))
+        || (source.starts_with("Struct({") && target.starts_with("Struct({"))
+        || array_width(source)
+            .zip(array_width(target))
+            .is_some_and(|(from, to)| from == to)
+}
+
 fn lossless_numeric_cast(source: &str, target: &str) -> bool {
     let float_precision = |dtype: &str| match dtype {
         "Float16" => Some(11),
@@ -6940,6 +6943,9 @@ fn lossless_numeric_cast(source: &str, target: &str) -> bool {
         integer_dtype_bounds(source).or_else(|| (source == "Boolean").then_some((0, 1)));
     let target_bounds = integer_dtype_bounds(target);
     if let Some((low, high)) = source_bounds {
+        if target == "UInt128" {
+            return low >= 0;
+        }
         if let Some((min, max)) = target_bounds {
             return min <= low && high <= max;
         }

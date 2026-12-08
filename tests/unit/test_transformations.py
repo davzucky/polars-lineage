@@ -299,15 +299,15 @@ def test_asof_row_count_follows_left_height(validate_event: Any) -> None:
 
 
 @pytest.mark.parametrize("separator", [None, "__"])
-def test_unnest_infers_fields_when_member_provenance_was_lost(separator: str | None) -> None:
+def test_unnest_preserves_cast_member_provenance(separator: str | None) -> None:
     frame = pl.LazyFrame({"a": [1], "b": [2], "unused": [3]})
     record = pl.struct("a", "b").cast(pl.Struct({"a": pl.Float64, "b": pl.Float64}))
     query = frame.select(record.alias("record"), "unused").unnest("record", separator=separator)
     fields = json.loads(query.lineage.to_json())["fields"]
     for field in ["a", "b"]:
         name = field if separator is None else f"record{separator}{field}"
-        assert fields[name]["confidence"] == "inferred"
-        assert {dep["field"] for dep in fields[name]["input_fields"]} == {"a", "b"}
+        assert fields[name]["confidence"] == "exact"
+        assert {dep["field"] for dep in fields[name]["input_fields"]} == {field}
     assert fields["unused"]["confidence"] == "exact"
 
 
@@ -2134,12 +2134,10 @@ def test_struct_choice_marks_whole_struct_fallback_inferred(
         .struct.field("k")
     )
     assert query.collect().item() == 1
-    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "k")} == {
-        "x",
-        "noise",
-        "flag",
-    }
-    assert json.loads(query.lineage.to_json())["fields"]["k"]["confidence"] == "inferred"
+    expected = {"x", "noise", "flag"} if literal_struct else {"x", "flag"}
+    assert {step[0] for step in _steps(_validated_facet(query, validate_event), "k")} == expected
+    confidence = json.loads(query.lineage.to_json())["fields"]["k"]["confidence"]
+    assert confidence == ("inferred" if literal_struct else "exact")
 
 
 @pytest.mark.parametrize("how", ["semi", "anti"])

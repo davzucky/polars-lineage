@@ -72,7 +72,7 @@ def test_conditional_fields(wrap: str, validate_event: Any) -> None:
         [2.0],
         deps | {"A.y", "A.v", "A.z"},
         validate_event,
-        confidence="inferred",
+        confidence="exact" if wrap in {"otherwise", "multi"} else "inferred",
     )
 
 

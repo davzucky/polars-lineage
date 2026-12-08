@@ -60,8 +60,11 @@ def test_extract_conditional_arm_field(wrap: str, validate_event: Any) -> None:
                     [11.0],
                     deps | {"A.y", "A.v", "A.z"},
                     validate_event,
-                    absent=set(),
-                    confidence="inferred",
+                    confidence=(
+                        "exact"
+                        if wrap == "otherwise" or (key == "x" and dtype == pl.Float64)
+                        else "inferred"
+                    ),
                 )
 
 

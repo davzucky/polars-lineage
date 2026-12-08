@@ -214,7 +214,10 @@ impl<'py> Walker<'_, 'py> {
                         Ok(self.nt.call_method1("get_dtype", (*expr,)).ok())
                     })?;
                     if let Some(source) = source {
-                        if dtype.starts_with("Struct({") {
+                        if dtype.starts_with("Struct({")
+                            || dtype.starts_with("Array(")
+                            || dtype.starts_with("List(")
+                        {
                             *source_dtype = Some(string(&source)?);
                         } else if infallible_numeric_cast(&string(&source)?, dtype) {
                             // Polars can lower strict widenings to overflowing casts.
