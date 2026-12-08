@@ -129,9 +129,13 @@ impl PlanWriter {
         })
     }
 
-    pub(super) fn binary_fits_budget(&self) -> bool {
+    pub(super) fn skips_frame_payloads(&self) -> bool {
+        self.shape
+    }
+
+    pub(super) fn binary_fits_budget(&self, frame_scale: usize) -> bool {
         let binary = self.buffer.as_deref().unwrap_or_default();
-        BinaryPlan::fits(binary, self.budget(), self.byte_budget.is_some())
+        BinaryPlan::fits(binary, self.budget(), self.byte_budget.map(|_| frame_scale))
     }
 
     pub(super) fn buffered_json(&self) -> Option<serde_json::Value> {
@@ -342,8 +346,8 @@ struct BinaryPlan<'a> {
 }
 
 impl<'a> BinaryPlan<'a> {
-    fn fits(binary: &'a [u8], budget: usize, shape: bool) -> bool {
-        Self::estimate(binary, budget, shape).is_some_and(|size| size <= budget)
+    fn fits(binary: &'a [u8], budget: usize, frame_scale: Option<usize>) -> bool {
+        Self::estimate(binary, budget, frame_scale).is_some_and(|size| size <= budget)
     }
 
     fn new(binary: &'a [u8]) -> Option<(Self, usize)> {
@@ -363,19 +367,18 @@ impl<'a> BinaryPlan<'a> {
         Some((plan, root))
     }
 
-    fn estimate(binary: &'a [u8], budget: usize, shape: bool) -> Option<usize> {
+    fn estimate(binary: &'a [u8], budget: usize, frame_scale: Option<usize>) -> Option<usize> {
         let (mut plan, root) = Self::new(binary)?;
         let frames = plan.container_len(false)?;
         for _ in 0..frames {
             let before = plan.remaining.len();
-            let size = plan.slot_size(if shape { usize::MAX } else { budget })?;
-            // The shape writer skips this payload, but it still takes work per
-            // occurrence. Charge the compact bytes, including repeated frames.
-            plan.frames.push(if shape {
-                before - plan.remaining.len()
-            } else {
-                size
-            });
+            let size = plan.slot_size(frame_scale.map_or(budget, |_| usize::MAX))?;
+            // Charge every occurrence. For shape matching the writer skips
+            // IPC arrays and bounds their stream at four times its budget.
+            // Metadata recovery charges the fully expanded frame bytes.
+            let compact = before - plan.remaining.len();
+            plan.frames
+                .push(frame_scale.map_or(size, |scale| compact.saturating_mul(scale)));
         }
         plan.read(b"\xa9dsl_plans")?;
         let plans = plan.container_len(false)?;
@@ -1103,8 +1106,8 @@ mod tests {
         }
         let mut writer = PlanWriter::for_shape_preflight(budget);
         writer.write(&shared).unwrap();
-        assert!(!writer.binary_fits_budget());
-        assert!(BinaryPlan::fits(&shared, 32 * 1024, true));
+        assert!(!writer.binary_fits_budget(1));
+        assert!(BinaryPlan::fits(&shared, 32 * 1024, Some(1)));
 
         let mut scan = plan(0);
         scan.extend(slot(
@@ -1116,9 +1119,22 @@ mod tests {
         ));
         let mut writer = PlanWriter::for_shape_preflight(budget);
         writer.write(&scan).unwrap();
-        assert!(!writer.binary_fits_budget());
-        assert!(BinaryPlan::fits(&scan, 2048, true));
-        assert!(!BinaryPlan::fits(&scan[..scan.len() - 1], 2048, true));
+        assert!(!writer.binary_fits_budget(1));
+        assert!(BinaryPlan::fits(&scan, 2048, Some(1)));
+        assert!(!BinaryPlan::fits(&scan[..scan.len() - 1], 2048, Some(1)));
+
+        let mut frame = plan(0);
+        let header = b"\xaadataframes\x90\xa9dsl_plans\x91";
+        frame.truncate(frame.len() - header.len());
+        frame.extend(b"\xaadataframes\x91");
+        frame.extend(slot(&[b"\xc5\x01\x90".as_slice(), &[255; 400]].concat()));
+        frame.extend(b"\xa9dsl_plans\x91");
+        frame.extend(slot(
+            &[b"\x81\xadDataFrameScan\x81\xa2df".as_slice(), &reference(0)].concat(),
+        ));
+        assert!(BinaryPlan::fits(&frame, budget, Some(1)));
+        assert!(!BinaryPlan::fits(&frame, budget, Some(4)));
+        assert!(BinaryPlan::fits(&frame, 2048, Some(4)));
     }
 
     #[test]

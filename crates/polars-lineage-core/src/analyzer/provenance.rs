@@ -128,10 +128,18 @@ pub(super) struct Provenance {
     pub shifted_union_count: Option<Rc<Self>>,
     // The mask's row_order only affects operations that observe its positions.
     pub has_positional_null_mask: bool,
+    // A value sort groups nulls by count alone in this particular row order.
+    pub null_mask_order: Option<Rc<super::expr::SortScope>>,
     pub positional_shift_nulls: bool,
     pub outer_non_null: bool,
     pub outer_all_null: bool,
     pub is_frame_constant_scalar: bool,
+}
+
+pub(super) struct PositionalNulls {
+    mask: Rc<Provenance>,
+    shift: bool,
+    order: Option<Rc<super::expr::SortScope>>,
 }
 
 impl Provenance {
@@ -966,6 +974,7 @@ impl Provenance {
         self.outer_all_null = element.outer_all_null;
         self.outer_nulls = element.outer_nulls.clone();
         self.has_positional_null_mask = element.has_positional_null_mask;
+        self.null_mask_order = element.null_mask_order.clone();
         self
     }
 
@@ -1042,6 +1051,7 @@ impl Provenance {
     }
 
     pub fn invalidate_positional_nulls(&mut self) {
+        self.null_mask_order = None;
         if self.has_positional_null_mask {
             self.materialize_positional_null_order();
             self.has_positional_null_mask = false;
@@ -1063,20 +1073,25 @@ impl Provenance {
         }
     }
 
-    pub fn take_positional_nulls(&mut self) -> Option<(Rc<Self>, bool)> {
+    pub fn take_positional_nulls(&mut self) -> Option<PositionalNulls> {
         if self.has_positional_null_mask {
             self.has_positional_null_mask = false;
             let shift = std::mem::take(&mut self.positional_shift_nulls);
-            return self.outer_nulls.take().map(|mask| (mask, shift));
+            let order = self.null_mask_order.take();
+            return self
+                .outer_nulls
+                .take()
+                .map(|mask| PositionalNulls { mask, shift, order });
         }
         None
     }
 
-    pub fn restore_positional_nulls(&mut self, mask: Option<(Rc<Self>, bool)>) {
-        if let Some((mask, shift)) = mask {
-            self.outer_nulls = Some(mask);
+    pub fn restore_positional_nulls(&mut self, nulls: Option<PositionalNulls>) {
+        if let Some(nulls) = nulls {
+            self.outer_nulls = Some(nulls.mask);
             self.has_positional_null_mask = true;
-            self.positional_shift_nulls = shift;
+            self.positional_shift_nulls = nulls.shift;
+            self.null_mask_order = nulls.order;
         }
     }
 
@@ -1278,6 +1293,7 @@ impl Provenance {
         let padding_base_non_null = self.padding_base_non_null;
         let shift_nulls = self.positional_shift_nulls;
         let positional_mask = self.has_positional_null_mask;
+        let null_mask_order = self.null_mask_order.take();
         let mut value = Self::merge([self, control.clone()]);
         value.zero_or_one = constant;
         value.unique_values = unique;
@@ -1290,6 +1306,7 @@ impl Provenance {
         value.padding_base_non_null = padding_base_non_null;
         value.positional_shift_nulls = shift_nulls;
         value.has_positional_null_mask = positional_mask;
+        value.null_mask_order = null_mask_order;
         value.outer_non_null = outer_non_null;
         value.outer_all_null = outer_all_null;
         value.members = members.map(|fields| {
@@ -1319,6 +1336,31 @@ impl Provenance {
         self.paths = value.paths;
         self.file_origin = value.file_origin;
         self.inferred = value.inferred;
+    }
+
+    pub fn with_member_selection(&mut self, control: &Self) {
+        self.select_members(control, !self.outer_non_null);
+    }
+
+    fn select_members(&mut self, control: &Self, nullable_container: bool) {
+        if let Some(members) = &mut self.members {
+            for member in Rc::make_mut(members).values_mut() {
+                if nullable_container || !member.is_frame_constant_scalar {
+                    // Keep selection separate from a member's own value
+                    // paths, and recurse so nested constants stay constant.
+                    let mut value = std::mem::take(member);
+                    let members = value.members.take();
+                    value = value.with_control(control);
+                    value.members = members;
+                    let nullable_container = nullable_container || !value.outer_non_null;
+                    value.select_members(control, nullable_container);
+                    *member = value;
+                }
+            }
+        }
+        if let Some(member) = &mut self.opaque_members {
+            *member = Rc::new(member.as_ref().clone().with_control(control));
+        }
     }
 
     pub fn without_row_counts(mut self) -> Self {

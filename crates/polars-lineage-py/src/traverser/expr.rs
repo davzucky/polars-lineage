@@ -538,12 +538,20 @@ impl<'py> Walker<'_, 'py> {
     // against the bounded serialized plan before using the displayed columns.
     fn serialized_row_encoding_orders(&self) -> Option<RowEncodingOrders> {
         let current: usize = self.nt.call_method0("get_node").ok()?.extract().ok()?;
-        let small = self.plan_serialization_preflight(
-            false,
-            Some("row_encode"),
-            super::join_validation::SCAN_BYTE_BUDGET,
-            |_, _| Ok(()),
-        );
+        let small = self
+            .plan_serialization_preflight(
+                false,
+                Some("row_encode"),
+                super::join_validation::SCAN_BYTE_BUDGET,
+                |_, _| Ok(()),
+            )
+            .and_then(|fits| {
+                if fits {
+                    self.folded_plan_ir_fits(super::join_validation::SCAN_BYTE_BUDGET, 4)
+                } else {
+                    Ok(false)
+                }
+            });
         self.nt.call_method1("set_node", (current,)).ok()?;
         if !small.ok()? {
             return None;
@@ -552,7 +560,7 @@ impl<'py> Walker<'_, 'py> {
         let binary = Py::new(py, PlanWriter::buffered(false)).ok()?;
         self.serialize_plan("serialize_binary", binary.bind(py))
             .ok()?;
-        if !binary.borrow(py).binary_fits_budget() {
+        if !binary.borrow(py).binary_fits_budget(4) {
             return None;
         }
         let writer = Py::new(py, PlanWriter::buffered(false)).ok()?;

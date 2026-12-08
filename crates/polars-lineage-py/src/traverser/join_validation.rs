@@ -209,13 +209,16 @@ impl Walker<'_, '_> {
         if !has_ipc {
             return Ok(true);
         }
+        if !self.folded_plan_ir_fits(byte_budget, 4)? {
+            return Ok(false);
+        }
         // IPC's visitor hides scan options. An unused hive override can be large
         // even when absent from the output schema. Footer dictionaries add no
         // bytes to the serialized plan. Serializing the DSL runs no callbacks.
         let py = self.nt.py();
         let writer = Py::new(py, PlanWriter::buffered(ipc_recovery))?;
         let result = self.serialize_plan("serialize_binary", writer.bind(py));
-        Ok(result.is_ok() && writer.borrow(py).binary_fits_budget())
+        Ok(result.is_ok() && writer.borrow(py).binary_fits_budget(4))
     }
 
     fn charge_exprs(
@@ -320,12 +323,20 @@ pub(super) fn charge_dictionaries<'py>(
     dtypes: impl IntoIterator<Item = Object<'py>>,
     bytes: &mut usize,
     budget: usize,
-    include_categorical: bool,
+    full_schema: bool,
 ) -> PyResult<bool> {
     let mut dtypes: Vec<_> = dtypes.into_iter().collect();
     while let Some(dtype) = dtypes.pop() {
-        if include_categorical && !dtype.hasattr("base_type")? {
-            continue;
+        if full_schema {
+            if !dtype.hasattr("base_type")? {
+                continue;
+            }
+            // Account for the dtype tag and container metadata even when
+            // there are no values, as with nested fields of an empty frame.
+            *bytes = bytes.saturating_add(16);
+            if *bytes > budget {
+                return Ok(false);
+            }
         }
         match string(&dtype.call_method0("base_type")?)?.as_str() {
             "Enum" => {
@@ -335,7 +346,7 @@ pub(super) fn charge_dictionaries<'py>(
                 // Polars writes the labels at each dtype occurrence.
                 *bytes = bytes.saturating_add(size);
             }
-            "Categorical" if include_categorical => {
+            "Categorical" if full_schema => {
                 for label in dtype.getattr("categories")?.try_iter()? {
                     let label = label?;
                     let size = if label.is_none() {
@@ -352,7 +363,15 @@ pub(super) fn charge_dictionaries<'py>(
             "List" | "Array" => dtypes.push(dtype.getattr("inner")?),
             "Struct" => {
                 for field in dtype.getattr("fields")?.try_iter()? {
-                    dtypes.push(field?.getattr("dtype")?);
+                    let field = field?;
+                    if full_schema {
+                        let name = field.getattr("name")?.cast_into::<PyString>()?;
+                        *bytes = bytes.saturating_add(name.to_str()?.len().saturating_mul(6));
+                        if *bytes > budget {
+                            return Ok(false);
+                        }
+                    }
+                    dtypes.push(field.getattr("dtype")?);
                 }
             }
             "Map" => dtypes.extend([dtype.getattr("key")?, dtype.getattr("value")?]),
@@ -382,13 +401,7 @@ pub(super) fn charge_frame_payload(
     };
     *bytes = bytes.saturating_add(size.max(floor));
     Ok(*bytes <= budget
-        && (!charge_row_slots
-            || height == 0
-            || charge_nested_columns(
-                frame.call_method0("get_columns")?.extract()?,
-                bytes,
-                budget,
-            )?))
+        && charge_nested_columns(frame.call_method0("get_columns")?.extract()?, bytes, budget)?)
 }
 
 pub(super) fn charge_literal(
@@ -399,9 +412,9 @@ pub(super) fn charge_literal(
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
         let size = if let Ok(value) = value.cast::<PyString>() {
-            value.to_str()?.len()
+            value.to_str()?.len().saturating_mul(6)
         } else if let Ok(value) = value.cast::<PyBytes>() {
-            value.as_bytes().len()
+            value.as_bytes().len().saturating_mul(4)
         } else if let value_kind @ ("PySeries" | "Series") = kind(&value)?.as_str() {
             let column = if value_kind == "PySeries" {
                 value
@@ -424,7 +437,7 @@ pub(super) fn charge_literal(
         } else if let Ok(fields) = value.cast::<PyDict>() {
             let size = fields.len().saturating_mul(16);
             if bytes.saturating_add(size) <= budget {
-                pending.extend(fields.iter().map(|(_, value)| value));
+                pending.extend(fields.iter().flat_map(|(key, value)| [key, value]));
             }
             size
         } else {
@@ -449,13 +462,20 @@ fn charge_nested_columns(
     let polars = first.py().import("polars")?;
     while let Some(column) = columns.pop() {
         let height: usize = column.call_method0("len")?.extract()?;
-        if height == 0 {
-            continue;
-        }
         let dtype = column.call_method0("dtype")?;
         let base = string(&dtype.call_method0("base_type")?)?;
+        if height == 0 {
+            if !is_plain_dtype(&base)
+                && !matches!(
+                    base.as_str(),
+                    "List" | "Array" | "Struct" | "Map" | "Categorical"
+                )
+            {
+                return Ok(false);
+            }
+            continue;
+        }
         let count = match base.as_str() {
-            "Object" | "Unknown" => return Ok(false),
             "Categorical" => {
                 // The schema names the registry. Only categories used by the
                 // frame contribute dictionary strings to the IPC payload.
@@ -485,6 +505,16 @@ fn charge_nested_columns(
                 continue;
             }
             "Array" => height.saturating_mul(dtype.getattr("size")?.extract()?),
+            "Map" => {
+                // Polars stores a map as a list of key/value structs. Its
+                // physical view exposes the Arrow offsets to the list check.
+                let entries = polars
+                    .getattr("Series")?
+                    .call_method1("_from_pyseries", (&column,))?
+                    .call_method0("to_physical")?;
+                columns.push(entries.getattr("_s")?);
+                continue;
+            }
             "List" => {
                 // list.len reads the Arrow offsets without visiting the child values.
                 polars
@@ -496,7 +526,8 @@ fn charge_nested_columns(
                     .call_method0("sum")?
                     .extract()?
             }
-            _ => continue,
+            base if is_plain_dtype(base) => continue,
+            _ => return Ok(false),
         };
         *bytes = bytes.saturating_add(count.saturating_mul(16));
         if *bytes > budget {
@@ -507,8 +538,7 @@ fn charge_nested_columns(
         }
         let inner = string(&dtype.getattr("inner")?.call_method0("base_type")?)?;
         match inner.as_str() {
-            "Object" | "Unknown" => return Ok(false),
-            "List" | "Array" | "Struct" | "Categorical" => {
+            "List" | "Array" | "Struct" | "Map" | "Categorical" => {
                 // Nested scalars come back as Series backed by slices of the child arrays.
                 for index in (0..height).rev() {
                     let child = column.call_method1("get_index", (index,))?;
@@ -517,8 +547,38 @@ fn charge_nested_columns(
                     }
                 }
             }
-            _ => {}
+            inner if is_plain_dtype(inner) => {}
+            _ => return Ok(false),
         }
     }
     Ok(true)
+}
+
+fn is_plain_dtype(base: &str) -> bool {
+    matches!(
+        base,
+        "Null"
+            | "Boolean"
+            | "Int8"
+            | "Int16"
+            | "Int32"
+            | "Int64"
+            | "Int128"
+            | "UInt8"
+            | "UInt16"
+            | "UInt32"
+            | "UInt64"
+            | "UInt128"
+            | "Float16"
+            | "Float32"
+            | "Float64"
+            | "String"
+            | "Binary"
+            | "Date"
+            | "Datetime"
+            | "Time"
+            | "Duration"
+            | "Decimal"
+            | "Enum"
+    )
 }

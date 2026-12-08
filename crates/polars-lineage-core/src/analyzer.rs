@@ -2382,6 +2382,7 @@ impl Analyzer<'_> {
                 column.outer_nulls = Some(Rc::new(mask));
                 column.positional_shift_nulls = false;
                 column.has_positional_null_mask = true;
+                column.null_mask_order = None;
             }
         }
         value.rows.activate(predicate_rows, &value.columns);

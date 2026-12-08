@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use pyo3::prelude::*;
+use pyo3::{prelude::*, types::PyString};
 
 use super::{
     attr,
@@ -20,7 +20,12 @@ impl Walker<'_, '_> {
         writer: &Bound<'_, PlanWriter>,
         budget: usize,
     ) -> PyResult<bool> {
-        if !self.folded_plan_ir_fits(budget)? {
+        let frame_scale = if writer.borrow().skips_frame_payloads() {
+            1
+        } else {
+            4
+        };
+        if !self.folded_plan_ir_fits(budget, frame_scale)? {
             return Ok(false);
         }
         // Folded slices hide their inputs from the visitor. The binary DSL
@@ -32,14 +37,14 @@ impl Walker<'_, '_> {
         if self
             .serialize_plan("serialize_binary", binary.bind(py))
             .is_err()
-            || !binary.borrow(py).binary_fits_budget()
+            || !binary.borrow(py).binary_fits_budget(frame_scale)
         {
             return Ok(false);
         }
         Ok(self.serialize_plan("serialize_json", writer).is_ok())
     }
 
-    fn folded_plan_ir_fits(&self, budget: usize) -> PyResult<bool> {
+    pub(super) fn folded_plan_ir_fits(&self, budget: usize, frame_scale: usize) -> PyResult<bool> {
         // Conversion allocates the input before replacing a zero slice with
         // an empty scan. Include disconnected arena entries in the budget.
         const MAX_NODES: usize = 100_000;
@@ -64,17 +69,32 @@ impl Walker<'_, '_> {
                 match kind(&node)?.as_str() {
                     "DataFrameScan" => {
                         let frame = node.getattr("df")?;
-                        let width: usize = frame.call_method0("width")?.extract()?;
+                        let names = frame.call_method0("columns")?;
                         frame_bytes = frame_bytes
-                            .saturating_add(width.saturating_add(1).saturating_mul(4096));
+                            .saturating_add(names.len()?.saturating_add(1).saturating_mul(4096));
+                        for name in names.try_iter()? {
+                            let name = name?.cast_into::<PyString>()?;
+                            frame_bytes =
+                                frame_bytes.saturating_add(name.to_str()?.len().saturating_mul(6));
+                        }
+                        if frame_bytes > budget {
+                            return Ok(false);
+                        }
                         // The binary estimate can size reachable frames. Charge the
-                        // hidden rows before Polars serializes their folded inputs.
+                        // hidden rows before Polars serializes their folded inputs,
+                        // and budget four JSON bytes per byte of the IPC payload.
+                        let mut payload = 0;
                         if !charge_frame_payload(
                             &frame,
-                            &mut frame_bytes,
-                            budget,
+                            &mut payload,
+                            budget.saturating_sub(frame_bytes) / frame_scale,
                             !reachable.contains(&id),
-                        )? || !charge_dictionaries(
+                        )? {
+                            return Ok(false);
+                        }
+                        frame_bytes =
+                            frame_bytes.saturating_add(payload.saturating_mul(frame_scale));
+                        if !charge_dictionaries(
                             frame.call_method0("dtypes")?.extract::<Vec<_>>()?,
                             &mut frame_bytes,
                             budget,
