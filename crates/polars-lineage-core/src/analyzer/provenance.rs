@@ -83,7 +83,7 @@ pub(super) struct StructEndpoint {
 
 #[derive(Clone, Default)]
 pub(super) struct Provenance {
-    paths: BTreeMap<Path, BTreeSet<Transformation>>,
+    paths: BTreeMap<Path, Vec<Transformation>>,
     pub inferred: bool,
     // A single-file path is constant until a union combines it with another value.
     file_origin: FileOrigin,
@@ -176,7 +176,7 @@ impl Provenance {
                     kind: step.r#type,
                     masking: step.masking,
                 };
-                (path, BTreeSet::from([step.clone()]))
+                (path, vec![step.clone()])
             })
             .collect();
         Self {
@@ -490,7 +490,7 @@ impl Provenance {
             .map(|(path, steps)| InputFieldDep {
                 dataset: path.source.dataset.clone(),
                 field: path.source.field.clone(),
-                transformations: steps.iter().cloned().collect(),
+                transformations: steps.clone(),
             })
             .collect();
         normalize(&mut deps);
@@ -519,7 +519,7 @@ impl Provenance {
             !values
                 .paths
                 .get(path)
-                .is_some_and(|existing| steps.is_subset(existing))
+                .is_some_and(|existing| steps.iter().all(|step| existing.contains(step)))
         });
         self
     }
@@ -581,7 +581,7 @@ impl Provenance {
             Self::merge_nullability(&mut result.zero_padding, part.zero_padding);
             Self::merge_nullability(&mut result.exposed_nullability, part.exposed_nullability);
             for (path, steps) in part.paths {
-                result.paths.entry(path).or_default().extend(steps);
+                append_steps(result.paths.entry(path).or_default(), steps);
             }
             result.inferred |= part.inferred;
         }
@@ -590,11 +590,10 @@ impl Provenance {
             for field in members.values() {
                 result.inferred |= field.inferred;
                 for (path, steps) in &field.paths {
-                    result
-                        .paths
-                        .entry(path.clone())
-                        .or_default()
-                        .extend(steps.iter().cloned());
+                    append_steps(
+                        result.paths.entry(path.clone()).or_default(),
+                        steps.iter().cloned(),
+                    );
                 }
             }
         }
@@ -1338,7 +1337,7 @@ impl Provenance {
             self.paths.remove(unmasked);
         }
         for (path, (_, steps)) in replacements {
-            self.paths.entry(path).or_default().extend(steps);
+            append_steps(self.paths.entry(path).or_default(), steps);
         }
         self
     }
@@ -1370,13 +1369,28 @@ impl Provenance {
     }
 
     // Projecting an existing field or element preserves its own nested element map.
-    pub fn project_value(mut self, description: &str) -> Self {
-        let slots = self.list_elements.take();
-        let element = self.element.take();
-        self.map_members(|field| field.project_value(description));
+    pub fn project_value(self, description: &str) -> Self {
+        self.project_with_subtype(TransformationSubtype::Transformation, description)
+    }
+
+    pub fn project_with_subtype(
+        mut self,
+        subtype: TransformationSubtype,
+        description: &str,
+    ) -> Self {
+        let project = |field: Self| field.project_with_subtype(subtype.clone(), description);
+        let slots = self
+            .list_elements
+            .take()
+            .map(|slots| Rc::new(slots.iter().cloned().map(&project).collect()));
+        let element = self
+            .element
+            .take()
+            .map(|e| Rc::new(project(e.as_ref().clone())));
+        self.map_members(project);
         let members = self.members.take();
         let opaque = self.opaque_members.take();
-        let mut value = self.transform_struct(description);
+        let mut value = self.transform_values(subtype, description);
         value.members = members;
         value.opaque_members = opaque;
         value.list_elements = slots;
@@ -1603,33 +1617,39 @@ impl Provenance {
                 });
                 path.kind = kind;
                 path.masking |= masking;
-                steps.insert(Transformation {
+                steps.push(Transformation {
                     r#type: kind,
                     subtype: subtype.clone(),
                     description: description.into(),
                     masking: path.masking,
                 });
             }
-            self.paths.entry(path).or_default().extend(steps);
+            append_steps(self.paths.entry(path).or_default(), steps);
         }
         self
     }
 }
 
+fn append_steps(
+    history: &mut Vec<Transformation>,
+    steps: impl IntoIterator<Item = Transformation>,
+) {
+    for step in steps {
+        if !history.contains(&step) {
+            history.push(step);
+        }
+    }
+}
+
 /// Combine occurrences of the same source field, retaining its distinct roles.
 pub(super) fn normalize(deps: &mut Vec<InputFieldDep>) {
-    deps.sort_unstable_by(|a, b| (&a.dataset, &a.field).cmp(&(&b.dataset, &b.field)));
+    deps.sort_by(|a, b| (&a.dataset, &a.field).cmp(&(&b.dataset, &b.field)));
     deps.dedup_by(|next, first| {
         if next.dataset == first.dataset && next.field == first.field {
-            first.transformations.append(&mut next.transformations);
+            append_steps(&mut first.transformations, next.transformations.drain(..));
             true
         } else {
             false
         }
     });
-    for dep in deps {
-        let transforms = &mut dep.transformations;
-        transforms.sort_unstable();
-        transforms.dedup();
-    }
 }

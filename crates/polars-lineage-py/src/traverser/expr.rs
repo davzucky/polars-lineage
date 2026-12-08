@@ -1215,24 +1215,40 @@ fn explained_operands<'a>(
 ) -> Option<Vec<Operand<'a>>> {
     // Raw names can spell multiple valid expression tokens in the plan display.
     // In this case even the set of referenced columns is ambiguous.
-    if markers.contains(&".list.eval(") && scope.iter().any(|field| field.name.contains('"')) {
+    if markers.contains(&".list.eval(") && scope.iter().any(|field| field.name.contains("\")")) {
         return None;
     }
-    let mut expressions = plan.to_owned();
-    // Polars displays column names verbatim, including quotes and newlines.
-    // Escape them before scanning the surrounding expression.
-    for (wrapper, name) in scope
+    // Column and alias names appear verbatim in the display. Match original
+    // tokens only: a JSON-escaped newline may itself spell another column.
+    let tokens: Vec<_> = scope
         .iter()
         .map(|field| ("col", field.name.as_str()))
         .chain(std::iter::once((".alias", output_name)))
-    {
-        let quoted_name = serde_json::Value::String(name.into()).to_string();
-        let raw = format!("{wrapper}(\"{name}\")");
-        let escaped = format!("{wrapper}({quoted_name})");
-        if raw != escaped {
-            expressions = expressions.replace(&raw, &escaped);
+        .filter_map(|(wrapper, name)| {
+            let quoted = serde_json::Value::String(name.into()).to_string();
+            let raw = format!("{wrapper}(\"{name}\")");
+            let escaped = format!("{wrapper}({quoted})");
+            (raw != escaped).then_some((raw, escaped))
+        })
+        .collect();
+    let mut expressions = String::with_capacity(plan.len());
+    let mut rest = plan;
+    while let Some(pos) = rest.find(['c', '.']) {
+        expressions.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        if let Some((raw, escaped)) = tokens
+            .iter()
+            .filter(|(raw, _)| rest.starts_with(raw))
+            .max_by_key(|(raw, _)| raw.len())
+        {
+            expressions.push_str(escaped);
+            rest = &rest[raw.len()..];
+        } else {
+            expressions.push_str(&rest[..1]);
+            rest = &rest[1..];
         }
     }
+    expressions.push_str(rest);
 
     let mut recovered: Option<Vec<Operand<'a>>> = None;
     let lines = expression_lines(&expressions, source_tags);
@@ -1516,14 +1532,12 @@ fn recover_fixed_list_eval(
             });
             nodes.len() - 1
         }
-        "element().first()" | "element().last()" if agg => {
+        "element().first()" | "element().last()" | "element().min()" | "element().max()"
+        | "element().sum()" | "element().mean()"
+            if agg =>
+        {
             nodes.push(ExprNode::Agg {
-                name: if body == "element().first()" {
-                    "first"
-                } else {
-                    "last"
-                }
-                .into(),
+                name: body.strip_prefix("element().")?.strip_suffix("()")?.into(),
                 args: vec![element],
             });
             nodes.len() - 1

@@ -139,10 +139,9 @@ fn input_fields(fields: &[InputFieldDep]) -> Vec<Value> {
     fields
         .into_iter()
         .map(|dep| {
-            let mut steps: Vec<_> = dep.transformations.iter().collect();
-            steps.sort();
+            let steps = &dep.transformations;
             let transformations: Vec<_> = steps
-                .into_iter()
+                .iter()
                 .map(|step| {
                     let mut value = json!({
                         "type": step.r#type,

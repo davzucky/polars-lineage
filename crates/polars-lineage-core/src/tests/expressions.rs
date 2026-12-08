@@ -185,9 +185,9 @@ fn masking_is_inherited_after_an_earlier_unmasked_transformation() {
             .map(|step| (step.description.as_str(), step.masking))
             .collect::<Vec<_>>(),
         [
-            ("cast to String", true),
             ("cast to UInt64", false),
-            ("hash", true)
+            ("hash", true),
+            ("cast to String", true)
         ]
     );
 }
@@ -6199,4 +6199,33 @@ fn fixed_height_window_count_still_reads_partition_keys() {
     *input = 3;
     graph.exprs.insert(5, window(4, 11));
     assert_output_fields(&graph, &["*"]);
+}
+
+#[test]
+fn reversing_then_selecting_preserves_the_order_of_operations() {
+    let result = expressions([
+        col("a"),
+        col("b"),
+        ExprNode::ConcatList {
+            args: vec![0, 1],
+            length_args: vec![],
+        },
+        function("ListFunction.Reverse", vec![2], FunctionHeight::Elementwise),
+        ExprNode::Literal {
+            value: "0".into(),
+            dtype: "Int64".into(),
+            is_series: false,
+            known_len: None,
+            non_null: Some(true),
+        },
+        function("ListFunction.Get", vec![3, 4], FunctionHeight::Elementwise),
+    ]);
+    let sources = deps(&result, "out");
+    assert_eq!(refs(sources), [("dataframe_0", "b")]);
+    let history: Vec<_> = sources[0]
+        .transformations
+        .iter()
+        .map(|t| t.description.as_str())
+        .collect();
+    assert!(history.ends_with(&["ListFunction.Reverse", "ListFunction.Get"]));
 }

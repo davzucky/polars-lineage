@@ -890,8 +890,8 @@ fn cast_preserves_each_masking_state_after_a_union() {
             .collect::<Vec<_>>(),
         [
             (Direct, &Some(Transformation), "cast to String", false),
-            (Direct, &Some(Transformation), "cast to String", true),
             (Direct, &Some(Transformation), "hash", true),
+            (Direct, &Some(Transformation), "cast to String", true),
         ]
     );
 }

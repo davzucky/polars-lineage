@@ -911,7 +911,10 @@ impl<'a> Expressions<'a> {
                 return Ok(Some(
                     receiver
                         .selected_element(i, &Provenance::default(), true)
-                        .project_value(name),
+                        .project_with_subtype(
+                            crate::model::TransformationSubtype::Aggregation,
+                            name,
+                        ),
                 ));
             }
             ExprNode::Function { name, args, .. }
@@ -4163,23 +4166,112 @@ impl<'a> Expressions<'a> {
     }
 
     fn identical_slot(&self, a: ExprId, b: ExprId) -> bool {
-        // Canonical sort keys also recognize order-equivalent transforms. Only
-        // use them as value identities on these deterministic scalar expressions.
-        let leaf = |id| {
-            matches!(
-                self.unaliased(id),
-                Ok(ExprNode::Column(_)
-                    | ExprNode::Literal {
-                        is_series: false,
+        let mut pending = vec![(a, b)];
+        let mut visited = BTreeSet::new();
+        while let Some((a, b)) = pending.pop() {
+            if !visited.insert((a, b)) {
+                continue;
+            }
+            match (self.unaliased(a), self.unaliased(b)) {
+                (Ok(ExprNode::Column(a)), Ok(ExprNode::Column(b))) if a == b => {}
+                (
+                    Ok(
+                        a @ ExprNode::Literal {
+                            is_series: false,
+                            dtype,
+                            ..
+                        },
+                    ),
+                    Ok(b),
+                ) if a == b
+                    && !dtype.is_empty()
+                    && !is_list_dtype(dtype)
+                    && !dtype.starts_with("Struct") => {}
+                (
+                    Ok(ExprNode::Cast {
+                        expr: a,
+                        dtype: ad,
+                        options: ao,
                         ..
-                    })
-            )
+                    }),
+                    Ok(ExprNode::Cast {
+                        expr: b,
+                        dtype: bd,
+                        options: bo,
+                        ..
+                    }),
+                ) if ad == bd && ao == bo => pending.push((*a, *b)),
+                (
+                    Ok(ExprNode::BinaryExpr {
+                        left: a,
+                        right: b,
+                        op,
+                    }),
+                    Ok(ExprNode::BinaryExpr {
+                        left: c,
+                        right: d,
+                        op: other,
+                    }),
+                ) if op == other => pending.extend([(*a, *c), (*b, *d)]),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn restore_common_slots(
+        &self,
+        value: &mut Provenance,
+        arms: &[ExprId],
+    ) -> Result<(), LineageError> {
+        let (Some(slots), Some((&first, rest))) = (&mut value.list_elements, arms.split_first())
+        else {
+            return Ok(());
         };
-        let scalar = |id| {
-            leaf(id)
-                || matches!(self.unaliased(id), Ok(ExprNode::BinaryExpr {left,right,..}) if leaf(*left) && leaf(*right))
+        let Some(a) = self.scalar_concat_args(first)? else {
+            return Ok(());
         };
-        scalar(a) && scalar(b) && self.same_canonical_key(a, b)
+        let mut shared = vec![true; a.len()];
+        for &id in rest {
+            let Some(b) = self.scalar_concat_args(id)? else {
+                return Ok(());
+            };
+            // Siblings affect the concat supertype; their values may differ.
+            if b.len() != a.len() || !a.iter().zip(b).all(|(&a, &b)| self.same_slot_dtype(a, b)) {
+                return Ok(());
+            }
+            for ((shared, &a), &b) in shared.iter_mut().zip(a).zip(b) {
+                *shared &= self.identical_slot(a, b);
+            }
+        }
+        let source = self.get(first);
+        for (i, shared) in shared.into_iter().enumerate() {
+            if shared {
+                Rc::make_mut(slots)[i] =
+                    source.selected_element(Some(i), &Provenance::default(), true);
+            }
+        }
+        Ok(())
+    }
+
+    fn same_slot_dtype(&self, a: ExprId, b: ExprId) -> bool {
+        self.identical_slot(a, b)
+            || self
+                .integer_dtype(a)
+                .zip(self.integer_dtype(b))
+                .is_some_and(|(a, b)| !a.is_empty() && a == b)
+    }
+
+    // A masked non-null value is selected only on rows where its mask passes.
+    fn present_fallback(&self, id: ExprId) -> Result<ExprId, LineageError> {
+        if let ExprNode::Ternary { truthy, falsy, .. } = self.unaliased(id)? {
+            for (arm, other) in [(*truthy, *falsy), (*falsy, *truthy)] {
+                if self.is_null_literal(other) && self.get(arm).outer_non_null {
+                    return Ok(arm);
+                }
+            }
+        }
+        Ok(id)
     }
 
     fn singleton_concat_input(
@@ -5281,10 +5373,21 @@ impl<'a> Expressions<'a> {
                             .project_value(name)
                     }
                 }
-                ("ListFunction.Gather", [list, indices]) if self.get(*list).element.is_some() => {
+                ("ListFunction.Gather", [list, indices])
+                    if self.get(*list).element.is_some()
+                        || self.get(*indices).list_elements.is_some() =>
+                {
                     // Gather returns a list with the shape of the indices. An invalid
                     // index nullifies its element, while a null input list nullifies the result.
-                    let container = self.get(*list);
+                    let mut container = self.get(*list);
+                    if container.element.is_none() {
+                        let mut element = container.clone().into_list_value();
+                        element.outer_non_null = false;
+                        element.outer_nulls = None;
+                        container.element = Some(Rc::new(element));
+                    }
+                    let empty = container.fixed_list_len == Some(0)
+                        && options.as_deref() == Some("null_on_oob");
                     let select = |position: Option<i128>, index: &Provenance| {
                         if let Some((k, width)) = position.zip(container.fixed_list_len) {
                             if let Some(i) = collection_slot(k, width) {
@@ -5316,7 +5419,7 @@ impl<'a> Expressions<'a> {
                                         &Provenance::default(),
                                         true,
                                     );
-                                    if index.outer_all_null {
+                                    if empty || index.outer_all_null {
                                         Provenance::all_null()
                                     } else {
                                         let position = index
@@ -5338,10 +5441,11 @@ impl<'a> Expressions<'a> {
                     let element = match slots.as_deref() {
                         Some([only]) => only.clone(),
                         Some(items) => Provenance::merge_choices(items.iter().cloned()),
-                        None if indices
-                            .element
-                            .as_ref()
-                            .is_some_and(|item| item.outer_all_null) =>
+                        None if empty
+                            || indices
+                                .element
+                                .as_ref()
+                                .is_some_and(|item| item.outer_all_null) =>
                         {
                             Provenance::all_null()
                         }
@@ -5352,10 +5456,7 @@ impl<'a> Expressions<'a> {
                         indices.outer_null_sources(),
                     ]);
                     let length = indices.list_length().with_control(&nulls);
-                    let mut result = element
-                        .output_value()
-                        .transform_struct(name)
-                        .with_list_length(Some(length));
+                    let mut result = element.output_value().with_list_length(Some(length));
                     result.with_value_control(nulls.clone());
                     result.outer_all_null = false;
                     result.element = Some(Rc::new(element));
@@ -5363,10 +5464,16 @@ impl<'a> Expressions<'a> {
                     result.outer_nulls = Some(Rc::new(nulls));
                     result.fixed_list_len = slots.as_ref().map(Vec::len).or(indices.fixed_list_len);
                     result.list_elements = slots.map(Rc::new);
-                    result
+                    result.project_value(name)
                 }
                 ("repeat_by", [item, count]) => {
-                    let element = self.get(*item);
+                    let count_value = self.present_fallback(*count)?;
+                    let empty = self.integer_literal(count_value)? == Some(0);
+                    let element = if empty {
+                        Provenance::all_null()
+                    } else {
+                        self.get(*item)
+                    };
                     let size = self.get(*count);
                     if size.outer_all_null {
                         Provenance::all_null()
@@ -5380,7 +5487,7 @@ impl<'a> Expressions<'a> {
                         list.outer_non_null = size.outer_non_null;
                         list.outer_nulls = Some(Rc::new(size.outer_null_sources()));
                         list.fixed_list_len = self
-                            .integer_literal(*count)?
+                            .integer_literal(count_value)?
                             .and_then(|n| usize::try_from(n).ok());
                         list.element = Some(Rc::new(element));
                         list
@@ -5456,30 +5563,42 @@ impl<'a> Expressions<'a> {
                 }
                 ("coalesce" | "fill_null", _) => {
                     let args = self.reachable_fallbacks(args, self.nonempty_group);
-                    let mut value = Provenance::merge_choices(
-                        args.iter().map(|&arg| self.get(arg).observe_nulls()),
-                    )
-                    .project_value(name);
-                    value.set_outer_non_null(args.iter().any(|&arg| self.get(arg).outer_non_null));
-                    if value.fixed_list_len.is_some() && value.outer_non_null {
-                        value.list_length = Some(Rc::default());
+                    let mut choices = Vec::new();
+                    for (i, &arg) in args.iter().enumerate() {
+                        let operand = self.get(arg);
+                        let present = if i + 1 < args.len()
+                            && (operand.members.is_some() || operand.element.is_some())
+                        {
+                            self.present_fallback(arg)?
+                        } else {
+                            arg
+                        };
+                        choices.push(present);
                     }
+                    let mut value = Provenance::merge_choices(
+                        choices.iter().map(|&arg| self.get(arg).observe_nulls()),
+                    );
                     if let Some((_, earlier)) = args.split_last() {
                         let control = Provenance::merge(
                             earlier
                                 .iter()
                                 .map(|&arg| self.get(arg).outer_null_sources()),
                         );
-                        if let Some(element) = &mut value.element {
-                            *element = Rc::new(element.as_ref().clone().with_control(&control));
-                        }
-                        if let Some(slots) = &mut value.list_elements {
-                            for slot in Rc::make_mut(slots) {
-                                *slot = std::mem::take(slot).with_control(&control);
-                            }
+                        if value.members.is_some()
+                            || value.element.is_some()
+                            || value.list_length.is_some()
+                        {
+                            value = value.with_control(&control);
+                        } else if choices != args {
+                            value.with_value_control(control);
                         }
                     }
-                    value
+                    value.set_outer_non_null(args.iter().any(|&arg| self.get(arg).outer_non_null));
+                    if value.fixed_list_len.is_some() && value.outer_non_null {
+                        value.list_length = Some(Rc::default());
+                        self.restore_common_slots(&mut value, &choices)?;
+                    }
+                    value.project_value(name)
                 }
                 ("ListFunction.Concat", _) => {
                     Provenance::merge_choices(args.iter().map(|&arg| self.get(arg)))
@@ -6319,34 +6438,7 @@ impl<'a> Expressions<'a> {
                     && left.fixed_list_len == right.fixed_list_len
                 {
                     value.list_length = Some(Rc::default());
-                    if let (Some(a), Some(b), Some(slots)) = (
-                        self.scalar_concat_args(*truthy)?,
-                        self.scalar_concat_args(*falsy)?,
-                        &mut value.list_elements,
-                    ) {
-                        // Equal input types at every position imply equal concat coercions.
-                        let pairs = a.iter().copied().zip(b.iter().copied());
-                        if pairs.clone().all(|(a, b)| {
-                            self.identical_slot(a, b)
-                                || (matches!(
-                                    (self.unaliased(a), self.unaliased(b)),
-                                    (Ok(ExprNode::Column(_)), Ok(ExprNode::Column(_)))
-                                ) && self
-                                    .integer_dtype(a)
-                                    .zip(self.integer_dtype(b))
-                                    .is_some_and(|(a, b)| a == b))
-                        }) {
-                            for (i, (a, b)) in pairs.enumerate() {
-                                if self.identical_slot(a, b) {
-                                    Rc::make_mut(slots)[i] = left.selected_element(
-                                        Some(i),
-                                        &Provenance::default(),
-                                        true,
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    self.restore_common_slots(&mut value, &[*truthy, *falsy])?;
                 }
                 if shared_mask {
                     value.padding_base_non_null = true;

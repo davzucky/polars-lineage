@@ -60,14 +60,22 @@ pub(super) fn map_columns(
         } => {
             for name in exploded {
                 let container = lookup(name)?;
-                let mut value =
-                    if container.fixed_list_len == Some(1) && container.element.is_some() {
-                        container
-                            .selected_element(Some(0), &Provenance::default(), true)
-                            .project_value("explode")
+                let mut value = if let Some(slots) = container
+                    .list_elements
+                    .as_ref()
+                    .filter(|slots| !slots.is_empty())
+                {
+                    let mut elements = (0..slots.len())
+                        .map(|i| container.selected_element(Some(i), &Provenance::default(), true));
+                    if slots.len() == 1 {
+                        elements.next().unwrap()
                     } else {
-                        container.explode()
-                    };
+                        Provenance::merge_choices(elements)
+                    }
+                    .project_value("explode")
+                } else {
+                    container.explode()
+                };
                 value.is_frame_constant_scalar = false;
                 output.insert(name.clone(), value);
             }

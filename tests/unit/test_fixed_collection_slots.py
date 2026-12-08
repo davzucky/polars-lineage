@@ -136,3 +136,140 @@ def test_out_of_bounds_array_projection_uses_fallback(validate_event: Any) -> No
     check(
         frame.select(out=expr), [[None]], set(), validate_event, confidence="inferred", absent=set()
     )
+
+
+@pytest.mark.parametrize("escape", ["\n", "\r", "\t", "\\", "'", '"', "雪"])
+def test_list_eval_recovers_raw_column_name(escape: str, validate_event: Any) -> None:
+    import json
+
+    name = f"a{escape}b"
+    other = json.dumps(name, ensure_ascii=True)[1:-1]
+    frame = source(**({name: [1], "v": [5]} | ({other: [7]} if other != name else {})))
+    expr = pl.concat_list(name, "v").list.eval(pl.element()).list.first()
+    check(frame.select(out=expr), [1], {f"A.{name}"}, validate_event)
+
+
+@pytest.mark.parametrize("op", ["fill", "coalesce"])
+def test_masked_fallback_members_and_slots(op: str, validate_event: Any) -> None:
+    frame = source(p=[True, False], q=[False, True], v=[5, None], w=[6, 8])
+
+    def fallback(a: pl.Expr, b: pl.Expr) -> pl.Expr:
+        mask = pl.when("p").then(a)
+        return mask.fill_null(b) if op == "fill" else pl.coalesce(mask, b)
+
+    for a, b, vals, refs, nulls in [
+        (pl.lit(None, dtype=pl.Int64), pl.col("v"), [None, None], {"A.p", "A.v"}, {"A.p", "A.v"}),
+        (pl.lit(1), pl.lit(2), [1, 2], {"A.p"}, set()),
+    ]:
+        member = fallback(pl.struct(a=pl.struct(b=a)), pl.struct(a=pl.struct(b=b)))
+        expr = member.struct.field("a").struct.field("b")
+        check(frame.select(out=expr), vals, refs, validate_event)
+        check(frame.select(out=expr.is_null()), [v is None for v in vals], nulls, validate_event)
+    for cat, ns in [(pl.concat_arr, "arr"), (pl.concat_list, "list")]:
+        a = cat("v", "v")
+        b = cat("v", "w")
+        for alt, refs in [(b, {"A.v"}), (pl.when("q").then(b), {"A.p", "A.q", "A.v"})]:
+            expr = getattr(fallback(a, alt), ns).first()
+            check(frame.select(out=expr), [5, None], refs, validate_event)
+
+
+def test_variable_and_empty_gather(validate_event: Any) -> None:
+    frame = source(ys=[[7], None, []], i=[0, 1, None])
+    for k, vals, refs in [(0, [7, None, None], {"A.ys"}), (None, [None] * 3, set())]:
+        ix = pl.concat_list(pl.lit(k, dtype=pl.Int64), "i")
+        gathered = pl.col("ys").list.gather(ix, null_on_oob=True)
+        check(frame.select(out=gathered.list.first()), vals, refs, validate_event)
+        check(frame.select(out=gathered.list.len()), [2, None, 2], {"A.ys"}, validate_event)
+        empty = pl.lit([], dtype=pl.List(pl.Int64)).list.gather(ix, null_on_oob=True)
+        check(frame.select(out=empty.list.last()), [None] * 3, set(), validate_event)
+
+
+def test_explode_fixed_outer_positions(validate_event: Any) -> None:
+    frame = source(u=[1, 2], v=[3, 4], w=[5, 6], p=[True, False])
+    xs = pl.concat_list(pl.when("p").then(pl.concat_arr("u", "v")), pl.concat_arr("v", "w"))
+    query = frame.select(x=xs).explode("x")
+    check(
+        query.select(out=pl.col("x").arr.first()),
+        [1, 3, None, 4],
+        {"A.p", "A.u", "A.v"},
+        validate_event,
+    )
+
+
+def test_fallback_across_three_nested_collections(validate_event: Any) -> None:
+    frame = source(p=[True, False, False], q=[False, True, False], v=[3, 4, 5])
+
+    def member(x: pl.Expr) -> pl.Expr:
+        return pl.struct(a=pl.concat_list(pl.struct(b=x)))
+
+    value = pl.coalesce(
+        pl.when("p").then(member(pl.lit(None, dtype=pl.Int64))),
+        pl.when("q").then(member(pl.lit(1, dtype=pl.Int64))),
+        member(pl.col("v")),
+    )
+    expr = value.struct.field("a").list.first().struct.field("b")
+    refs = {"A.p", "A.q", "A.v"}
+    check(frame.select(out=expr), [None, 1, 5], refs, validate_event)
+    check(frame.select(out=expr.is_null()), [True, False, False], refs, validate_event)
+
+
+@pytest.mark.parametrize("op", ["cond", "fill", "coalesce"])
+def test_collection_slot_equality_includes_casts_and_concat_coercions(
+    op: str, validate_event: Any
+) -> None:
+    frame = source(v=[2**53 + 1] * 2, u=[1, 2], w=[3, 4], p=[True, False], q=[False, True])
+    v = pl.col("v")
+    for a, b, values, refs in [
+        (
+            pl.concat_list(v.cast(pl.Float64), "u"),
+            pl.concat_list(v.cast(pl.Float64), "w"),
+            [float(2**53)] * 2,
+            {"A.v"},
+        ),
+        (
+            pl.concat_list(v, pl.lit(1, dtype=pl.Int64)),
+            pl.concat_list(v, pl.lit(2, dtype=pl.Int64)),
+            [2**53 + 1] * 2,
+            {"A.v"},
+        ),
+        (pl.concat_list(v + 1), pl.concat_list(v + 2), [2**53 + 2, 2**53 + 3], {"A.p", "A.v"}),
+        (
+            pl.concat_list(pl.when("q").then(v)),
+            pl.concat_list(v),
+            [None, 2**53 + 1],
+            {"A.p", "A.q", "A.v"},
+        ),
+        (
+            pl.concat_list(v.cast(pl.Float64).cast(pl.Int64)),
+            pl.concat_list(v),
+            [2**53, 2**53 + 1],
+            {"A.v", "A.p"},
+        ),
+    ]:
+        mask = pl.when("p").then(a)
+        branches = {
+            "cond": mask.otherwise(b),
+            "fill": mask.fill_null(b),
+            "coalesce": pl.coalesce(mask, b),
+        }
+        check(frame.select(out=branches[op].list.first()), values, refs, validate_event)
+
+
+def test_empty_gather_preserves_only_outer_shape(validate_event: Any) -> None:
+    frame = source(p=[True, False, True], q=[True, True, False], i=[[0, 1], [], [7]])
+    empty = pl.lit([], dtype=pl.List(pl.Int64))
+    indices = pl.when("q").then(pl.col("i"))
+    gathered = pl.when("p").then(empty).list.gather(indices, null_on_oob=True)
+    check(
+        frame.select(out=gathered),
+        [[None, None], None, None],
+        {"A.i", "A.p", "A.q"},
+        validate_event,
+    )
+    check(
+        frame.select(out=gathered.list.len()),
+        [2, None, None],
+        {"A.i", "A.p", "A.q"},
+        validate_event,
+    )
+    check(frame.select(out=gathered.list.first()), [None, None, None], set(), validate_event)

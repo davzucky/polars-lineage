@@ -58,7 +58,7 @@ The repository is structured as a Cargo workspace paired with a Maturin-built Py
 ### Design Boundaries
 
 - **`crates/polars-lineage-core` has zero Python dependencies.** Every lineage rule—multi-joins, self-joins, unions, aggregations, windows, pivots, unpivots, masking classification, and OpenLineage formatting—is unit-tested directly with `cargo test` without spinning up a Python interpreter.
-- **Deterministic output everywhere.** Arenas and maps use `BTreeMap` / `BTreeSet` and deduplicated, canonically ordered vectors (sorted by `(dataset, field)` and transformation tuple) while preserving dataset schema field order (`ordinal_position`), so identical plans emit byte-identical JSON, Markdown, and DOT outputs.
+- **Deterministic output everywhere.** Arenas and maps use `BTreeMap` / `BTreeSet` and deduplicated vectors (sorted by `(dataset, field)`, with transformation steps in traversal order) while preserving dataset schema field order (`ordinal_position`), so identical plans emit byte-identical JSON, Markdown, and DOT outputs.
 - **Query execution.** Lineage extraction inspects Polars' logical IR graph and resolved schemas without executing the query. Polars may sample input for schema inference or invoke expression UDFs with dummy data when `return_dtype` is omitted. Supply scan schemas and declare UDF output types to avoid those inference calls.
 
 ---
@@ -247,7 +247,7 @@ When composing transformations across multiple stages in a DAG (from source leaf
 1. **Directness precedence**: Applying an `INDIRECT` hop to an upstream dependency produces an `INDIRECT` step (preserving any upstream `INDIRECT` control dependencies). Applying a `DIRECT` hop only advances paths that already carry a `DIRECT` step; upstream `INDIRECT` control dependencies remain `INDIRECT` and cannot become `DIRECT` downstream.
 2. **Identity replacement & multi-stage preservation**: When a non-identity `DIRECT` step (`TRANSFORMATION` or `AGGREGATION`) is applied over an `IDENTITY` step, `IDENTITY` is replaced by the concrete step. Chained non-identity `DIRECT` steps (for example, `TRANSFORMATION` followed by `AGGREGATION`) retain each distinct transformation entry on the `InputField`.
 3. **Masking monotonicity**: Once a path passes through a masking transformation such as `hash` or `count`, later steps on that path inherit `masking: true`. When masked and unmasked paths converge, each keeps its own masking state.
-4. **Multi-path deduplication**: `normalize` groups dependencies by `(dataset, field)` and deduplicates transformation steps by `(type, subtype, description, masking)` in deterministic sorted order.
+4. **Multi-path deduplication**: `normalize` groups dependencies by `(dataset, field)` and deduplicates transformation steps by `(type, subtype, description, masking)` in traversal order, preserving the order of operations along each individual path.
 
 ---
 

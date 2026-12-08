@@ -1046,3 +1046,83 @@ def test_projected_gather_indices_preserve_constant_slot(event_for):
     assert query.collect()["out"].to_list() == [8, 9]
     field = event_for(query)["outputs"][0]["facets"]["columnLineage"]["fields"]["out"]
     assert {(dep["name"], dep["field"]) for dep in field["inputFields"]} == {("A", "v")}
+
+
+@pytest.mark.parametrize("flags", [pl.QueryOptFlags(), pl.QueryOptFlags.none()])
+def test_collection_projection_history(flags, event_for):
+    frame = source("A", u=[1, 2], v=[3, None], w=[4, 5], p=[True, False])
+    pair = pl.concat_list("u", "v")
+    query = frame.select(
+        first=pair.list.agg(pl.element().first()),
+        last=pair.list.agg(pl.element().last()),
+        reverse=pair.list.reverse().list.first(),
+        gathered=pair.list.gather([1]).list.first(),
+        empty=pl.col("v").repeat_by(0),
+        masked_empty=pl.col("v").repeat_by(pl.when("p").then(0)),
+        null_count_arg=pl.col("v").repeat_by(pl.lit(None, dtype=pl.UInt32)),
+    )
+    assert query.collect(optimizations=flags).to_dict(as_series=False) == {
+        "first": [1, 2],
+        "last": [3, None],
+        "reverse": [3, None],
+        "gathered": [3, None],
+        "empty": [[], []],
+        "masked_empty": [[], None],
+        "null_count_arg": [None, None],
+    }
+    configured = pl.LazyFrame._from_pyldf(query._ldf.with_optimizations(flags._pyoptflags))
+    fields = facet(event_for(configured))["fields"]
+    canonical = json.loads(configured.lineage.to_json())["fields"]
+    for output, refs in {
+        "first": ["u"],
+        "last": ["v"],
+        "reverse": ["v"],
+        "gathered": ["v"],
+        "empty": [],
+        "masked_empty": ["p"],
+        "null_count_arg": [],
+    }.items():
+        inputs = fields[output]["inputFields"]
+        assert [i["field"] for i in inputs] == refs
+        assert canonical[output]["confidence"] == "exact"
+        assert [i["transformations"] for i in inputs] == [
+            i["transformations"] for i in canonical[output]["input_fields"]
+        ]
+        if output in {"first", "last"}:
+            assert inputs[0]["transformations"][-1] == {
+                "description": output,
+                "type": "DIRECT",
+                "subtype": "AGGREGATION",
+                "masking": False,
+            }
+        if output in {"reverse", "gathered"}:
+            operation = "Reverse" if output == "reverse" else "Gather"
+            assert [s["description"] for s in inputs[0]["transformations"]][-2:] == [
+                f"ListFunction.{operation}",
+                "ListFunction.Get",
+            ]
+
+
+@pytest.mark.parametrize("reduction", ["sum", "min", "max", "mean"])
+def test_fixed_list_reductions_classify_every_value_input(reduction, event_for):
+    frame = source("A", a=[1, None], b=[3, 2])
+    pair = pl.concat_list("a", "b")
+    body = getattr(pl.element(), reduction)()
+    for flags in (pl.QueryOptFlags(), pl.QueryOptFlags.none()):
+        agg = frame.select(out=pair.list.agg(body))
+        scalar = agg.collect(optimizations=flags)["out"].to_list()
+        assert frame.select(pair.list.eval(body)).collect(
+            optimizations=flags
+        ).to_series().to_list() == [[value] for value in scalar]
+        configured = pl.LazyFrame._from_pyldf(agg._ldf.with_optimizations(flags._pyoptflags))
+        canonical = json.loads(configured.lineage.to_json())["fields"]["out"]
+        assert canonical["confidence"] == "exact"
+        inputs = facet(event_for(configured))["fields"]["out"]["inputFields"]
+        assert [i["field"] for i in inputs] == ["a", "b"]
+        for item in inputs:
+            assert any(
+                step["type"] == "DIRECT"
+                and step["subtype"] == "AGGREGATION"
+                and step["description"] == reduction
+                for step in item["transformations"]
+            )
