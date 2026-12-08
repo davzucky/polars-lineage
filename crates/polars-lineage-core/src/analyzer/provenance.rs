@@ -654,7 +654,38 @@ impl Provenance {
                         .all(|(a, b)| Rc::ptr_eq(a, b))
             })
         });
+        // Each non-null alternative contributes a value at the same position
+        // when all alternatives have fixed slots of the same width.
+        let slots = width.and_then(|width| {
+            parts
+                .iter()
+                .all(|part| {
+                    part.list_elements
+                        .as_ref()
+                        .is_some_and(|slots| slots.len() == width)
+                })
+                .then(|| {
+                    Rc::new(
+                        (0..width)
+                            .map(|i| {
+                                Self::merge_choices(parts.iter().map(|part| {
+                                    part.selected_element(Some(i), &Self::default(), true)
+                                }))
+                            })
+                            .collect(),
+                    )
+                })
+        });
+        let element = slots
+            .as_ref()
+            .and_then(|slots: &Rc<Vec<Self>>| match slots.as_slice() {
+                [] => None,
+                [only] => Some(Rc::new(only.clone())),
+                slots => Some(Rc::new(Self::merge_choices(slots.iter().cloned()))),
+            });
         let mut value = Self::merge_values(parts, union).with_list_length(length);
+        value.list_elements = slots;
+        value.element = element;
         if !common_order {
             value.renew_list_order();
         }
@@ -1330,7 +1361,12 @@ impl Provenance {
     pub fn project_value(mut self, description: &str) -> Self {
         let slots = self.list_elements.take();
         let element = self.element.take();
+        self.map_members(|field| field.project_value(description));
+        let members = self.members.take();
+        let opaque = self.opaque_members.take();
         let mut value = self.transform_struct(description);
+        value.members = members;
+        value.opaque_members = opaque;
         value.list_elements = slots;
         value.element = element;
         value

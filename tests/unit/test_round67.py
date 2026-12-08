@@ -53,7 +53,7 @@ def test_collection_slots(validate_event: Any) -> None:
         (xs.list.gather(pl.lit([None], dtype=pl.List(pl.Int64))), [[None], [None]], set()),
         (xs.list.gather([1, None]).list.len(), [2, 2], set()),
         (xs.list.gather("i"), [[4], [9]], {"A.i", "A.u", "A.v"}),
-        (pl.when("p").then(xs).list.gather([1]), [[8], None], {"A.p", "A.u", "A.v"}),
+        (pl.when("p").then(xs).list.gather([1]), [[8], None], {"A.p", "A.v"}),
         (pl.concat_list("x", "y").list.gather([0]), [[2], [3]], {"A.x", "A.y"}),
     ]:
         check(a.select(out=expr), vals, refs, validate_event)
@@ -62,7 +62,6 @@ def test_collection_slots(validate_event: Any) -> None:
         [4, None],
         {"A.p", "A.u"},
         validate_event,
-        absent=set(),
     )
 
 

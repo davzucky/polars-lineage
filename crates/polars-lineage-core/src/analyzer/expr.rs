@@ -4969,6 +4969,9 @@ impl<'a> Expressions<'a> {
                 array_args: length_args,
             } => {
                 let array = matches!(expr, ExprNode::ConcatArray { .. });
+                if length_args.iter().any(|&arg| self.get(arg).outer_all_null) {
+                    return Ok(Rc::new(Provenance::all_null()));
+                }
                 let shape_operands: Vec<_> = length_args
                     .iter()
                     .copied()
@@ -5015,9 +5018,7 @@ impl<'a> Expressions<'a> {
                             let Some(nested) = &input.list_elements else {
                                 return false;
                             };
-                            if !input.outer_non_null
-                                || slots.len() + nested.len() > MAX_COLLECTION_SLOTS
-                            {
+                            if slots.len() + nested.len() > MAX_COLLECTION_SLOTS {
                                 return false;
                             }
                             slots.extend((0..nested.len()).map(|i| {
@@ -5038,6 +5039,7 @@ impl<'a> Expressions<'a> {
                         Provenance::merge_choices(items)
                     }));
                 }
+                value.outer_all_null = false;
                 value.renew_list_order();
                 // A scalar contributes one element even when it is null.
                 value.fixed_list_len = args.iter().try_fold(0usize, |width, arg| {
@@ -5068,7 +5070,7 @@ impl<'a> Expressions<'a> {
                     length
                 }
                 ("ListFunction.Get" | "ArrayFunction.Get" | "ListFunction.Gather", [_, index])
-                    if self.get(*index).outer_all_null =>
+                    if self.get(*index).outer_all_null || self.get(args[0]).outer_all_null =>
                 {
                     Provenance::all_null()
                 }
@@ -5111,11 +5113,7 @@ impl<'a> Expressions<'a> {
                     // Gather returns a list with the shape of the indices. An invalid
                     // index nullifies its element, while a null input list nullifies the result.
                     let container = self.get(*list);
-                    let slots = if let Some(source_slots) = container
-                        .list_elements
-                        .as_ref()
-                        .filter(|_| container.outer_non_null)
-                    {
+                    let slots = if let Some(source_slots) = container.list_elements.as_ref() {
                         self.literal_gather_indices(*indices)?
                             .and_then(|positions| {
                                 positions
@@ -5145,6 +5143,13 @@ impl<'a> Expressions<'a> {
                     let element = match slots.as_deref() {
                         Some([only]) => only.clone(),
                         Some(items) => Provenance::merge_choices(items.iter().cloned()),
+                        None if indices
+                            .element
+                            .as_ref()
+                            .is_some_and(|item| item.outer_all_null) =>
+                        {
+                            Provenance::all_null()
+                        }
                         None => container.selected_element(None, &indices.output_value(), false),
                     };
                     let nulls = Provenance::merge([
@@ -5156,6 +5161,8 @@ impl<'a> Expressions<'a> {
                         .output_value()
                         .transform_struct(name)
                         .with_list_length(Some(length));
+                    result.with_value_control(nulls.clone());
+                    result.outer_all_null = false;
                     result.element = Some(Rc::new(element));
                     result.outer_non_null = container.outer_non_null && indices.outer_non_null;
                     result.outer_nulls = Some(Rc::new(nulls));
@@ -6030,7 +6037,7 @@ impl<'a> Expressions<'a> {
                 } else {
                     choices.with_value_nullability()
                 }
-                .transform_struct("conditional value")
+                .project_value("conditional value")
                 .with_control(
                     &self
                         .get(*predicate)
@@ -6040,7 +6047,14 @@ impl<'a> Expressions<'a> {
                 for (arm, other) in [(*truthy, *falsy), (*falsy, *truthy)] {
                     if self.is_null_literal(other) {
                         let source = self.get(arm);
-                        if source.element.is_some() {
+                        if source.members.is_some() {
+                            let predicate = self
+                                .get(*predicate)
+                                .indirect(Conditional, "conditional predicate");
+                            value = source
+                                .nullable_selection(&predicate)
+                                .project_value("conditional value");
+                        } else if source.element.is_some() {
                             let predicate = self
                                 .get(*predicate)
                                 .indirect(Conditional, "conditional predicate");
