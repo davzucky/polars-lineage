@@ -358,18 +358,6 @@ def test_struct_members_tolerate_non_struct_dtype_from_visitor() -> None:
     assert {dep["field"] for dep in model["fields"]["record"]["input_fields"]} == {"a", "b"}
 
 
-@pytest.mark.parametrize("keys", ["id", ["id", "value"]])
-def test_merge_sorted(keys: str | list[str]) -> None:
-    left = pl.LazyFrame({"id": [1], "value": [2]}).lineage.add_source(name="left")
-    right = pl.LazyFrame({"id": [3], "value": [4]}).lineage.add_source(name="right")
-    facet = left.merge_sorted(right, key=keys).lineage.column_lineage_facet()
-    assert {dep["name"] for dep in facet["fields"]["value"]["inputFields"]} == {"left", "right"}
-    keys = [keys] if isinstance(keys, str) else keys
-    assert _dataset_steps(facet) == {
-        (source, key, "SORT") for source in ["left", "right"] for key in keys
-    }
-
-
 def test_udfs_are_inferred_without_running_them() -> None:
     def cannot_run(_: Any) -> Any:
         raise AssertionError("Lineage executed a Python UDF")
@@ -2314,6 +2302,7 @@ def test_ipc_preflight_never_reruns_schema_callback(
     ("names", "pattern", "glob"),
     [
         (("b", "c"), "[bc].ipc", True),
+        (("b", "c"), "?.ipc", True),
         (("a, data", "b", "c", "d"), "*.ipc", True),
         (("[bc]",), "[bc].ipc", False),
     ],

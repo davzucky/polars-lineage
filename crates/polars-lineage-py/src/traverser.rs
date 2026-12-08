@@ -44,6 +44,15 @@ pub(crate) fn traverser<'py>(frame: &Object<'py>) -> PyResult<Object<'py>> {
         .call_method1("_visit", (frame,))
 }
 
+fn visitor_result<T>(value: PyResult<T>, py: Python<'_>) -> PyResult<PyResult<T>> {
+    match value {
+        Err(error) if !error.is_instance_of::<pyo3::exceptions::PyNotImplementedError>(py) => {
+            Err(error)
+        }
+        supported_or_rejected => Ok(supported_or_rejected),
+    }
+}
+
 fn unoptimized_ldf<'py>(frame: &Object<'py>) -> PyResult<Object<'py>> {
     let flags = frame
         .py()
@@ -189,6 +198,21 @@ struct PendingNode<'py> {
 }
 
 impl<'py> Walker<'_, 'py> {
+    fn current_node(&self) -> PyResult<PyResult<Object<'py>>> {
+        let node = self.nt.call_method0("view_current_node");
+        // Polars 2.1/2.2 serialize the Sink payload inside the visitor. A
+        // Python file object has no serialized target but still has an input.
+        if let Err(error) = &node {
+            if error.is_instance_of::<PyValueError>(self.nt.py())
+                && error.value(self.nt.py()).str()?.to_str()?
+                    == r#"Error("cannot serialize in-memory sink target", line: 0, column: 0)"#
+            {
+                return Ok(node);
+            }
+        }
+        visitor_result(node, self.nt.py())
+    }
+
     fn serialize_plan(&self, method: &str, writer: &Bound<'_, PlanWriter>) -> PyResult<()> {
         self.nt
             .py()
@@ -229,7 +253,7 @@ impl<'py> Walker<'_, 'py> {
                 return Ok(false);
             }
             self.nt.call_method1("set_node", (id,))?;
-            let node = self.nt.call_method0("view_current_node");
+            let node = self.current_node()?;
             let inputs = self.occurrence_inputs(&node)?;
             if !visit(id, &node, &inputs)? {
                 return Ok(false);
@@ -256,7 +280,7 @@ impl<'py> Walker<'_, 'py> {
 
                     self.nt.call_method1("set_node", (id,))?;
                     let schema = node_schema(&self.nt)?;
-                    let node = self.nt.call_method0("view_current_node");
+                    let node = self.current_node()?;
                     let mut explain_scope = None;
                     if let Ok(node) = &node {
                         let kind = kind(node)?;
@@ -325,7 +349,7 @@ impl<'py> Walker<'_, 'py> {
 
         // Opaque expressions can refer to the whole explain plan. Find all
         // tagged cache boundaries before matching expressions by position.
-        self.ipc_scans = self.read_ipc_scans(root, &postorder).unwrap_or_default();
+        self.ipc_scans = self.read_ipc_scans(root, &postorder)?;
         let mut empty_scans = BTreeSet::new();
         for pending in &postorder {
             if let Ok(node) = &pending.node {
@@ -343,7 +367,7 @@ impl<'py> Walker<'_, 'py> {
         let scan_origins = if empty_scans.is_empty() {
             BTreeMap::new()
         } else {
-            self.zero_slice_scans().unwrap_or_default()
+            self.zero_slice_scans()?
         };
         for PendingNode {
             id,
@@ -454,6 +478,7 @@ impl<'py> Walker<'_, 'py> {
                 let row_index: Option<(String, u32)> = opt_attr(&file_options, "row_index")?;
                 PlanNode::Scan {
                     paths: attr(node, "paths")?,
+                    hive_columns: scan::hive_columns(node)?,
                     scan_type: item(&node.getattr("scan_type")?, 0)?,
                     predicate: self.optional_expr(node, "predicate", &schema)?,
                     row_index: row_index.map(|(name, _)| name),
@@ -605,7 +630,8 @@ impl<'py> Walker<'_, 'py> {
         node: &Object<'py>,
         mut schema: Vec<FieldSchema>,
     ) -> PyResult<PlanNode> {
-        let mut input = attr(node, "input")?;
+        let input = attr(node, "input")?;
+        let mut partition_keys = Vec::new();
         let payload: String = attr(node, "payload")?;
         let payload: Value = serde_json::from_str(&payload).map_err(|error| {
             PyValueError::new_err(format!("invalid Polars sink payload: {error}"))
@@ -620,12 +646,11 @@ impl<'py> Walker<'_, 'py> {
             payload["Partitioned"]["partition_strategy"]["Keyed"]["include_keys"].as_bool()
         {
             let keys: Vec<Object<'py>> = self.nt.call_method0("get_exprs")?.extract()?;
-            if include {
-                let mut exprs = Vec::with_capacity(keys.len());
-                self.nt.call_method1("set_node", (input,))?;
-                for key in keys {
+            self.nt.call_method1("set_node", (input,))?;
+            for key in keys {
+                let expr = self.named_expr(&key, &input_schema)?;
+                if include {
                     let raw: ExprId = attr(&key, "node")?;
-                    let expr = self.named_expr(&key, &input_schema)?;
                     let dtype = self.nt.call_method1("get_dtype", (raw,))?;
                     let field = field_schema(expr.output_name.clone(), &dtype)?;
                     if let Some(slot) = schema.iter_mut().find(|slot| slot.name == field.name) {
@@ -633,25 +658,17 @@ impl<'py> Walker<'_, 'py> {
                     } else {
                         schema.push(field);
                     }
-                    exprs.push(expr);
+                } else {
+                    schema.retain(|field| field.name != expr.output_name);
                 }
-                self.nt.call_method1("set_node", (id,))?;
-                input = self.synthetic_node(PlanNode::HStack {
-                    input,
-                    exprs,
-                    schema: schema.clone(),
-                });
-            } else {
-                let names = keys
-                    .iter()
-                    .map(|key| attr::<String>(key, "output_name"))
-                    .collect::<PyResult<BTreeSet<_>>>()?;
-                schema.retain(|field| !names.contains(&field.name));
+                partition_keys.push(expr);
             }
+            self.nt.call_method1("set_node", (id,))?;
         }
         Ok(PlanNode::Sink {
             input,
             target_uri,
+            partition_keys,
             format,
             schema,
         })

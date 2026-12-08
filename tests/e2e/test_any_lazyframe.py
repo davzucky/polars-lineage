@@ -1493,3 +1493,36 @@ def test_collection_selection_control_roles(flags, event_for):
                 ]
             else:
                 assert all(step["type"] == "DIRECT" for step in dep_["transformations"])
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        lambda x: pl.lit(1) < x,
+        lambda x: pl.lit("abc") == x.cast(pl.String),
+        lambda x: pl.lit(True) & (x > 0),
+    ],
+)
+def test_literal_first_filter_with_empty_column(event_for, predicate):
+    frame = source("A", **{"": [1, 2], "unused": [3, 4]})
+    operand = pl.col("").map_batches(never_execute, return_dtype=pl.Int64)
+    event = event_for(frame.filter(predicate(operand)).select(""))
+    assert_lineage(event, {"": {dep("A", "")}}, dataset={effect("A", "", "FILTER")})
+
+
+@pytest.mark.parametrize("keep", [False, True])
+@pytest.mark.parametrize(
+    "projection,scalar",
+    [
+        ([pl.lit(1)], True),
+        ([pl.col("a").sum()], True),
+        ([pl.lit(1).alias("x"), pl.lit(2).alias("y")], True),
+        ([pl.col("a")], False),
+    ],
+)
+def test_projection_height_after_filter(event_for, keep, projection, scalar):
+    frame = source("A", a=[1, 2, 3], p=[keep] * 3)
+    count = frame.filter("p").select(projection).select(out=pl.len())
+    assert count.collect()["out"].to_list() == [1 if scalar else 3 * keep]
+    inputs = facet(event_for(count))["fields"]["out"]["inputFields"]
+    assert {item["field"] for item in inputs} == (set() if scalar else {"*", "p"})

@@ -8,7 +8,7 @@ use super::{
     expr::{read_expr, visit_children},
     item, kind,
     plan_json::PlanWriter,
-    string, ExprId, JoinValidation, NodeId, Object, Walker,
+    string, visitor_result, ExprId, JoinValidation, NodeId, Object, Walker,
 };
 
 pub(super) const SCAN_BYTE_BUDGET: usize = 256 * 1024;
@@ -22,7 +22,7 @@ pub(super) struct JoinOptions {
 impl Walker<'_, '_> {
     pub(super) fn join_validation(&mut self, id: NodeId) -> PyResult<JoinValidation> {
         if self.join_validations.is_none() {
-            self.join_validations = Some(self.read_join_validations().unwrap_or_default());
+            self.join_validations = Some(self.read_join_validations()?);
             self.nt.call_method1("set_node", (id,))?;
         }
         Ok(self
@@ -251,21 +251,23 @@ impl Walker<'_, '_> {
             if *bytes > SCAN_BYTE_BUDGET {
                 return Ok(false);
             }
-            let expr = match self.nt.call_method1("view_expression", (id,)) {
-                Ok(expr) => expr,
-                Err(error) => {
-                    if let Some(allowed) = allowed_opaque_expr {
-                        let display = error.value(self.nt.py()).str()?;
-                        let display = display.to_str()?;
-                        *bytes = bytes.saturating_add(json_string_bytes(display));
-                        if display == allowed && *bytes <= SCAN_BYTE_BUDGET {
-                            continue;
+            let expr =
+                match visitor_result(self.nt.call_method1("view_expression", (id,)), self.nt.py())?
+                {
+                    Ok(expr) => expr,
+                    Err(error) => {
+                        if let Some(allowed) = allowed_opaque_expr {
+                            let display = error.value(self.nt.py()).str()?;
+                            let display = display.to_str()?;
+                            *bytes = bytes.saturating_add(json_string_bytes(display));
+                            if display == allowed && *bytes <= SCAN_BYTE_BUDGET {
+                                continue;
+                            }
                         }
+                        // An opaque expression can hide a nested cast or literal.
+                        return Ok(false);
                     }
-                    // An opaque expression can hide a nested cast or literal.
-                    return Ok(false);
-                }
-            };
+                };
             match kind(&expr)?.as_str() {
                 "Column" if guarded_column => {
                     if let Some((schema, _)) = projection_schema {

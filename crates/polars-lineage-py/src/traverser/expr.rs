@@ -4,8 +4,8 @@ use polars_lineage_core::ir::{StableSortOptions, WindowOrderOptions};
 use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use super::{
-    attr, item, kind, plan_json::PlanWriter, string, ExprId, ExprNode, FieldSchema, FunctionHeight,
-    NamedExpr, NodeId, Object, SourceTag, Walker,
+    attr, item, kind, plan_json::PlanWriter, string, visitor_result, ExprId, ExprNode, FieldSchema,
+    FunctionHeight, NamedExpr, NodeId, Object, SourceTag, Walker,
 };
 use pyo3::prelude::*;
 use serde_json::Value;
@@ -124,7 +124,10 @@ impl<'py> Walker<'_, 'py> {
         let mut windows = Vec::new();
         while let Some(raw) = stack.pop() {
             let mut children = Vec::new();
-            let mut node = match self.nt.call_method1("view_expression", (raw,)) {
+            let mut node = match visitor_result(
+                self.nt.call_method1("view_expression", (raw,)),
+                self.nt.py(),
+            )? {
                 Ok(value) => match read_expr(&value)? {
                     Some(node) => node,
                     None => {
@@ -153,16 +156,10 @@ impl<'py> Walker<'_, 'py> {
                         if *height == FunctionHeight::Elementwise =>
                     {
                         // The typed visitor omits the requested dtype for these functions.
-                        let dtype = self.in_expr_scope(scope, || {
-                            Ok(self.nt.call_method1("get_dtype", (raw,)))
-                        })?;
+                        let dtype = self.in_expr_scope(scope, || self.expression_dtype(raw))?;
                         *options = options
                             .take()
-                            .zip(
-                                dtype
-                                    .ok()
-                                    .and_then(|dtype| dtype_signature(&dtype).ok().flatten()),
-                            )
+                            .zip(dtype.as_ref().map(dtype_signature).transpose()?.flatten())
                             .map(|(signature, dtype)| format!("{signature} -> {dtype}"));
                     }
                     "as_struct" => {
@@ -176,7 +173,7 @@ impl<'py> Walker<'_, 'py> {
                         let container_args = self.in_expr_scope(scope, || {
                             let mut container_args = Vec::new();
                             for &arg in args.iter() {
-                                let Ok(dtype) = self.nt.call_method1("get_dtype", (arg,)) else {
+                                let Some(dtype) = self.expression_dtype(arg)? else {
                                     return Ok(None);
                                 };
                                 if string(&dtype.call_method0("base_type")?)? == container {
@@ -214,9 +211,7 @@ impl<'py> Walker<'_, 'py> {
                     || dtype.starts_with("List(")
                     || dtype == "String";
                 if needs_source || matches!(options, Some(1 | 2)) {
-                    let source = self.in_expr_scope(scope, || {
-                        Ok(self.nt.call_method1("get_dtype", (*expr,)).ok())
-                    })?;
+                    let source = self.in_expr_scope(scope, || self.expression_dtype(*expr))?;
                     if let Some(source) = source {
                         let from = string(&source)?;
                         if matches!(options, Some(1 | 2)) && infallible_numeric_cast(&from, dtype) {
@@ -320,6 +315,10 @@ impl<'py> Walker<'_, 'py> {
         result
     }
 
+    fn expression_dtype(&self, id: ExprId) -> PyResult<Option<Object<'py>>> {
+        Ok(visitor_result(self.nt.call_method1("get_dtype", (id,)), self.nt.py())?.ok())
+    }
+
     fn struct_members(
         &self,
         raw: ExprId,
@@ -328,8 +327,8 @@ impl<'py> Walker<'_, 'py> {
     ) -> PyResult<Option<Vec<NamedExpr>>> {
         // The visitor exposes argument IDs without their aliases. The resolved
         // struct dtype retains those names, using the schema the expression reads.
-        let dtype = self.in_expr_scope(scope, || Ok(self.nt.call_method1("get_dtype", (raw,))))?;
-        let Ok(dtype) = dtype else {
+        let dtype = self.in_expr_scope(scope, || self.expression_dtype(raw))?;
+        let Some(dtype) = dtype else {
             return Ok(None);
         };
         let struct_dtype = dtype.py().import("polars")?.getattr("Struct")?;
@@ -387,14 +386,14 @@ impl<'py> Walker<'_, 'py> {
             // The private schema-cached frame owns the same resolved plan
             // supplied to the visitor. Displaying it cannot resolve callbacks again.
             let current: NodeId = self.nt.call_method0("get_node")?.extract()?;
-            let fits = self.visit_plan_occurrences(self.root, |_, _, _| Ok(true));
+            let fits = self.visit_plan_occurrences(self.root, |_, _, _| Ok(true))?;
             self.nt.call_method1("set_node", (current,))?;
             self.explain_plan = Some(
                 self.resolved
                     .as_ref()
-                    .filter(|_| fits.unwrap_or(false))
-                    .and_then(|ldf| ldf.call_method0("describe_plan").ok())
-                    .and_then(|plan| plan.extract().ok())
+                    .filter(|_| fits)
+                    .map(|ldf| ldf.call_method0("describe_plan")?.extract::<String>())
+                    .transpose()?
                     .unwrap_or_default(),
             );
         }
@@ -440,6 +439,10 @@ impl<'py> Walker<'_, 'py> {
             };
             if let Some(display) = display {
                 if error == "row_encode" {
+                    if self.row_encoding_orders.is_none() {
+                        self.row_encoding_orders =
+                            Some(self.serialized_row_encoding_orders()?.unwrap_or_default());
+                    }
                     if let Some(node) = self.recover_row_encoding(&display, scope, next) {
                         self.exprs.insert(id, node);
                         continue;
@@ -514,10 +517,6 @@ impl<'py> Walker<'_, 'py> {
         {
             return None;
         }
-        if self.row_encoding_orders.is_none() {
-            self.row_encoding_orders =
-                Some(self.serialized_row_encoding_orders().unwrap_or_default());
-        }
         let options = self.row_encoding_orders.as_ref()?.get(&keys)?.as_ref()?;
         let options = serde_json::to_string(options).ok()?;
         let args = keys
@@ -555,8 +554,8 @@ impl<'py> Walker<'_, 'py> {
 
     // The 2.1 visitor hides row encoding operands and flags. Verify the flags
     // against the bounded serialized plan before using the displayed columns.
-    fn serialized_row_encoding_orders(&self) -> Option<RowEncodingOrders> {
-        let current: usize = self.nt.call_method0("get_node").ok()?.extract().ok()?;
+    fn serialized_row_encoding_orders(&self) -> PyResult<Option<RowEncodingOrders>> {
+        let current: usize = self.nt.call_method0("get_node")?.extract()?;
         let small = self
             .plan_serialization_preflight(
                 false,
@@ -571,60 +570,68 @@ impl<'py> Walker<'_, 'py> {
                     Ok(false)
                 }
             });
-        self.nt.call_method1("set_node", (current,)).ok()?;
-        if !small.ok()? {
-            return None;
+        self.nt.call_method1("set_node", (current,))?;
+        if !small? {
+            return Ok(None);
         }
         let py = self.frame.py();
-        let binary = Py::new(py, PlanWriter::buffered(false)).ok()?;
-        self.serialize_plan("serialize_binary", binary.bind(py))
-            .ok()?;
-        if !binary.borrow(py).binary_fits_budget(4) {
-            return None;
+        let binary = Py::new(py, PlanWriter::buffered(false))?;
+        if self
+            .serialize_plan("serialize_binary", binary.bind(py))
+            .is_err()
+            || !binary.borrow(py).binary_fits_budget(4)
+        {
+            return Ok(None);
         }
-        let writer = Py::new(py, PlanWriter::buffered(false)).ok()?;
-        self.serialize_plan("serialize_json", writer.bind(py))
-            .ok()?;
-        let plan = writer.borrow(py).buffered_json()?;
-        let mut orders = BTreeMap::new();
-        let mut pending = vec![&plan];
-        while let Some(value) = pending.pop() {
-            if let Some(encoding) = value.pointer("/Function/function/RowEncode") {
-                // A non-column expression can lower to a plain column in explain().
-                // In that case the display is insufficient to identify the encoder.
-                let keys: Vec<_> = value
-                    .pointer("/Function/input")?
-                    .as_array()?
-                    .iter()
-                    .map(RowEncodingKey::from_serialized)
-                    .collect::<Option<_>>()?;
-                let options = encoding.get("Ordered").and_then(|ordered| {
-                    if !ordered.get("broadcast_nulls")?.is_null() {
-                        return None;
-                    }
-                    let descending =
-                        serde_json::from_value(ordered.get("descending")?.clone()).ok()?;
-                    let nulls_last =
-                        serde_json::from_value(ordered.get("nulls_last")?.clone()).ok()?;
-                    uniform_row_order(keys.len(), descending, nulls_last)
-                });
-                let entry = orders.entry(keys).or_insert(options);
-                if *entry != options {
-                    *entry = None;
-                }
-            }
-            match value {
-                Value::Object(obj) => pending.extend(obj.values()),
-                Value::Array(items) => pending.extend(
-                    items
-                        .iter()
-                        .filter(|item| item.is_object() || item.is_array()),
-                ),
-                _ => {}
-            }
+        let writer = Py::new(py, PlanWriter::buffered(false))?;
+        if self
+            .serialize_plan("serialize_json", writer.bind(py))
+            .is_err()
+        {
+            return Ok(None);
         }
-        Some(orders)
+        let plan = writer.borrow(py).buffered_json();
+        Ok(plan.as_ref().and_then(row_encoding_orders))
     }
+}
+
+fn row_encoding_orders(plan: &Value) -> Option<RowEncodingOrders> {
+    let mut orders = BTreeMap::new();
+    let mut pending = vec![plan];
+    while let Some(value) = pending.pop() {
+        if let Some(encoding) = value.pointer("/Function/function/RowEncode") {
+            // A non-column expression can lower to a plain column in explain().
+            // In that case the display is insufficient to identify the encoder.
+            let keys: Vec<_> = value
+                .pointer("/Function/input")?
+                .as_array()?
+                .iter()
+                .map(RowEncodingKey::from_serialized)
+                .collect::<Option<_>>()?;
+            let options = encoding.get("Ordered").and_then(|ordered| {
+                if !ordered.get("broadcast_nulls")?.is_null() {
+                    return None;
+                }
+                let descending = serde_json::from_value(ordered.get("descending")?.clone()).ok()?;
+                let nulls_last = serde_json::from_value(ordered.get("nulls_last")?.clone()).ok()?;
+                uniform_row_order(keys.len(), descending, nulls_last)
+            });
+            let entry = orders.entry(keys).or_insert(options);
+            if *entry != options {
+                *entry = None;
+            }
+        }
+        match value {
+            Value::Object(obj) => pending.extend(obj.values()),
+            Value::Array(items) => pending.extend(
+                items
+                    .iter()
+                    .filter(|item| item.is_object() || item.is_array()),
+            ),
+            _ => {}
+        }
+    }
+    Some(orders)
 }
 
 pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
@@ -1315,7 +1322,10 @@ fn explained_operands<'a>(
                     columns.first().map(String::as_str)
                 }
             });
-            if matches != Some(output_name)
+            // A scoped Filter has exactly one predicate. Its first column
+            // need not supply the output name (e.g. a leading literal).
+            let scoped_filter = scoped_line.is_some() && line.starts_with("FILTER ");
+            if (!scoped_filter && matches != Some(output_name))
                 || columns
                     .iter()
                     .any(|name| !scope.iter().any(|field| field.name == *name))
@@ -2577,6 +2587,26 @@ fn named_columns(mut expr: &str) -> Vec<String> {
 #[cfg(test)]
 mod display_tests {
     use super::punctuation;
+
+    #[test]
+    fn scoped_filter_matches_literal_output_with_an_empty_column_operand() {
+        let field = super::FieldSchema {
+            name: String::new(),
+            dtype: "Boolean".into(),
+            children: Vec::new(),
+        };
+        let recovered = super::explained_operands(
+            r#"FILTER (true & col("").python_udf())"#,
+            Some(("FILTER ", 0)),
+            &Default::default(),
+            "literal",
+            &[".python_udf("],
+            &[field],
+            (1, false),
+        )
+        .unwrap();
+        assert_eq!(recovered[0].1, [""]);
+    }
 
     #[test]
     fn escaped_quote_and_escaped_backslash_have_different_line_boundaries() {

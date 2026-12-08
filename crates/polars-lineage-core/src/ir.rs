@@ -150,6 +150,8 @@ pub enum PlanNode {
         /// Physical scan paths as emitted by the reader, including literal file names.
         paths: Vec<String>,
         scan_type: String,
+        #[serde(default)]
+        hive_columns: Vec<String>,
         schema: Vec<FieldSchema>,
         predicate: Option<NamedExpr>,
         row_index: Option<String>,
@@ -280,6 +282,8 @@ pub enum PlanNode {
     Sink {
         input: NodeId,
         target_uri: Option<String>,
+        #[serde(default)]
+        partition_keys: Vec<NamedExpr>,
         format: Option<String>,
         schema: Vec<FieldSchema>,
     },

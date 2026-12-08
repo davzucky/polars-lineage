@@ -12,6 +12,7 @@ fn scan_registers_each_unique_path_and_filters_without_sourcing_row_index() {
                 "s3://bucket/a".into(),
                 "s3://bucket/z".into(),
             ],
+            hive_columns: vec![],
             scan_type: "parquet".into(),
             schema: schema(&["row", "value", "origin"]),
             predicate: Some(named("predicate", 0)),
@@ -773,6 +774,7 @@ fn sink_sets_output_and_explicit_destination_overrides_it() {
             memory(0, &["a"]),
             PlanNode::Sink {
                 input: 0,
+                partition_keys: vec![],
                 target_uri: Some("gs://out/a.parquet".into()),
                 format: Some("Parquet".into()),
                 schema: schema(&["a"]),
@@ -1239,6 +1241,7 @@ fn explicit_file_source_uri_strips_query_and_fragment() {
 fn file_scan_delimiters_and_cached_unions_preserve_file_origins() {
     let scan = |paths: &[&str]| PlanNode::Scan {
         paths: paths.iter().map(|path| (*path).into()).collect(),
+        hive_columns: vec![],
         scan_type: "ipc".into(),
         schema: schema(&["value", "origin"]),
         predicate: None,
@@ -1376,6 +1379,7 @@ fn union_of_transformed_origins_compares_raw_paths() {
         ] {
             let scan = |path: &str| PlanNode::Scan {
                 paths: vec![path.into()],
+                hive_columns: vec![],
                 scan_type: "ipc".into(),
                 schema: schema(&["value", "origin"]),
                 predicate: None,
@@ -1428,6 +1432,7 @@ fn sink_target_keeps_literal_file_path_delimiters() {
             [
                 PlanNode::Scan {
                     paths: vec!["/data/a b#c.ipc".into()],
+                    hive_columns: vec![],
                     scan_type: "ipc".into(),
                     schema: schema(&["x"]),
                     predicate: None,
@@ -1436,6 +1441,7 @@ fn sink_target_keeps_literal_file_path_delimiters() {
                 },
                 PlanNode::Sink {
                     input: 0,
+                    partition_keys: vec![],
                     target_uri: Some(uri.into()),
                     format: Some("parquet".into()),
                     schema: schema(&["x"]),
@@ -1537,6 +1543,7 @@ fn nested_concat_keeps_all_file_origins() {
         let names: Vec<_> = files[..count].iter().map(|(name, _)| *name).collect();
         let scans = files[..count].iter().map(|(name, path)| PlanNode::Scan {
             paths: vec![(*path).into()],
+            hive_columns: vec![],
             scan_type: "ipc".into(),
             schema: schema(&[name]),
             predicate: None,
@@ -1588,6 +1595,7 @@ fn nested_concat_keeps_all_file_origins() {
 fn union_resolves_file_origins_only_for_the_struct_member_that_emits_them() {
     let scan = |path: &str| PlanNode::Scan {
         paths: vec![path.into()],
+        hive_columns: vec![],
         scan_type: "ipc".into(),
         schema: schema(&["origin", "x"]),
         predicate: None,
@@ -1887,6 +1895,7 @@ fn strict_concat_sorts_only_activate_key_rows_for_order_or_height() {
 fn union_keeps_origins_of_consumed_structs() {
     let scan = |path: &str| PlanNode::Scan {
         paths: vec![path.into()],
+        hive_columns: vec![],
         scan_type: "ipc".into(),
         schema: schema(&["origin"]),
         predicate: None,

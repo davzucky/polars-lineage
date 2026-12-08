@@ -686,6 +686,8 @@ enum Slot {
     ScanArgs,
     RowIndex,
     Glob,
+    HiveOptions,
+    HiveEnabled,
     ScanString(ScanField),
 }
 
@@ -808,6 +810,7 @@ struct Scan {
     row_index: Option<String>,
     include_file_paths: Option<String>,
     glob: Option<bool>,
+    hive_enabled: Option<bool>,
 }
 
 struct Parser {
@@ -982,6 +985,8 @@ impl Parser {
                         paths,
                         row_index: scan.row_index,
                         include_file_paths: scan.include_file_paths,
+                        hive_enabled: scan.hive_enabled,
+                        hive_columns: Vec::new(),
                         glob: scan.glob.unwrap_or(true),
                     });
                 }
@@ -1006,7 +1011,7 @@ impl Parser {
             Punctuation(b'{') => {
                 let slot = match slot {
                     Plan | Node(_) | DataFrame | Options(_) | Args(_) | Scan | Sources | Path
-                    | ScanType | ScanArgs | RowIndex | Cache => slot,
+                    | ScanType | ScanArgs | HiveOptions | RowIndex | Cache => slot,
                     _ => Skip,
                 };
                 self.stack.push(State::Key(slot, true));
@@ -1045,6 +1050,7 @@ impl Parser {
                 }
                 _ => {}
             },
+            Atom(enabled) if matches!(slot, HiveEnabled) => self.scan.hive_enabled = enabled,
             Atom(glob) if matches!(slot, Glob) => self.scan.glob = Some(glob?),
             Atom(_) => {}
             _ => return None,
@@ -1076,6 +1082,8 @@ impl Parser {
             }
             (Scan, "unified_scan_args") => ScanArgs,
             (ScanArgs, "row_index") => RowIndex,
+            (ScanArgs, "hive_options") => HiveOptions,
+            (HiveOptions, "enabled") => HiveEnabled,
             (ScanArgs, "glob") => Glob,
             (RowIndex, "name") => ScanString(ScanField::RowIndex),
             (ScanArgs, "include_file_paths") => ScanString(ScanField::IncludeFilePaths),

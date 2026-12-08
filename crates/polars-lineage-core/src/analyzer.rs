@@ -949,6 +949,7 @@ impl Analyzer<'_> {
         let mut value = match node {
             Scan {
                 paths,
+                hive_columns,
                 schema,
                 predicate,
                 row_index,
@@ -966,13 +967,31 @@ impl Analyzer<'_> {
                 let generated = row_index
                     .iter()
                     .chain(include_file_paths)
+                    .chain(hive_columns)
                     .map(String::as_str)
                     .collect::<Vec<_>>();
                 let origin = include_file_paths
                     .as_ref()
                     .filter(|_| !paths.is_empty())
                     .map(|name| (name.clone(), Provenance::file_paths(paths, &datasets)));
+                let hive = (!hive_columns.is_empty()).then(|| {
+                    Provenance::source(
+                        &datasets,
+                        "*",
+                        Transformation {
+                            r#type: TransformationType::Direct,
+                            subtype: Some(TransformationSubtype::Transformation),
+                            description: "hive partition path".into(),
+                            masking: false,
+                        },
+                    )
+                });
                 let mut value = self.source(datasets, schema, &generated);
+                if let Some(hive) = hive {
+                    value
+                        .columns
+                        .extend(hive_columns.iter().map(|name| (name.clone(), hive.clone())));
+                }
                 value.columns.extend(origin);
                 self.scan_filter(id, &mut value, predicate.as_ref())?;
                 value
@@ -2008,12 +2027,27 @@ impl Analyzer<'_> {
                 value
             }
             Sink {
-                input, target_uri, ..
+                input,
+                target_uri,
+                partition_keys,
+                ..
             } => {
                 if let Some(uri) = target_uri {
                     self.sinks.insert(parse_polars_path(uri, "output"));
                 }
-                self.get(*input).as_ref().clone()
+                let upstream = self.get(*input);
+                let mut value = upstream.as_ref().clone();
+                for (name, key) in self.expressions(id, &upstream).named(partition_keys)? {
+                    value.add_dataset_lineage(
+                        key.clone(),
+                        TransformationSubtype::Conditional,
+                        "sink partition key",
+                    );
+                    if schema.iter().any(|f| f.name == name) {
+                        value.columns.insert(name, key);
+                    }
+                }
+                value
             }
             Cache { input, .. } => self.get(*input).as_ref().clone(),
             Slice {

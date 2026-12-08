@@ -15,7 +15,7 @@ use super::{
     },
     kind,
     plan_json::PlanWriter,
-    ExprId, Walker,
+    visitor_result, ExprId, Walker,
 };
 
 pub(super) const DSL_BYTE_BUDGET: usize = 2 * 1024 * 1024;
@@ -141,7 +141,7 @@ impl Walker<'_, '_> {
                     return Ok(false);
                 }
             }
-            let view = self.nt.call_method0("view_current_node");
+            let view = self.current_node()?;
             let node_kind = view.as_ref().ok().map(kind).transpose()?;
             if !self.charge_schema_fields(
                 id,
@@ -229,7 +229,10 @@ impl Walker<'_, '_> {
             }
             let mut literal_bytes = 0usize;
             for id in 0..=last_expr {
-                let expr = match self.nt.call_method1("view_expression", (id,)) {
+                let expr = match visitor_result(
+                    self.nt.call_method1("view_expression", (id,)),
+                    self.nt.py(),
+                )? {
                     Ok(expr) => expr,
                     Err(error) => {
                         let message = error.value(self.nt.py()).str()?;

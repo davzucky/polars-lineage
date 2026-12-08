@@ -18,6 +18,8 @@ pub(super) struct IpcScan {
     pub row_index: Option<String>,
     pub include_file_paths: Option<String>,
     pub glob: bool,
+    pub hive_enabled: Option<bool>,
+    pub hive_columns: Vec<String>,
 }
 
 impl IpcScan {
@@ -71,26 +73,32 @@ fn local_file_uri_path(uri: &str) -> Option<String> {
     decode_file_path(path)
 }
 
-fn expand_local_paths(py: Python<'_>, scan: &IpcScan) -> PyResult<Vec<String>> {
-    // The IPC visitor hides its paths and the formatter can truncate them or
-    // include literal commas. A schema-only CSV scan uses the same Polars
-    // path expansion and exposes the ordered paths without parsing IPC data.
-    if scan.paths.iter().any(|path| is_cloud_uri(path)) {
-        return Err(PyNotImplementedError::new_err("cloud IPC glob"));
+pub(super) fn hive_columns(node: &super::Object<'_>) -> PyResult<Vec<String>> {
+    let parts = node.getattr("hive_parts")?;
+    if parts.is_none() {
+        Ok(Vec::new())
+    } else {
+        parts.call_method0("columns")?.extract()
     }
-    let polars = py.import("polars")?;
-    let schema = PyDict::new(py);
-    schema.set_item("placeholder", polars.getattr("Int64")?)?;
+}
+
+// The IPC visitor hides its sources. Use the shared Polars scan resolver
+// with an explicit empty physical schema so it can expand paths and Hive
+// partitions without parsing the IPC files as Parquet.
+fn resolve_local_paths(py: Python<'_>, scan: &mut IpcScan) -> PyResult<()> {
     let kwargs = PyDict::new(py);
-    kwargs.set_item("schema", schema)?;
+    kwargs.set_item("schema", PyDict::new(py))?;
     kwargs.set_item("glob", scan.glob)?;
-    let frame = polars
-        .getattr("scan_csv")?
+    kwargs.set_item("hive_partitioning", scan.hive_enabled)?;
+    let frame = py
+        .import("polars")?
+        .getattr("scan_parquet")?
         .call((&scan.paths,), Some(&kwargs))?;
-    let nt = unoptimized_ldf(&frame)?.call_method0("visit")?;
-    nt.call_method0("view_current_node")?
-        .getattr("paths")?
-        .extract()
+    let visitor = unoptimized_ldf(&frame)?.call_method0("visit")?;
+    let node = visitor.call_method0("view_current_node")?;
+    scan.hive_columns = hive_columns(&node)?;
+    scan.paths = node.getattr("paths")?.extract()?;
+    Ok(())
 }
 
 impl<'py> Walker<'_, 'py> {
@@ -106,6 +114,7 @@ impl<'py> Walker<'_, 'py> {
             if let Some(scan) = self.ipc_scans.remove(&id) {
                 return Ok(PlanNode::Scan {
                     paths: scan.paths,
+                    hive_columns: scan.hive_columns,
                     scan_type: "ipc".into(),
                     schema,
                     predicate: None,
@@ -122,6 +131,7 @@ impl<'py> Walker<'_, 'py> {
             return Ok(PlanNode::Sink {
                 input: *input,
                 target_uri: None,
+                partition_keys: Vec::new(),
                 format: None,
                 schema: self.input_schema(&inputs),
             });
@@ -166,9 +176,12 @@ impl<'py> Walker<'_, 'py> {
                     size = size.saturating_add(*child_size);
                 }
                 sizes.insert(id, size);
+            } else if inputs.contains_key(&id) && !sizes.contains_key(&id) {
+                // An edge back to a pending ancestor is a cycle.
+                return Ok(BTreeMap::new());
             } else if let Entry::Vacant(entry) = inputs.entry(id) {
                 self.nt.call_method1("set_node", (id,))?;
-                let node = self.nt.call_method0("view_current_node");
+                let node = self.current_node()?;
                 if is_ipc(&node, py) {
                     ids.push(id);
                 }
@@ -199,8 +212,11 @@ impl<'py> Walker<'_, 'py> {
             let pattern = scan.has_glob_pattern();
             let directory = scan.has_local_directory();
             align |= pattern || directory;
-            if (scan.glob && pattern) || directory {
-                scan.paths = expand_local_paths(py, scan)?;
+            if (scan.glob && pattern) || directory || scan.hive_enabled == Some(true) {
+                if scan.paths.iter().any(|p| is_cloud_uri(p)) {
+                    return Ok(BTreeMap::new());
+                }
+                resolve_local_paths(py, scan)?;
             } else {
                 scan.paths = scan
                     .paths
@@ -377,7 +393,8 @@ fn align_ipc_scans(
                 }
             }
             next = serialized.next()?;
-            if next.row_index != first.row_index
+            if next.hive_columns != first.hive_columns
+                || next.row_index != first.row_index
                 || next.include_file_paths != first.include_file_paths
             {
                 return None;
@@ -388,6 +405,8 @@ fn align_ipc_scans(
             row_index: first.row_index,
             include_file_paths: first.include_file_paths,
             glob: first.glob,
+            hive_enabled: first.hive_enabled,
+            hive_columns: first.hive_columns,
         });
     }
     // Only use serialized metadata if the entire sequence agrees with the IR,
@@ -432,6 +451,8 @@ mod tests {
                 row_index: None,
                 include_file_paths: None,
                 glob: true,
+                hive_enabled: None,
+                hive_columns: Vec::new(),
             };
             assert!(scan.has_local_directory());
         }
