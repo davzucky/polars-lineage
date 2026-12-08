@@ -2,6 +2,7 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from threading import Thread
+from urllib.parse import parse_qs, urlsplit
 
 import polars as pl
 import pytest
@@ -19,14 +20,18 @@ def http_files() -> Iterator[str]:
         def respond(self, body: bool) -> None:
             raw = parquet.getvalue() if self.path.endswith(".parquet") else ipc.getvalue()
             if self.path.startswith("/bucket?list-type=2"):
+                prefix = parse_qs(urlsplit(self.path).query)["prefix"][0]
+                names = (
+                    ("partition=2024/a", "partition=2025/b") if prefix == "hive/" else ("a", "b")
+                )
                 entries = "".join(
-                    f"<Contents><Key>parts/{name}.ipc</Key>"
+                    f"<Contents><Key>{prefix}{name}.ipc</Key>"
                     "<LastModified>2026-01-01T00:00:00.000Z</LastModified>"
                     f"<Size>{len(raw)}</Size><ETag>fixture</ETag></Contents>"
-                    for name in ("a", "b")
+                    for name in names
                 )
                 raw = (
-                    "<ListBucketResult><Name>bucket</Name><Prefix>parts/</Prefix>"
+                    f"<ListBucketResult><Name>bucket</Name><Prefix>{prefix}</Prefix>"
                     f"<IsTruncated>false</IsTruncated>{entries}</ListBucketResult>"
                 ).encode()
             start, end = 0, len(raw) - 1

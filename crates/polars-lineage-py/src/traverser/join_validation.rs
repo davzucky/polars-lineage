@@ -65,7 +65,7 @@ impl Walker<'_, '_> {
                 Ok(())
             },
         )?;
-        if !complete || options.is_empty() {
+        if complete != super::SerializationStatus::Complete || options.is_empty() {
             return Ok(BTreeMap::new());
         }
         let mut pending = vec![self.root];
@@ -111,7 +111,7 @@ impl Walker<'_, '_> {
         allowed_opaque_expr: Option<&str>,
         byte_budget: usize,
         mut visit: impl FnMut(NodeId, &PyResult<Object<'_>>, &[NodeId]) -> PyResult<()>,
-    ) -> PyResult<bool> {
+    ) -> PyResult<super::SerializationStatus> {
         let mut bytes = 0usize;
         let mut frame_bytes = 0usize;
         let mut has_ipc = false;
@@ -245,21 +245,26 @@ impl Walker<'_, '_> {
                 Ok(fits && bytes.saturating_add(frame_bytes) <= byte_budget)
             })?;
         if !complete || frame_bytes.saturating_add(bytes) > byte_budget {
-            return Ok(false);
+            return Ok(super::SerializationStatus::Unavailable);
         }
         if !has_ipc {
-            return Ok(true);
+            return Ok(super::SerializationStatus::Complete);
         }
         if !self.folded_plan_ir_fits(byte_budget, 4)? {
-            return Ok(false);
+            return Ok(super::SerializationStatus::Unavailable);
         }
         // IPC's visitor hides scan options. An unused hive override can be large
         // even when absent from the output schema. Footer dictionaries add no
         // bytes to the serialized plan. Serializing the DSL runs no callbacks.
         let py = self.nt.py();
         let writer = Py::new(py, PlanWriter::buffered(ipc_recovery))?;
-        let result = self.serialize_plan("serialize_binary", writer.bind(py));
-        Ok(result? && writer.borrow(py).binary_fits_budget(4))
+        let status = self.serialize_plan_status("serialize_binary", writer.bind(py))?;
+        if status == super::SerializationStatus::Complete
+            && !writer.borrow(py).binary_fits_budget(4)
+        {
+            return Ok(super::SerializationStatus::Unavailable);
+        }
+        Ok(status)
     }
 
     fn charge_exprs(

@@ -165,6 +165,8 @@ pub enum PlanNode {
         predicate: Option<NamedExpr>,
         possible_hive: bool,
         #[serde(default)]
+        row_index: Option<String>,
+        #[serde(default)]
         include_file_paths: Option<String>,
         #[serde(default)]
         unknown_options: bool,

@@ -173,17 +173,12 @@ impl<'py> Walker<'_, 'py> {
                 .transpose()?
                 .map(|expr| self.named_expr(&expr, &schema))
                 .transpose()?;
-            let scan = self.ipc_scans.remove(&id);
-            let possible_hive = scan.as_ref().is_some_and(|s| {
-                s.hive_enabled == Some(true) && s.paths.iter().any(|p| is_cloud_uri(p))
-            });
-            let include_file_paths = scan.as_ref().and_then(|s| s.include_file_paths.clone());
-            let unknown_options = scan.is_none();
+            let scan = self.ipc_scans.get(&id);
             if let Some(scan) = scan.filter(|s| {
-                !possible_hive
-                    && !s.has_object_prefix()
-                    && !s.has_local_directory()
-                    && !(s.glob && s.has_glob_pattern() && s.paths.iter().any(|p| is_cloud_uri(p)))
+                let cloud = s.paths.iter().any(|p| is_cloud_uri(p));
+                !(s.has_object_prefix()
+                    || s.has_local_directory()
+                    || cloud && (s.hive_enabled == Some(true) || s.glob && s.has_glob_pattern()))
             }) {
                 return Ok(PlanNode::Scan {
                     physical_schemas: physical_schemas(
@@ -192,21 +187,46 @@ impl<'py> Walker<'_, 'py> {
                         &scan.paths,
                         !scan.hive_columns.is_empty(),
                     )?,
-                    paths: scan.paths,
-                    hive_columns: scan.hive_columns,
+                    paths: scan.paths.clone(),
+                    hive_columns: scan.hive_columns.clone(),
                     scan_type: "ipc".into(),
                     schema,
                     predicate,
-                    row_index: scan.row_index,
-                    include_file_paths: scan.include_file_paths,
+                    row_index: scan.row_index.clone(),
+                    include_file_paths: scan.include_file_paths.clone(),
                 });
             }
+            let options = if let Some(scan) = scan {
+                Some((
+                    scan.row_index.clone(),
+                    scan.include_file_paths.clone(),
+                    scan.hive_enabled != Some(false),
+                ))
+            } else if let Some(resolved) = self
+                .resolved
+                .as_ref()
+                .filter(|_| self.physical_ipc_reader == Some(id))
+            {
+                // A Polars 2.1 cloud credential builder blocks DSL serialization.
+                // The resolved physical reader identifies its generated columns.
+                let fields: Vec<_> = schema.iter().map(|f| f.name.as_str()).collect();
+                self.nt
+                    .py()
+                    .import("polars_lineage._plan_shape")?
+                    .call_method1("_ipc_physical_options", (resolved, fields))?
+                    .extract()?
+            } else {
+                None
+            };
+            let unknown_options = options.is_none();
+            let (row_index, include_file_paths, possible_hive) = options.unwrap_or_default();
             return Ok(PlanNode::UnresolvedIpcScan {
                 schema,
                 predicate,
                 possible_hive,
-                include_file_paths,
                 unknown_options,
+                row_index,
+                include_file_paths,
             });
         }
         if let (true, [input]) = (
@@ -267,7 +287,7 @@ impl<'py> Walker<'_, 'py> {
     }
 
     pub(super) fn read_ipc_scans(
-        &self,
+        &mut self,
         root: NodeId,
         postorder: &[PendingNode<'py>],
     ) -> PyResult<BTreeMap<NodeId, IpcScan>> {
@@ -308,14 +328,19 @@ impl<'py> Walker<'_, 'py> {
             }
         }
 
-        if sizes[&root] > MAX_EXPANDED_NODES
-            || !self.plan_serialization_preflight(
-                true,
-                None,
-                super::join_validation::SCAN_BYTE_BUDGET,
-                |_, _, _| Ok(()),
-            )?
-        {
+        if sizes[&root] > MAX_EXPANDED_NODES {
+            return Ok(BTreeMap::new());
+        }
+        let status = self.plan_serialization_preflight(
+            true,
+            None,
+            super::join_validation::SCAN_BYTE_BUDGET,
+            |_, _, _| Ok(()),
+        )?;
+        if status != super::SerializationStatus::Complete {
+            if let (super::SerializationStatus::PickleBlocked, [id]) = (status, ids.as_slice()) {
+                self.physical_ipc_reader = Some(*id);
+            }
             return Ok(BTreeMap::new());
         }
         // Only a clean serialization rules out PipeWithSchema before another
@@ -459,7 +484,7 @@ fn consistent_scans(
         .collect()
 }
 
-fn is_ipc(node: &PyResult<super::Object<'_>>, py: Python<'_>) -> bool {
+pub(super) fn is_ipc(node: &PyResult<super::Object<'_>>, py: Python<'_>) -> bool {
     node.as_ref().is_err_and(|error| {
         error.is_instance_of::<PyNotImplementedError>(py)
             && error

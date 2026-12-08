@@ -95,9 +95,11 @@ pub(crate) fn graph<'py>(
         explain_scope: ExplainScope::Plan,
         source_tags: BTreeMap::new(),
         ipc_scans: BTreeMap::new(),
+        physical_ipc_reader: None,
         join_validations: None,
         row_encoding_orders: None,
         arena_columns: None,
+        display_tokens: None,
     };
     let result = walker.walk(root, registry);
     let reset = walker.nt.call_method1("set_node", (root,));
@@ -194,9 +196,18 @@ struct Walker<'a, 'py> {
     explain_scope: ExplainScope,
     source_tags: BTreeMap<u128, SourceTag>,
     ipc_scans: BTreeMap<NodeId, IpcScan>,
+    physical_ipc_reader: Option<NodeId>,
     join_validations: Option<BTreeMap<NodeId, JoinValidation>>,
     row_encoding_orders: Option<expr::RowEncodingOrders>,
     arena_columns: Option<BTreeSet<String>>,
+    display_tokens: Option<Vec<(String, String)>>,
+}
+
+#[derive(PartialEq, Eq)]
+enum SerializationStatus {
+    Complete,
+    Unavailable,
+    PickleBlocked,
 }
 
 enum Visit<'py> {
@@ -237,8 +248,16 @@ impl<'py> Walker<'_, 'py> {
     }
 
     fn serialize_plan(&self, method: &str, writer: &Bound<'_, PlanWriter>) -> PyResult<bool> {
+        Ok(self.serialize_plan_status(method, writer)? == SerializationStatus::Complete)
+    }
+
+    fn serialize_plan_status(
+        &self,
+        method: &str,
+        writer: &Bound<'_, PlanWriter>,
+    ) -> PyResult<SerializationStatus> {
         if !self.frame.hasattr("_ldf")? {
-            return Ok(false);
+            return Ok(SerializationStatus::Unavailable);
         }
         let result = self
             .nt
@@ -249,7 +268,7 @@ impl<'py> Walker<'_, 'py> {
                 (self.frame.getattr("_ldf")?, method, writer),
             );
         match result {
-            Ok(_) => Ok(true),
+            Ok(_) => Ok(SerializationStatus::Complete),
             Err(err) => {
                 let py = self.nt.py();
                 let compute = py.import("polars.exceptions")?.getattr("ComputeError")?;
@@ -270,18 +289,21 @@ impl<'py> Walker<'_, 'py> {
                     ) || (is_compute
                         && message
                             .starts_with("serialization failed\n\nerror: invalid value write:")));
+                if is_compute && matches!(message, "python: ImportError: plan metadata recovery skips Python pickling"
+                    | "serialization failed\n\nerror: python: ImportError: plan metadata recovery skips Python pickling") {
+                    return Ok(SerializationStatus::PickleBlocked);
+                }
                 if writer_rejection
-                    || (unsupported && message == "serialization not supported for this 'opaque' function")
+                    || (unsupported
+                        && message == "serialization not supported for this 'opaque' function")
                     || (is_compute
                         && matches!(
                             message,
-                            "python: ImportError: plan metadata recovery skips Python pickling"
-                                | "serialization failed\n\nerror: python: ImportError: plan metadata recovery skips Python pickling"
-                                | "cannot serialize in-memory sink target"
+                            "cannot serialize in-memory sink target"
                                 | "serialization not supported for this 'opaque' function"
                         ))
                 {
-                    Ok(false)
+                    Ok(SerializationStatus::Unavailable)
                 } else {
                     Err(err)
                 }

@@ -16,6 +16,9 @@ pub(super) enum RowEncodingKey {
     NegatedColumn(String),
 }
 
+type DisplayToken = (String, String);
+type DisplayContext<'a> = (&'a BTreeMap<u128, SourceTag>, &'a [DisplayToken]);
+
 pub(super) type RowEncodingOrders = BTreeMap<Vec<RowEncodingKey>, Option<WindowOrderOptions>>;
 
 impl RowEncodingKey {
@@ -386,6 +389,104 @@ impl<'py> Walker<'_, 'py> {
         columns
     }
 
+    fn prepare_display(&mut self) -> PyResult<()> {
+        if self.display_tokens.is_some() {
+            return Ok(());
+        }
+        let current: NodeId = self.nt.call_method0("get_node")?.extract()?;
+        let multiline = |name: &str| name.contains(['\n', '\r']);
+        let mut tokens = BTreeSet::new();
+        let trustworthy = !self
+            .source_tags
+            .values()
+            .any(|tag| multiline(&tag.name) || tag.uri.as_deref().is_some_and(multiline))
+            && self.visit_plan_occurrences(self.root, |id, node, _, _| {
+                let Ok(node) = node else {
+                    if super::scan::is_ipc(node, self.nt.py()) {
+                        return Ok(self
+                            .ipc_scans
+                            .get(&id)
+                            .is_some_and(|scan| scan.paths.iter().all(|p| !multiline(p))));
+                    }
+                    return Ok(!node
+                        .as_ref()
+                        .unwrap_err()
+                        .is_instance_of::<pyo3::exceptions::PyValueError>(self.nt.py()));
+                };
+                match kind(node)?.as_str() {
+                    "Scan"
+                        if attr::<Vec<String>>(node, "paths")?
+                            .iter()
+                            .any(|p| multiline(p)) =>
+                    {
+                        return Ok(false)
+                    }
+                    "PythonScan"
+                        if super::opt_attr::<String>(node, "source_name")?
+                            .as_deref()
+                            .is_some_and(multiline) =>
+                    {
+                        return Ok(false)
+                    }
+                    "Sink" => {
+                        let payload: String = attr(node, "payload")?;
+                        let value = serde_json::from_str(&payload).map_err(|err| {
+                            pyo3::exceptions::PyValueError::new_err(err.to_string())
+                        })?;
+                        if super::sink_target(&value)
+                            .0
+                            .as_deref()
+                            .is_some_and(multiline)
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    "DataFrameScan" => {
+                        let names: Vec<String> =
+                            node.getattr("df")?.call_method0("columns")?.extract()?;
+                        if names
+                            .iter()
+                            .take(4)
+                            .any(|name| name.contains(['"', '\\', '\n', '\r']))
+                        {
+                            let mut shown: Vec<_> = names
+                                .iter()
+                                .take(4)
+                                .map(|name| format!("\"{name}\""))
+                                .collect();
+                            if names.len() > 4 {
+                                shown.push("...".into());
+                            }
+                            tokens.insert((
+                                format!("DF [{}]; PROJECT", shown.join(", ")),
+                                "DF []; PROJECT".into(),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                for expr in self.nt.call_method0("get_exprs")?.try_iter()? {
+                    let name: String = attr(&expr?, "output_name")?;
+                    if let Some(token) = escaped_token(".alias", &name) {
+                        tokens.insert(token);
+                    }
+                }
+                Ok(true)
+            })?;
+        self.nt.call_method1("set_node", (current,))?;
+        if !trustworthy {
+            self.explain_plan = Some(String::new());
+        } else if self.explain_plan.is_none() {
+            self.explain_plan = self
+                .resolved
+                .as_ref()
+                .map(|ldf| ldf.call_method0("describe_plan")?.extract::<String>())
+                .transpose()?;
+        }
+        self.display_tokens = Some(tokens.into_iter().collect());
+        Ok(())
+    }
+
     fn finish_opaque(
         &mut self,
         error: &str,
@@ -395,21 +496,7 @@ impl<'py> Walker<'_, 'py> {
         whole_expression: bool,
         next: &mut ExprId,
     ) -> PyResult<()> {
-        if self.explain_plan.is_none() {
-            // The private schema-cached frame owns the same resolved plan
-            // supplied to the visitor. Displaying it cannot resolve callbacks again.
-            let current: NodeId = self.nt.call_method0("get_node")?.extract()?;
-            let fits = self.visit_plan_occurrences(self.root, |_, _, _, _| Ok(true))?;
-            self.nt.call_method1("set_node", (current,))?;
-            self.explain_plan = Some(
-                self.resolved
-                    .as_ref()
-                    .filter(|_| fits)
-                    .map(|ldf| ldf.call_method0("describe_plan")?.extract::<String>())
-                    .transpose()?
-                    .unwrap_or_default(),
-            );
-        }
+        self.prepare_display()?;
         let markers: &[&str] = match error {
             "anonymousfunction" => &[".python_udf("],
             "binary expr" => &[".bin."],
@@ -441,7 +528,10 @@ impl<'py> Walker<'_, 'py> {
             explained_operands(
                 plan,
                 self.explain_scope,
-                &self.source_tags,
+                (
+                    &self.source_tags,
+                    self.display_tokens.as_deref().unwrap_or_default(),
+                ),
                 output_name,
                 markers,
                 fields,
@@ -637,7 +727,7 @@ impl<'py> Walker<'_, 'py> {
                 |_, _, _| Ok(()),
             )
             .and_then(|fits| {
-                if fits {
+                if fits == super::SerializationStatus::Complete {
                     self.folded_plan_ir_fits(super::join_validation::SCAN_BYTE_BUDGET, 4)
                 } else {
                     Ok(false)
@@ -1279,10 +1369,17 @@ pub(super) fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut Exp
 
 type Operand<'a> = (Option<&'a str>, Vec<String>, Option<String>);
 
+fn escaped_token(wrapper: &str, name: &str) -> Option<(String, String)> {
+    let quoted = Value::String(name.into()).to_string();
+    let raw = format!("{wrapper}(\"{name}\")");
+    let escaped = format!("{wrapper}({quoted})");
+    (raw != escaped).then_some((raw, escaped))
+}
+
 fn explained_operands<'a>(
     plan: &str,
     explain_scope: ExplainScope,
-    source_tags: &BTreeMap<u128, SourceTag>,
+    (source_tags, display_tokens): DisplayContext<'_>,
     output_name: &str,
     markers: &'a [&'a str],
     scope: &[FieldSchema],
@@ -1306,20 +1403,16 @@ fn explained_operands<'a>(
         .iter()
         .map(|field| ("col", field.name.as_str()))
         .chain(std::iter::once((".alias", output_name)))
-        .filter_map(|(wrapper, name)| {
-            let quoted = serde_json::Value::String(name.into()).to_string();
-            let raw = format!("{wrapper}(\"{name}\")");
-            let escaped = format!("{wrapper}({quoted})");
-            (raw != escaped).then_some((raw, escaped))
-        })
+        .filter_map(|(wrapper, name)| escaped_token(wrapper, name))
         .collect();
     let mut expressions = String::with_capacity(plan.len());
     let mut rest = plan;
-    while let Some(pos) = rest.find(['c', '.']) {
+    while let Some(pos) = rest.find(['c', '.', 'D']) {
         expressions.push_str(&rest[..pos]);
         rest = &rest[pos..];
         if let Some((raw, escaped)) = tokens
             .iter()
+            .chain(display_tokens)
             .filter(|(raw, _)| rest.starts_with(raw))
             .max_by_key(|(raw, _)| raw.len())
         {
@@ -1331,9 +1424,10 @@ fn explained_operands<'a>(
         }
     }
     expressions.push_str(rest);
+    expressions.push('\n');
 
     let mut recovered: Option<Vec<Operand<'a>>> = None;
-    let lines = expression_lines(&expressions, source_tags);
+    let lines = expression_lines(&expressions, source_tags)?;
     let scoped_line = if let ExplainScope::Operator {
         label,
         ordinal,
@@ -1453,23 +1547,25 @@ fn explained_operands<'a>(
     recovered
 }
 
-fn expression_lines<'a>(plan: &'a str, source_tags: &BTreeMap<u128, SourceTag>) -> Vec<&'a str> {
+fn expression_lines<'a>(
+    plan: &'a str,
+    source_tags: &BTreeMap<u128, SourceTag>,
+) -> Option<Vec<&'a str>> {
     let mut depth = None;
     let mut lines = Vec::new();
     let mut start = 0;
     let mut brackets = 0usize;
-    for end in punctuation(plan)
-        .filter_map(|(i, ch)| {
-            match ch {
-                '[' => brackets += 1,
-                ']' => brackets = brackets.saturating_sub(1),
-                '\n' if brackets == 0 => return Some(i),
-                _ => {}
-            }
-            None
-        })
-        .chain(std::iter::once(plan.len()))
-    {
+    // The terminal newline is visible to the lexer only outside a quoted string.
+    for (end, ch) in punctuation(plan) {
+        match ch {
+            '[' => brackets += 1,
+            ']' => brackets = brackets.checked_sub(1)?,
+            '\n' if brackets == 0 => {}
+            _ => continue,
+        }
+        if ch != '\n' {
+            continue;
+        }
         let line = &plan[start..end];
         start = end + 1;
         let trimmed = line.trim();
@@ -1490,7 +1586,7 @@ fn expression_lines<'a>(plan: &'a str, source_tags: &BTreeMap<u128, SourceTag>) 
         }
         lines.push(trimmed);
     }
-    lines
+    (start == plan.len()).then_some(lines)
 }
 
 /// Visit punctuation outside quoted strings and keep track of nesting depth.
@@ -2681,6 +2777,14 @@ mod display_tests {
     use super::punctuation;
 
     #[test]
+    fn unbalanced_suffix_invalidates_preceding_operator_lines() {
+        for suffix in ["extra]", "[unterminated", "\"unterminated"] {
+            let plan = format!("FILTER col(\"x\").python_udf()\nParquet SCAN [{suffix}]\n");
+            assert!(super::expression_lines(&plan, &Default::default()).is_none());
+        }
+    }
+
+    #[test]
     fn unescaped_closing_bracket_in_a_path_makes_filter_ordinal_ambiguous() {
         let plan = "Parquet SCAN [part]\nFILTER col(\"a\").python_udf()\nend.parquet]\nPROJECT */1 COLUMNS\nFILTER col(\"b\").python_udf()";
         assert!(super::explained_operands(
@@ -2690,7 +2794,7 @@ mod display_tests {
                 ordinal: 0,
                 expected: 1
             },
-            &Default::default(),
+            (&Default::default(), &[]),
             "a",
             &[".python_udf("],
             &[super::FieldSchema {
@@ -2717,7 +2821,7 @@ mod display_tests {
                 ordinal: 0,
                 expected: 1,
             },
-            &Default::default(),
+            (&Default::default(), &[]),
             "literal",
             &[".python_udf("],
             &[field],

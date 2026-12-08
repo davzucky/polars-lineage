@@ -1081,11 +1081,12 @@ impl Analyzer<'_> {
             } if inputs.is_empty() && !schema.is_empty() => {
                 // Some scans (for example CSV backed by BytesIO) expose a schema
                 // but no inspectable source handle.
-                self.opaque_scan(id, schema, description, false, None, false)
+                self.opaque_scan(id, schema, description, false, (None, None), false)
             }
             UnresolvedIpcScan {
                 predicate,
                 possible_hive,
+                row_index,
                 include_file_paths,
                 unknown_options,
                 ..
@@ -1095,7 +1096,7 @@ impl Analyzer<'_> {
                     schema,
                     "ipc scan",
                     *possible_hive,
-                    include_file_paths.as_deref(),
+                    (row_index.as_deref(), include_file_paths.as_deref()),
                     *unknown_options,
                 );
                 self.scan_filter(id, &mut value, predicate.as_ref())?;
@@ -2515,7 +2516,7 @@ impl Analyzer<'_> {
         schema: &[FieldSchema],
         description: &str,
         possible_hive: bool,
-        include_file_paths: Option<&str>,
+        (row_index, include_file_paths): (Option<&str>, Option<&str>),
         unknown_options: bool,
     ) -> NodeLineage {
         let dataset = parse_dataset_uri(None, &format!("scan_{id}"), None);
@@ -2533,11 +2534,14 @@ impl Analyzer<'_> {
         };
         let partition = possible_hive.then(|| path_origin("possible hive partition path"));
         let file_path = path_origin("source file path");
-        let generated: Vec<_> = include_file_paths.into_iter().collect();
+        let generated: Vec<_> = row_index.into_iter().chain(include_file_paths).collect();
         let mut value = self.source(vec![dataset], schema, &generated, &BTreeMap::new());
         let description = format!("inferred: {description}");
         for field in schema {
             let column = value.columns.get_mut(&field.name).expect("source schema");
+            if row_index == Some(&field.name) {
+                continue;
+            }
             if include_file_paths == Some(&field.name) {
                 *column = file_path.clone();
                 column.inferred = true;
