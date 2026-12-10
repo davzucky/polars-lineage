@@ -2764,7 +2764,7 @@ def test_scalar_list_selection_nulls_depend_on_input_presence(
     ("op", "variable_confidence", "fixed_confidence"),
     [
         pytest.param(lambda e: e.list.sort(), "exact", "exact", id="sort"),
-        pytest.param(lambda e: e.list.reverse(), "inferred", "exact", id="reverse"),
+        pytest.param(lambda e: e.list.reverse(), "exact", "exact", id="reverse"),
         pytest.param(lambda e: e.list.unique(), "exact", "exact", id="unique"),
         pytest.param(lambda e: e.list.drop_nulls(), "exact", "exact", id="drop_nulls"),
         pytest.param(lambda e: e.list.head(2), "exact", "exact", id="head"),
@@ -4352,7 +4352,7 @@ def test_recovered_list_reverse_observes_cross_branch_selection(
     assert nulls.collect().item() == reverse
     for query in (values, nulls):
         assert {"A.xs", "B.n", "B.s"} <= _round20_refs(query, validate_event)
-        assert json.loads(query.lineage.to_json())["fields"]["out"]["confidence"] == "inferred"
+        assert json.loads(query.lineage.to_json())["fields"]["out"]["confidence"] == "exact"
 
 
 @pytest.mark.parametrize("reverse", [False, True])

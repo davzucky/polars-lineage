@@ -27,7 +27,7 @@ def test_filtered_window_null_mask_keeps_predicate(select_null: bool, validate_e
 
 def test_recovered_struct_members_keep_parent_confidence(validate_event: Any) -> None:
     a = source(x=[2, 3], y=[4, 5]).with_columns(s=pl.struct("x", "y"))
-    recovered = pl.concat_list("s").list.agg(pl.element().reverse().first())
+    recovered = pl.concat_list("s").list.agg(pl.element().gather_every(1).first())
     for q in [
         a.select(out=recovered.struct.field("x")),
         a.select(s=recovered).unnest("s").select(out=X),
