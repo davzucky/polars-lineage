@@ -62,6 +62,7 @@ impl Walker<'_, '_> {
         node_kind: Option<&str>,
         node: &PyResult<super::Object<'_>>,
         bytes: &mut usize,
+        max_field_bytes: &mut usize,
         budget: usize,
     ) -> PyResult<bool> {
         if matches!(
@@ -94,6 +95,7 @@ impl Walker<'_, '_> {
             self.nt.call_method1("set_node", (id,))?;
         }
         for (name, dtype) in fields.iter() {
+            let before = *bytes;
             let name = name.cast_into::<PyString>()?;
             *bytes = bytes.saturating_add(json_string_bytes(name.to_str()?));
             if *bytes > budget
@@ -101,6 +103,7 @@ impl Walker<'_, '_> {
             {
                 return Ok(false);
             }
+            *max_field_bytes = (*max_field_bytes).max(*bytes - before);
         }
         Ok(true)
     }
@@ -127,6 +130,7 @@ impl Walker<'_, '_> {
         if frame_bytes > budget {
             return Ok(false);
         }
+        let mut max_field_bytes = 64usize;
         let mut last_expr: Option<ExprId> = None;
         // Only the private, optimization-disabled arena has a known layout.
         // A zero slice disconnects its input there. Audit those slots before
@@ -156,7 +160,9 @@ impl Walker<'_, '_> {
                 last_expr = last_expr.max(Some(id));
                 // Aliases live on expression roots even when absent from the final schema.
                 let name = expr.getattr("output_name")?.cast_into::<PyString>()?;
-                frame_bytes = frame_bytes.saturating_add(json_string_bytes(name.to_str()?));
+                let name_bytes = json_string_bytes(name.to_str()?);
+                max_field_bytes = max_field_bytes.max(name_bytes);
+                frame_bytes = frame_bytes.saturating_add(name_bytes);
                 if frame_bytes > budget {
                     return Ok(false);
                 }
@@ -167,6 +173,7 @@ impl Walker<'_, '_> {
                 node_kind.as_deref(),
                 &view,
                 &mut frame_bytes,
+                &mut max_field_bytes,
                 budget,
             )? {
                 return Ok(false);
@@ -247,6 +254,7 @@ impl Walker<'_, '_> {
                 return Ok(false);
             }
             let mut literal_bytes = 0usize;
+            let mut unresolved_fields = 0usize;
             for id in 0..=last_expr {
                 let expr = match visitor_result(
                     self.nt.call_method1("view_expression", (id,)),
@@ -258,10 +266,12 @@ impl Walker<'_, '_> {
                         let message = message.to_str()?;
                         literal_bytes = literal_bytes.saturating_add(json_string_bytes(message));
                         if message == "field" {
-                            let Some(name) = self.field_name(id)? else {
-                                return Ok(false);
-                            };
-                            literal_bytes = literal_bytes.saturating_add(json_string_bytes(&name));
+                            if let Some(name) = self.field_name(id)? {
+                                literal_bytes =
+                                    literal_bytes.saturating_add(json_string_bytes(&name));
+                            } else {
+                                unresolved_fields = unresolved_fields.saturating_add(1);
+                            }
                         }
                         if frame_bytes.saturating_add(literal_bytes) > budget {
                             return Ok(false);
@@ -270,25 +280,30 @@ impl Walker<'_, '_> {
                     }
                 };
                 let kind = kind(&expr)?;
-                if matches!(kind.as_str(), "Literal" | "Cast")
-                    && !charge_dictionaries(
+                if matches!(kind.as_str(), "Literal" | "Cast") {
+                    let before = frame_bytes;
+                    if !charge_dictionaries(
                         [expr.getattr("dtype")?],
                         &mut frame_bytes,
                         budget,
                         DtypeBudget::OwnedSchema,
-                    )?
-                {
-                    return Ok(false);
+                    )? {
+                        return Ok(false);
+                    }
+                    max_field_bytes = max_field_bytes.max(frame_bytes - before);
                 }
                 if matches!(kind.as_str(), "Alias" | "Column") {
                     let name = expr.getattr("name")?.cast_into::<PyString>()?;
-                    literal_bytes = literal_bytes.saturating_add(json_string_bytes(name.to_str()?));
+                    let name_bytes = json_string_bytes(name.to_str()?);
+                    max_field_bytes = max_field_bytes.max(name_bytes);
+                    literal_bytes = literal_bytes.saturating_add(name_bytes);
                 }
                 if kind == "StructEval" {
                     for item in expr.getattr("evaluation")?.try_iter()? {
                         let name = item?.getattr("output_name")?.cast_into::<PyString>()?;
-                        literal_bytes =
-                            literal_bytes.saturating_add(json_string_bytes(name.to_str()?));
+                        let name_bytes = json_string_bytes(name.to_str()?);
+                        max_field_bytes = max_field_bytes.max(name_bytes);
+                        literal_bytes = literal_bytes.saturating_add(name_bytes);
                         if frame_bytes.saturating_add(literal_bytes) > budget {
                             return Ok(false);
                         }
@@ -301,14 +316,28 @@ impl Walker<'_, '_> {
                     "StructEval" => &["variant"],
                     _ => &[],
                 };
+                let before_attrs = literal_bytes;
                 if !charge_attrs(&expr, attrs, &mut literal_bytes, budget)? {
                     return Ok(false);
+                }
+                if kind == "Function" {
+                    max_field_bytes = max_field_bytes.max(literal_bytes - before_attrs);
                 }
                 if kind == "Literal"
                     && !charge_literal(expr.getattr("value")?, &mut literal_bytes, budget)?
                 {
                     return Ok(false);
                 }
+                if frame_bytes.saturating_add(literal_bytes) > budget {
+                    return Ok(false);
+                }
+            }
+            if unresolved_fields > 0 {
+                // Polars 2.1 omits field names from get_dtype errors. A resolved
+                // field name must already appear in the plan's schemas, dtypes,
+                // aliases, or function metadata, so bound each by their maximum.
+                literal_bytes =
+                    literal_bytes.saturating_add(unresolved_fields.saturating_mul(max_field_bytes));
                 if frame_bytes.saturating_add(literal_bytes) > budget {
                     return Ok(false);
                 }

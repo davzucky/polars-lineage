@@ -100,6 +100,8 @@ pub(crate) fn graph<'py>(
         row_encoding_orders: None,
         arena_columns: None,
         display_tokens: None,
+        serialized_struct_evals: None,
+        recovered_field_names: BTreeMap::new(),
     };
     let result = walker.walk(root, registry);
     let reset = walker.nt.call_method1("set_node", (root,));
@@ -205,6 +207,8 @@ struct Walker<'a, 'py> {
     row_encoding_orders: Option<expr::RowEncodingOrders>,
     arena_columns: Option<BTreeSet<String>>,
     display_tokens: Option<Vec<(String, String)>>,
+    serialized_struct_evals: Option<Option<Vec<serde_json::Value>>>,
+    recovered_field_names: BTreeMap<ExprId, String>,
 }
 
 #[derive(PartialEq, Eq)]
