@@ -66,7 +66,7 @@ impl Walker<'_, '_> {
     ) -> PyResult<bool> {
         if matches!(
             node_kind,
-            Some("Filter" | "Slice" | "Sort" | "Distinct" | "Cache")
+            Some("Filter" | "Slice" | "Gather" | "Sort" | "Distinct" | "Cache")
         ) {
             return Ok(true);
         }
@@ -255,8 +255,14 @@ impl Walker<'_, '_> {
                     Ok(expr) => expr,
                     Err(error) => {
                         let message = error.value(self.nt.py()).str()?;
-                        literal_bytes =
-                            literal_bytes.saturating_add(json_string_bytes(message.to_str()?));
+                        let message = message.to_str()?;
+                        literal_bytes = literal_bytes.saturating_add(json_string_bytes(message));
+                        if message == "field" {
+                            let Some(name) = self.field_name(id)? else {
+                                return Ok(false);
+                            };
+                            literal_bytes = literal_bytes.saturating_add(json_string_bytes(&name));
+                        }
                         if frame_bytes.saturating_add(literal_bytes) > budget {
                             return Ok(false);
                         }
@@ -278,10 +284,21 @@ impl Walker<'_, '_> {
                     let name = expr.getattr("name")?.cast_into::<PyString>()?;
                     literal_bytes = literal_bytes.saturating_add(json_string_bytes(name.to_str()?));
                 }
+                if kind == "StructEval" {
+                    for item in expr.getattr("evaluation")?.try_iter()? {
+                        let name = item?.getattr("output_name")?.cast_into::<PyString>()?;
+                        literal_bytes =
+                            literal_bytes.saturating_add(json_string_bytes(name.to_str()?));
+                        if frame_bytes.saturating_add(literal_bytes) > budget {
+                            return Ok(false);
+                        }
+                    }
+                }
                 let attrs: &[&str] = match kind.as_str() {
                     "Function" => &["function_data", "options"],
                     "SortBy" => &["sort_options", "by"],
                     "Agg" => &["name", "options"],
+                    "StructEval" => &["variant"],
                     _ => &[],
                 };
                 if !charge_attrs(&expr, attrs, &mut literal_bytes, budget)? {

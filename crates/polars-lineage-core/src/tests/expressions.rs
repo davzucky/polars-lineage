@@ -1591,6 +1591,7 @@ fn nested_list_comparisons_observe_only_inner_order() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             function("ListFunction.Get", vec![8, 6]),
             function("ListFunction.CountMatches", vec![5, 9]),
@@ -1812,6 +1813,7 @@ fn stable_sort_keys_keep_identity_only_when_the_ir_captures_it() {
         is_series: false,
         known_len: None,
         non_null: Some(true),
+        all_null: false,
     };
     graph.exprs.insert(13, bound("5".into()));
     graph.exprs.insert(14, bound("10".into()));
@@ -2003,6 +2005,7 @@ fn list_set_union_preserves_outer_order_from_either_operand() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             function("ListFunction.SetOperation", vec![3, 4]),
             function("ListFunction.SetOperation", vec![4, 3]),
@@ -2582,6 +2585,7 @@ fn ordered_exploded_window_sum_distinguishes_float_and_exact_inputs() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             ExprNode::BinaryExpr {
                 left: 3,
@@ -2922,6 +2926,7 @@ fn window_reductions_observe_operand_dtype() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             binary("Operator.Plus", 3),
             binary("Operator.Plus", 4),
@@ -3132,6 +3137,7 @@ fn float_literal_reductions_do_not_observe_frame_sort() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             sum(2),
             ExprNode::BinaryExpr {
@@ -3151,6 +3157,7 @@ fn float_literal_reductions_do_not_observe_frame_sort() {
                 is_series: true,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             sum(8),
         ],
@@ -4263,6 +4270,7 @@ fn unique_literal_series_keeps_alignment_without_reading_frame_order() {
             is_series: true,
             known_len: Some(3),
             non_null: Some(true),
+            all_null: false,
         },
         ExprNode::Function {
             name: "unique_stable".into(),
@@ -4484,6 +4492,7 @@ fn materialized_reverse_respects_row_and_partition_boundaries() {
                 is_series: true,
                 known_len: Some(3),
                 non_null: Some(true),
+                all_null: false,
             },
             reverse(10),
             col("rx"),
@@ -4527,6 +4536,7 @@ fn materialized_reverse_respects_row_and_partition_boundaries() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             ExprNode::Function {
                 name: "RangeFunction.IntRange".into(),
@@ -4692,6 +4702,7 @@ fn list_aggregation_height_distinguishes_anchored_and_broadcast_bodies() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(false),
+                all_null: false,
             },
             ExprNode::Cast {
                 source_dtype: None,
@@ -4709,6 +4720,7 @@ fn list_aggregation_height_distinguishes_anchored_and_broadcast_bodies() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             ExprNode::ListAgg {
                 input: 15,
@@ -4725,6 +4737,7 @@ fn list_aggregation_height_distinguishes_anchored_and_broadcast_bodies() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             ExprNode::Agg {
                 name: "sum".into(),
@@ -4758,6 +4771,7 @@ fn list_aggregation_height_distinguishes_anchored_and_broadcast_bodies() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
         ],
     );
@@ -4845,6 +4859,7 @@ fn nonlocal_series_keep_alignment_through_projections() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             ExprNode::Function {
                 name: "RangeFunction.IntRange".into(),
@@ -5057,6 +5072,7 @@ fn scattered_windows_and_series_selections_preserve_pairing_dependencies() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
         ],
     );
@@ -5152,6 +5168,7 @@ fn positional_group_reductions_track_partition_membership() {
                 is_series: true,
                 known_len: Some(3),
                 non_null: Some(true),
+                all_null: false,
             },
             col("z"),
             sum(3),
@@ -5246,6 +5263,7 @@ fn scoped_projected_column_counts_sibling_expansion() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
         ],
     );
@@ -5532,6 +5550,7 @@ fn literal_list_bodies_distinguish_broadcasts_from_fixed_outer_height() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             ExprNode::Element,
             ExprNode::Agg {
@@ -5672,6 +5691,7 @@ fn group_reductions_only_observe_order_that_pairs_payloads_with_keys() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
         ],
     );
@@ -5683,6 +5703,7 @@ fn group_reductions_only_observe_order_that_pairs_payloads_with_keys() {
             is_series: false,
             known_len: None,
             non_null: Some(true),
+            all_null: false,
         },
     );
     for (input_node, payload, key, reduction, arg, expected) in [
@@ -5878,6 +5899,7 @@ fn select_height_broadcasts_singletons_and_is_fixed_by_non_singletons() {
         is_series: false,
         known_len: None,
         non_null: Some(true),
+        all_null: false,
     };
     let cols = ["x", "keep", "n", "idx", "m", "l"];
     let mut graph = plan(
@@ -5915,6 +5937,7 @@ fn select_height_broadcasts_singletons_and_is_fixed_by_non_singletons() {
                 is_series: true,
                 known_len: Some(3),
                 non_null: Some(true),
+                all_null: false,
             },
             ExprNode::Agg {
                 name: "sum".into(),
@@ -5938,6 +5961,7 @@ fn select_height_broadcasts_singletons_and_is_fixed_by_non_singletons() {
                 is_series: true,
                 known_len: None,
                 non_null: Some(false),
+                all_null: false,
             },
             ExprNode::Element,
             agg("sum", 16),
@@ -6134,6 +6158,7 @@ fn fixed_height_window_count_still_reads_partition_keys() {
                 is_series: true,
                 known_len: Some(4),
                 non_null: Some(true),
+                all_null: false,
             },
             ExprNode::BinaryExpr {
                 left: 1,
@@ -6217,6 +6242,7 @@ fn reversing_then_selecting_preserves_the_order_of_operations() {
             is_series: false,
             known_len: None,
             non_null: Some(true),
+            all_null: false,
         },
         function("ListFunction.Get", vec![3, 4], FunctionHeight::Elementwise),
     ]);

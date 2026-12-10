@@ -519,6 +519,7 @@ impl<'a> BinaryPlan<'a> {
                                 key,
                                 "dsl"
                                     | "input"
+                                    | "idxs"
                                     | "inputs"
                                     | "input_left"
                                     | "input_right"
@@ -1159,7 +1160,7 @@ impl Parser {
             }
             (Plan, _) => Node(None),
             // Polars writes left before right and sequences inputs in traversal order.
-            (Node(_), "dsl" | "input" | "input_left" | "input_right") => Plan,
+            (Node(_), "dsl" | "input" | "idxs" | "input_left" | "input_right") => Plan,
             (Node(_), "inputs" | "contexts") => Plans,
             (Node(Some(id)), "options") => Options(id),
             (Options(id), "args") => Args(id),

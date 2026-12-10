@@ -277,6 +277,13 @@ pub enum PlanNode {
         len: Option<usize>,
         schema: Vec<FieldSchema>,
     },
+    Gather {
+        input: NodeId,
+        idxs: NodeId,
+        #[serde(default)]
+        null_on_oob: bool,
+        schema: Vec<FieldSchema>,
+    },
     Cache {
         input: NodeId,
         cache_id: u128,
@@ -329,6 +336,7 @@ impl PlanNode {
             | Self::Distinct { schema, .. }
             | Self::Sort { schema, .. }
             | Self::Slice { schema, .. }
+            | Self::Gather { schema, .. }
             | Self::Cache { schema, .. }
             | Self::MapFunction { schema, .. }
             | Self::Reduce { schema, .. }
@@ -363,6 +371,7 @@ pub struct WindowOrderOptions {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ExprNode {
     Column(String),
+    Field(String),
     Element,
     ListAgg {
         input: ExprId,
@@ -379,6 +388,8 @@ pub enum ExprNode {
         known_len: Option<usize>,
         #[serde(skip_serializing_if = "Option::is_none")]
         non_null: Option<bool>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        all_null: bool,
     },
     Alias {
         expr: ExprId,
@@ -449,6 +460,12 @@ pub enum ExprNode {
     StructField {
         expr: ExprId,
         name: String,
+    },
+    StructEval {
+        expr: ExprId,
+        evaluation: Vec<NamedExpr>,
+        #[serde(default)]
+        with_fields: bool,
     },
     Sort {
         expr: ExprId,
@@ -542,7 +559,7 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
-type LiteralFields = (String, String, bool, Option<usize>, Option<bool>);
+type LiteralFields = (String, String, bool, Option<usize>, Option<bool>, bool);
 
 fn deserialize_literal<'de, D>(deserializer: D) -> Result<LiteralFields, D::Error>
 where
@@ -556,6 +573,8 @@ where
         is_series: bool,
         known_len: Option<usize>,
         non_null: Option<bool>,
+        #[serde(default)]
+        all_null: bool,
     }
 
     let literal = Literal::deserialize(deserializer)?;
@@ -603,5 +622,6 @@ where
         literal.is_series,
         literal.known_len,
         non_null,
+        literal.all_null,
     ))
 }

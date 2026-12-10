@@ -100,7 +100,7 @@ pub(super) struct Provenance {
     // Endpoint provenance for a sorted struct materialized by a projection.
     pub struct_endpoint: Option<StructEndpoint>,
     // Uncertainty about the container can affect any extracted member.
-    struct_container_inferred: bool,
+    pub(super) struct_container_inferred: bool,
     // An opaque choice can contribute to any field, even one introduced later.
     pub opaque_members: Option<Rc<Self>>,
     // Some(empty) means the list length is independent of input values.
@@ -272,6 +272,76 @@ impl Provenance {
         value.members = Some(Rc::new(fields));
         value.outer_non_null = true;
         value
+    }
+
+    pub fn struct_outer_null_mask(&self) -> Option<Self> {
+        if self.outer_non_null {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if let Some(mask) = &self.outer_nulls {
+            let m = if self.has_positional_null_mask {
+                mask.as_ref().clone().observe_row_order()
+            } else {
+                mask.as_ref().clone()
+            };
+            parts.push(m);
+        } else {
+            parts.push(
+                self.value_paths()
+                    .indirect(TransformationSubtype::Conditional, "null struct"),
+            );
+        }
+        if let Some(control) = &self.nullability {
+            parts.push(control.as_ref().clone());
+        }
+        if let Some(control) = &self.exposed_nullability {
+            parts.push(control.as_ref().clone());
+        }
+        let padding = self.null_padding();
+        if !padding.is_empty() {
+            parts.push(padding);
+        }
+        Some(Self::merge(parts))
+    }
+
+    pub fn apply_container_validity(mut self, receiver: &Self) -> Self {
+        self.struct_container_inferred |= receiver.struct_container_inferred;
+        self.inferred |= receiver.struct_container_inferred;
+        self.outer_non_null = receiver.outer_non_null;
+        if !receiver.outer_non_null {
+            self.outer_nulls = receiver
+                .outer_nulls
+                .clone()
+                .or_else(|| Some(Rc::new(receiver.value_paths())));
+            self.has_positional_null_mask = receiver.has_positional_null_mask;
+            self.positional_shift_nulls = receiver.positional_shift_nulls;
+            self.null_mask_order = receiver.null_mask_order.clone();
+        }
+        if let Some(control) = &receiver.nullability {
+            self = self.with_nullability(control);
+        }
+        if let Some(control) = &receiver.null_padding {
+            self = self.with_padding(control, receiver.padding_position, receiver.padding_group);
+            self.padding_base_non_null = receiver.padding_base_non_null;
+        }
+        if receiver.exposed_nullability.is_some() {
+            self.outer_non_null = false;
+            Self::merge_nullability(
+                &mut self.exposed_nullability,
+                receiver.exposed_nullability.clone(),
+            );
+        }
+        if let Some(order) = &receiver.row_order {
+            self.defer_row_order(order.as_ref().clone());
+        }
+        self
+    }
+
+    pub fn has_deferred_nulls(&self) -> bool {
+        self.nullability.is_some()
+            || self.null_padding.is_some()
+            || self.exposed_nullability.is_some()
     }
 
     // Replace the value paths while retaining the container's deferred validity and order.

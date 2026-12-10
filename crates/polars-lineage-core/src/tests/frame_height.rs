@@ -34,6 +34,7 @@ fn series(len: usize) -> ExprNode {
         is_series: true,
         known_len: Some(len),
         non_null: Some(true),
+        all_null: false,
     }
 }
 
@@ -118,6 +119,7 @@ fn fixed_projections_preserve_membership_for_value_dependent_counts() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
         ],
     );
@@ -1163,6 +1165,7 @@ fn zero_width_explode_and_zero_length_slice_ignore_unknown_input_height() {
                 is_series: false,
                 known_len: Some(0),
                 non_null: Some(true),
+                all_null: false,
             },
             ExprNode::Len,
             ExprNode::Literal {
@@ -1171,6 +1174,7 @@ fn zero_width_explode_and_zero_length_slice_ignore_unknown_input_height() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             ExprNode::Slice {
                 input: 1,
@@ -1691,6 +1695,7 @@ fn padding_pairs_observe_alignment_and_zero_padding_survives_projection() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             col("v"),
             agg("sum", 28),
@@ -1996,6 +2001,7 @@ fn sorted_padding_and_zero_masks_survive_materialization() {
         is_series: false,
         known_len: None,
         non_null: Some(true),
+        all_null: false,
     };
     let mut graph = plan(
         [
@@ -2665,6 +2671,7 @@ fn padded_mask_wrappers_and_tied_extrema_observe_horizontal_height() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             function("shift", vec![0, 3], FunctionHeight::Preserving),
             function("fill_null", vec![5, 4], FunctionHeight::Elementwise),
@@ -3074,6 +3081,7 @@ fn false_filter_discards_payload_and_height_but_keeps_join_keys() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             ExprNode::Alias {
                 expr: 1,
@@ -3264,6 +3272,7 @@ fn union_counts_separate_null_and_non_null_membership() {
             is_series: false,
             known_len: None,
             non_null: Some(false),
+            all_null: false,
         },
     );
     graph.nodes.insert(1, select(0, &[("j", 1), ("keep", 0)]));
@@ -3287,6 +3296,7 @@ fn preserving_trailing_padding_requires_the_original_null_mask() {
         is_series: false,
         known_len: None,
         non_null: Some(true),
+        all_null: false,
     };
     let result = analyze(&plan(
         [
@@ -3350,6 +3360,7 @@ fn preserving_trailing_padding_requires_the_original_null_mask() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(false),
+                all_null: false,
             },
             function("coalesce", vec![3, 10], Elementwise),
             function("fill_null", vec![3, 10], Elementwise),
@@ -3416,6 +3427,7 @@ fn grouped_range_extrema_observe_ties_after_padding() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             ExprNode::Len,
             ExprNode::Function {
@@ -3583,6 +3595,7 @@ fn non_null_float_arithmetic_can_make_nan_without_making_nulls() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             binary("Minus", 2, 3),
             binary("Modulus", 4, 4),
@@ -3622,6 +3635,7 @@ fn null_rejecting_filters_drop_padding_but_null_accepting_filters_keep_it() {
         is_series: false,
         known_len: None,
         non_null: Some(false),
+        all_null: false,
     };
     let mut graph = plan(
         [
@@ -3644,6 +3658,7 @@ fn null_rejecting_filters_drop_padding_but_null_accepting_filters_keep_it() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(true),
+                all_null: false,
             },
             literal(),
             ExprNode::Function {
@@ -3667,6 +3682,7 @@ fn null_rejecting_filters_drop_padding_but_null_accepting_filters_keep_it() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(false),
+                all_null: false,
             },
             binary("EqValidity", 4, 12),
             null,

@@ -298,9 +298,18 @@ impl Walker<'_, '_> {
                 {
                     Ok(expr) => expr,
                     Err(error) => {
+                        let display = error.value(self.nt.py()).str()?;
+                        let display = display.to_str()?;
+                        if display == "field" {
+                            if let Some(name) = self.field_name(id)? {
+                                *bytes = bytes.saturating_add(json_string_bytes(&name));
+                                if *bytes <= SCAN_BYTE_BUDGET {
+                                    continue;
+                                }
+                            }
+                            return Ok(false);
+                        }
                         if let Some(allowed) = allowed_opaque_expr {
-                            let display = error.value(self.nt.py()).str()?;
-                            let display = display.to_str()?;
                             *bytes = bytes.saturating_add(json_string_bytes(display));
                             if display == allowed && *bytes <= SCAN_BYTE_BUDGET {
                                 continue;
@@ -341,6 +350,18 @@ impl Walker<'_, '_> {
                     )? =>
                 {
                     return Ok(false);
+                }
+                "StructEval" => {
+                    for item in expr.getattr("evaluation")?.try_iter()? {
+                        let name = item?.getattr("output_name")?.cast_into::<PyString>()?;
+                        *bytes = bytes.saturating_add(json_string_bytes(name.to_str()?));
+                        if *bytes > SCAN_BYTE_BUDGET {
+                            return Ok(false);
+                        }
+                    }
+                    if !charge_attrs(&expr, &["variant"], bytes, SCAN_BYTE_BUDGET)? {
+                        return Ok(false);
+                    }
                 }
                 _ => {}
             }

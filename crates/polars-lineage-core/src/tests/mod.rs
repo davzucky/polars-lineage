@@ -1,5 +1,6 @@
 mod expressions;
 mod frame_height;
+mod gather_and_struct_eval;
 mod joins;
 mod operators;
 mod round53;
@@ -50,6 +51,7 @@ fn literal() -> ExprNode {
         is_series: false,
         known_len: None,
         non_null: Some(true),
+        all_null: false,
     }
 }
 

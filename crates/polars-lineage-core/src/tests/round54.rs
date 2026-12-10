@@ -22,6 +22,7 @@ fn zero() -> ExprNode {
         is_series: false,
         known_len: None,
         non_null: Some(true),
+        all_null: false,
     }
 }
 
@@ -67,6 +68,7 @@ fn positioned_window_masks_survive_value_transforms_and_projection() {
                     is_series: false,
                     known_len: None,
                     non_null: Some(false),
+                    all_null: false,
                 },
                 function("fill_null", vec![0, 3], Elementwise),
                 agg("first", 15),

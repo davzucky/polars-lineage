@@ -314,11 +314,11 @@ def test_unnest_preserves_cast_member_provenance(separator: str | None) -> None:
 @pytest.mark.parametrize(
     ("update", "expected"),
     [
-        (pl.col("c"), {"record__a": {"record", "c"}, "record__c": {"record", "c"}}),
+        (pl.col("c"), {"record__a": {"record"}, "record__c": {"record", "c"}}),
         (pl.field("a") + 1, {"record__a": {"record"}}),
     ],
 )
-def test_unnest_of_struct_with_fields_stays_inferred(
+def test_unnest_of_struct_with_fields_preserves_exact_member_provenance(
     update: pl.Expr, expected: dict[str, set[str]], validate_event: Any
 ) -> None:
     frame = pl.LazyFrame({"record": [{"a": 1}], "c": [2], "unused": [3]})
@@ -331,8 +331,24 @@ def test_unnest_of_struct_with_fields_stays_inferred(
         _validated_facet(query, validate_event)
         fields = json.loads(query.lineage.to_json())["fields"]
         for name, inputs in expected.items():
-            assert fields[name]["confidence"] == "inferred"
+            assert fields[name]["confidence"] == "exact"
             assert {dep["field"] for dep in fields[name]["input_fields"]} == inputs
+
+
+def test_unnest_of_opaque_struct_stays_inferred(validate_event: Any) -> None:
+    frame = pl.LazyFrame({"record": [{"a": 1}], "c": [2], "unused": [3]})
+    updated = frame.with_columns(
+        pl.col("record").map_elements(
+            lambda x: x, return_dtype=pl.Struct({"a": pl.Int64})
+        )
+    )
+    unnested = updated.unnest("record", separator="__")
+    selected = updated.select(record__a=pl.col("record").struct.field("a"))
+    for query in (unnested, selected):
+        _validated_facet(query, validate_event)
+        fields = json.loads(query.lineage.to_json())["fields"]
+        assert fields["record__a"]["confidence"] == "inferred"
+        assert {dep["field"] for dep in fields["record__a"]["input_fields"]} == {"record"}
 
 
 def test_literal_struct_field_has_exact_empty_provenance(validate_event: Any) -> None:

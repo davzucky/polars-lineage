@@ -148,6 +148,10 @@ fn normalize_node_ids(plan: &mut PlanGraph, offset: usize) {
                     *input_left -= offset;
                     *input_right -= offset;
                 }
+                Gather { input, idxs, .. } => {
+                    *input -= offset;
+                    *idxs -= offset;
+                }
                 Union { inputs, .. } | HConcat { inputs, .. } | Opaque { inputs, .. } => {
                     for input in inputs {
                         *input -= offset;
@@ -315,6 +319,9 @@ impl<'py> Walker<'_, 'py> {
         match node {
             Ok(node) if matches!(kind(node)?.as_str(), "Join" | "MergeSorted") => {
                 Ok(vec![attr(node, "input_left")?, attr(node, "input_right")?])
+            }
+            Ok(node) if kind(node)?.as_str() == "Gather" => {
+                Ok(vec![attr(node, "input")?, attr(node, "idxs")?])
             }
             _ => self.nt.call_method0("get_inputs")?.extract(),
         }
@@ -740,6 +747,12 @@ impl<'py> Walker<'_, 'py> {
                 input: attr(node, "input")?,
                 offset: attr(node, "offset")?,
                 len: attr(node, "len")?,
+                schema,
+            },
+            "Gather" => PlanNode::Gather {
+                input: attr(node, "input")?,
+                idxs: attr(node, "idxs")?,
+                null_on_oob: attr(node, "null_on_oob")?,
                 schema,
             },
             "MapFunction" => self.map_function(node, schema)?,
