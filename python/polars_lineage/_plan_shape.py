@@ -1,6 +1,7 @@
 """Access the Polars node visitor with optimizations disabled."""
 
 import builtins
+import io
 import re
 from functools import cache
 from types import FunctionType
@@ -148,3 +149,97 @@ def _ipc_physical_options(
             index, path = generated.pop()
             result[i] = index, path, any(hive for _, _, hive in candidates)
     return result
+
+
+def _dtype_inspection(dtype: Any) -> tuple[str | None, bool]:
+    """Return (immediate_verdict, needs_value_scan)."""
+    if isinstance(dtype, pl.Object):
+        return ("unverified", False)
+    if isinstance(dtype, (pl.String, pl.Binary, pl.Categorical, pl.Enum)):
+        return (None, True)
+    if isinstance(dtype, (pl.List, pl.Array)):
+        inner = dtype.inner
+        return _dtype_inspection(inner) if inner is not None else ("unverified", False)
+    if isinstance(dtype, pl.Struct):
+        needs_scan = False
+        for field in dtype.fields:
+            if (
+                '"' in field.name
+                or "\n" in field.name
+                or "\r" in field.name
+                or field.name.endswith("\\")
+            ):
+                return ("unsafe_quote", False)
+            verdict, scan = _dtype_inspection(field.dtype)
+            if verdict is not None:
+                return (verdict, False)
+            needs_scan = needs_scan or scan
+        return (None, needs_scan)
+    return (None, False)
+
+
+def _ipc_series_display_safety(data: bytes) -> str:
+    """Classify a serialized literal IPC stream as 'safe', 'unsafe_quote', or 'unverified'."""
+    try:
+        df = pl.read_ipc_stream(io.BytesIO(data))
+    except Exception:
+        return "unverified"
+    if df.width != 1:
+        return "unverified"
+    series = df.to_series(0)
+    verdict, needs_scan = _dtype_inspection(series.dtype)
+    if verdict is not None:
+        return verdict
+    if not needs_scan:
+        return "safe"
+    budget = 4096
+    if series.len() > budget:
+        return "unverified"
+    remaining = budget
+    stack: list[Any] = [series]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, pl.Series):
+            n = item.len()
+            if n > remaining:
+                return "unverified"
+            remaining -= n
+            for i in range(n):
+                val = item[i]
+                if isinstance(val, str):
+                    if '"' in val or "\n" in val or "\r" in val or val.endswith("\\"):
+                        return "unsafe_quote"
+                elif isinstance(val, bytes):
+                    if b'"' in val or b"\n" in val or b"\r" in val or val.endswith(b"\\"):
+                        return "unsafe_quote"
+                elif isinstance(val, (pl.Series, list, dict)):
+                    stack.append(val)
+        elif isinstance(item, list):
+            n = len(item)
+            if n > remaining:
+                return "unverified"
+            remaining -= n
+            for val in item:
+                if isinstance(val, str):
+                    if '"' in val or "\n" in val or "\r" in val or val.endswith("\\"):
+                        return "unsafe_quote"
+                elif isinstance(val, bytes):
+                    if b'"' in val or b"\n" in val or b"\r" in val or val.endswith(b"\\"):
+                        return "unsafe_quote"
+                elif isinstance(val, (pl.Series, list, dict)):
+                    stack.append(val)
+        elif isinstance(item, dict):
+            n = len(item)
+            if n > remaining:
+                return "unverified"
+            remaining -= n
+            for val in item.values():
+                if isinstance(val, str):
+                    if '"' in val or "\n" in val or "\r" in val or val.endswith("\\"):
+                        return "unsafe_quote"
+                elif isinstance(val, bytes):
+                    if b'"' in val or b"\n" in val or b"\r" in val or val.endswith(b"\\"):
+                        return "unsafe_quote"
+                elif isinstance(val, (pl.Series, list, dict)):
+                    stack.append(val)
+    return "safe"

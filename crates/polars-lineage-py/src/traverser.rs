@@ -101,6 +101,7 @@ pub(crate) fn graph<'py>(
         arena_columns: None,
         display_tokens: None,
         serialized_struct_evals: None,
+        serialized_eval_safety: None,
         recovered_field_names: BTreeMap::new(),
     };
     let result = walker.walk(root, registry);
@@ -208,6 +209,7 @@ struct Walker<'a, 'py> {
     arena_columns: Option<BTreeSet<String>>,
     display_tokens: Option<Vec<(String, String)>>,
     serialized_struct_evals: Option<Option<Vec<serde_json::Value>>>,
+    serialized_eval_safety: Option<expr::SerializedEvalSafety>,
     recovered_field_names: BTreeMap<ExprId, String>,
 }
 

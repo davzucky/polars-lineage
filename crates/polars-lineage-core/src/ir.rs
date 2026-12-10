@@ -377,6 +377,10 @@ pub enum ExprNode {
         input: ExprId,
         function: ExprId,
     },
+    ListEval {
+        input: ExprId,
+        function: ExprId,
+    },
     #[serde(deserialize_with = "deserialize_literal")]
     Literal {
         value: String,
@@ -531,25 +535,41 @@ impl ExprNode {
             }
             | Self::Cast { .. }
             | Self::BinaryExpr { .. }
+            | Self::Ternary { .. }
             | Self::Struct { .. }
+            | Self::StructField { .. }
             | Self::Alias { .. } => true,
             Self::Function {
                 name,
                 height: FunctionHeight::Elementwise,
                 ..
-            } => matches!(
-                name.as_str(),
-                "BooleanFunction.IsNull"
-                    | "ListFunction.Length"
-                    | "ListEvalBroadcast"
-                    | "fill_null"
-                    | "abs"
-                    | "negate"
-                    | "StringFunction.Uppercase"
-                    | "StringFunction.Lowercase"
-                    | "StringFunction.Contains"
-                    | "StringFunction.ToInteger"
-            ),
+            } => {
+                matches!(
+                    name.as_str(),
+                    "BooleanFunction.IsNull"
+                        | "BooleanFunction.IsNotNull"
+                        | "BooleanFunction.IsNan"
+                        | "BooleanFunction.IsNotNan"
+                        | "BooleanFunction.Not"
+                        | "ListFunction.Length"
+                        | "ArrayFunction.Length"
+                        | "ListEvalBroadcast"
+                        | "StructFunction.MapFieldNames"
+                        | "fill_null"
+                        | "coalesce"
+                        | "abs"
+                        | "negate"
+                        | "round"
+                        | "clip"
+                ) || (name.starts_with("StringFunction.")
+                    && !matches!(
+                        name.as_str(),
+                        "StringFunction.ConcatVertical"
+                            | "StringFunction.ContainsAny"
+                            | "StringFunction.ReplaceMany"
+                    ))
+                    || name.starts_with("TemporalFunction.")
+            }
             _ => false,
         }
     }

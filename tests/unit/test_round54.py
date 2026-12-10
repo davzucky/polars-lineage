@@ -139,7 +139,7 @@ def test_nonnull_gather_tracks_height_beyond_the_first_index(validate_event: Any
 
 def test_struct_validity_uses_container_confidence(validate_event: Any) -> None:
     a = source(x=[2, 3], y=[4, 5]).with_columns(s=pl.struct("x", "y"))
-    recovered = pl.concat_list("s").list.agg(pl.element().reverse().first())
+    recovered = pl.concat_list("s").list.agg(pl.element().gather_every(1).first())
     packed = pl.struct(clean=X, uncertain=recovered)
     for query, expected in [
         (a.select(out=packed.null_count()), [0]),

@@ -44,7 +44,7 @@ def test_selected_window_null_mask_observes_order(flip: bool, validate_event: An
 
 def test_struct_sibling_confidence_is_independent(validate_event: Any) -> None:
     a = source(x=[2, 3], y=[4, 5]).with_columns(s=pl.struct("x", "y"))
-    recovered = pl.concat_list("s").list.agg(pl.element().reverse().first())
+    recovered = pl.concat_list("s").list.agg(pl.element().gather_every(1).first())
     packed = pl.struct(clean=X, uncertain=recovered)
     check(
         a.select(out=packed),

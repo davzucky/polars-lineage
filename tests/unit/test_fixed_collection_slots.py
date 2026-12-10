@@ -119,7 +119,6 @@ def test_fixed_list_body(op: str, validate_event: Any) -> None:
         [4, 5],
         {"A.u", "A.v"},
         validate_event,
-        confidence="inferred",
     )
 
 
@@ -547,7 +546,7 @@ def test_projected_mapping_invalidates_shift_padding(validate_event):
         m=pl.col("s").list.eval(pl.element().is_null())
     )
     query = mapped.select(out=pl.col("m").list.agg(pl.element().first()))
-    check(query, [None, True], {"A.xs"}, validate_event, confidence="inferred")
+    check(query, [None, True], {"A.xs"}, validate_event)
 
 
 def test_join_nullability_survives_repeat_selection(validate_event):
