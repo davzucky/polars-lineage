@@ -105,6 +105,7 @@ impl Walker<'_, '_> {
             let dsl_inputs = if consistent && !zero {
                 match name {
                     "Join" | "MergeSorted" => vec![body.get("input_left"), body.get("input_right")],
+                    "Gather" => vec![body.get("input"), body.get("idxs")],
                     "Union" | "HConcat" | "ExtContext" => body
                         .get("inputs")
                         .and_then(ShapeNode::items)

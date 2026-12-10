@@ -100,6 +100,8 @@ pub(crate) fn graph<'py>(
         row_encoding_orders: None,
         arena_columns: None,
         display_tokens: None,
+        serialized_struct_evals: None,
+        recovered_field_names: BTreeMap::new(),
     };
     let result = walker.walk(root, registry);
     let reset = walker.nt.call_method1("set_node", (root,));
@@ -147,6 +149,10 @@ fn normalize_node_ids(plan: &mut PlanGraph, offset: usize) {
                 } => {
                     *input_left -= offset;
                     *input_right -= offset;
+                }
+                Gather { input, idxs, .. } => {
+                    *input -= offset;
+                    *idxs -= offset;
                 }
                 Union { inputs, .. } | HConcat { inputs, .. } | Opaque { inputs, .. } => {
                     for input in inputs {
@@ -201,6 +207,8 @@ struct Walker<'a, 'py> {
     row_encoding_orders: Option<expr::RowEncodingOrders>,
     arena_columns: Option<BTreeSet<String>>,
     display_tokens: Option<Vec<(String, String)>>,
+    serialized_struct_evals: Option<Option<Vec<serde_json::Value>>>,
+    recovered_field_names: BTreeMap<ExprId, String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -315,6 +323,9 @@ impl<'py> Walker<'_, 'py> {
         match node {
             Ok(node) if matches!(kind(node)?.as_str(), "Join" | "MergeSorted") => {
                 Ok(vec![attr(node, "input_left")?, attr(node, "input_right")?])
+            }
+            Ok(node) if kind(node)?.as_str() == "Gather" => {
+                Ok(vec![attr(node, "input")?, attr(node, "idxs")?])
             }
             _ => self.nt.call_method0("get_inputs")?.extract(),
         }
@@ -740,6 +751,12 @@ impl<'py> Walker<'_, 'py> {
                 input: attr(node, "input")?,
                 offset: attr(node, "offset")?,
                 len: attr(node, "len")?,
+                schema,
+            },
+            "Gather" => PlanNode::Gather {
+                input: attr(node, "input")?,
+                idxs: attr(node, "idxs")?,
+                null_on_oob: attr(node, "null_on_oob")?,
                 schema,
             },
             "MapFunction" => self.map_function(node, schema)?,

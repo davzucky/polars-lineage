@@ -115,6 +115,7 @@ impl Walker<'_, '_> {
         let mut bytes = 0usize;
         let mut frame_bytes = 0usize;
         let mut has_ipc = false;
+        let mut has_unresolved_field = false;
         let complete =
             self.visit_plan_occurrences(self.root, |id, node, inputs, occurrences| {
                 let before = (bytes, frame_bytes);
@@ -192,6 +193,7 @@ impl Walker<'_, '_> {
                                     vec![attr(&predicate, "node")?],
                                     None,
                                     &mut bytes,
+                                    &mut has_unresolved_field,
                                     allowed_opaque_expr,
                                 )?
                             {
@@ -203,6 +205,7 @@ impl Walker<'_, '_> {
                                     roots,
                                     None,
                                     &mut bytes,
+                                    &mut has_unresolved_field,
                                     allowed_opaque_expr,
                                 )? {
                                     return Ok(false);
@@ -236,6 +239,7 @@ impl Walker<'_, '_> {
                         roots,
                         projection_schema.as_ref(),
                         &mut bytes,
+                        &mut has_unresolved_field,
                         allowed_opaque_expr,
                     )
                 })()?;
@@ -248,6 +252,9 @@ impl Walker<'_, '_> {
             return Ok(super::SerializationStatus::Unavailable);
         }
         if !has_ipc {
+            if has_unresolved_field && !self.folded_plan_ir_fits(byte_budget, 4)? {
+                return Ok(super::SerializationStatus::Unavailable);
+            }
             return Ok(super::SerializationStatus::Complete);
         }
         if !self.folded_plan_ir_fits(byte_budget, 4)? {
@@ -272,6 +279,7 @@ impl Walker<'_, '_> {
         roots: Vec<ExprId>,
         projection_schema: Option<&(Bound<'_, PyDict>, bool)>,
         bytes: &mut usize,
+        has_unresolved_field: &mut bool,
         allowed_opaque_expr: Option<&str>,
     ) -> PyResult<bool> {
         let mut previous = None::<ExprId>;
@@ -298,9 +306,26 @@ impl Walker<'_, '_> {
                 {
                     Ok(expr) => expr,
                     Err(error) => {
+                        let display = error.value(self.nt.py()).str()?;
+                        let display = display.to_str()?;
+                        if display == "field" {
+                            if let Some(name) = self.field_name(id)? {
+                                *bytes = bytes.saturating_add(json_string_bytes(&name));
+                                if *bytes <= SCAN_BYTE_BUDGET {
+                                    continue;
+                                }
+                                return Ok(false);
+                            }
+                            // Polars 2.1 omits field names from get_dtype errors.
+                            // `folded_plan_ir_fits` bounds unresolved fields after the walk.
+                            *has_unresolved_field = true;
+                            *bytes = bytes.saturating_add(64);
+                            if *bytes <= SCAN_BYTE_BUDGET {
+                                continue;
+                            }
+                            return Ok(false);
+                        }
                         if let Some(allowed) = allowed_opaque_expr {
-                            let display = error.value(self.nt.py()).str()?;
-                            let display = display.to_str()?;
                             *bytes = bytes.saturating_add(json_string_bytes(display));
                             if display == allowed && *bytes <= SCAN_BYTE_BUDGET {
                                 continue;
@@ -341,6 +366,18 @@ impl Walker<'_, '_> {
                     )? =>
                 {
                     return Ok(false);
+                }
+                "StructEval" => {
+                    for item in expr.getattr("evaluation")?.try_iter()? {
+                        let name = item?.getattr("output_name")?.cast_into::<PyString>()?;
+                        *bytes = bytes.saturating_add(json_string_bytes(name.to_str()?));
+                        if *bytes > SCAN_BYTE_BUDGET {
+                            return Ok(false);
+                        }
+                    }
+                    if !charge_attrs(&expr, &["variant"], bytes, SCAN_BYTE_BUDGET)? {
+                        return Ok(false);
+                    }
                 }
                 _ => {}
             }

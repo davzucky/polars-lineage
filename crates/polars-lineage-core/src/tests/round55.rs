@@ -22,6 +22,7 @@ fn zero() -> ExprNode {
         is_series: false,
         known_len: None,
         non_null: Some(true),
+        all_null: false,
     }
 }
 

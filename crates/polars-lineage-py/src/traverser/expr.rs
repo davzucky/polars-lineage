@@ -120,12 +120,16 @@ impl<'py> Walker<'_, 'py> {
         // Opaque expressions recover columns in the current output's scope.
         // Use a fresh ID map for each named expression to keep that context local.
         let root = self.exprs.len();
-        let mut ids = BTreeMap::from([(raw, root)]);
-        let mut stack = vec![raw];
+        let mut ids = BTreeMap::from([((raw, None), root)]);
+        let mut stack = vec![(raw, None)];
         let mut next = root + 1;
         let mut opaque: BTreeMap<String, Vec<ExprId>> = BTreeMap::new();
         let mut windows = Vec::new();
-        while let Some(raw) = stack.pop() {
+        let mut eval_dtypes: BTreeMap<(ExprId, Option<usize>), Object<'py>> = BTreeMap::new();
+        let mut as_struct_names: BTreeMap<(ExprId, Option<usize>), Vec<String>> = BTreeMap::new();
+        let mut struct_envs: Vec<BTreeMap<String, Object<'py>>> = Vec::new();
+        while let Some((raw, env)) = stack.pop() {
+            let current_id = ids[&(raw, env)];
             let mut children = Vec::new();
             let mut node = match visitor_result(
                 self.nt.call_method1("view_expression", (raw,)),
@@ -134,16 +138,113 @@ impl<'py> Walker<'_, 'py> {
                 Ok(value) => match read_expr(&value)? {
                     Some(node) => node,
                     None => {
-                        opaque.entry(kind(&value)?).or_default().push(ids[&raw]);
+                        opaque.entry(kind(&value)?).or_default().push(current_id);
                         continue;
                     }
                 },
                 Err(error) => {
                     let description = error.value(self.nt.py()).str()?.to_str()?.to_owned();
-                    opaque.entry(description).or_default().push(ids[&raw]);
+                    if description == "field" {
+                        if let Some(name) = self.field_name(raw)? {
+                            self.exprs.insert(current_id, ExprNode::Field(name));
+                            continue;
+                        }
+                    }
+                    opaque.entry(description).or_default().push(current_id);
                     continue;
                 }
             };
+            let mut child_env = env;
+            if let ExprNode::StructEval {
+                expr: receiver,
+                evaluation,
+                with_fields,
+            } = &node
+            {
+                if self.struct_eval_has_unresolved_field(evaluation)? {
+                    self.recover_struct_eval_fields(*receiver, evaluation, *with_fields)?;
+                }
+                let output_dtype =
+                    self.scoped_expression_dtype(raw, env, scope, &eval_dtypes, &struct_envs)?;
+                let mut receiver_fields = self
+                    .scoped_expression_dtype(*receiver, env, scope, &eval_dtypes, &struct_envs)?
+                    .map(|dtype| struct_field_map(&dtype))
+                    .transpose()?
+                    .flatten();
+                if receiver_fields.is_none() {
+                    receiver_fields = self.inferred_struct_field_dtypes(
+                        *receiver,
+                        env,
+                        scope,
+                        &eval_dtypes,
+                        &struct_envs,
+                        0,
+                    )?;
+                }
+                if *with_fields {
+                    if let Some(dtype) = &output_dtype {
+                        if let Some((as_struct_raw, args)) = self.as_struct_receiver(*receiver)? {
+                            let eval_names: BTreeSet<&str> = evaluation
+                                .iter()
+                                .map(|item| item.output_name.as_str())
+                                .collect();
+                            if let Some(names) =
+                                with_fields_receiver_names(dtype, args.len(), &eval_names)?
+                            {
+                                if receiver_fields.is_none() {
+                                    let mut map = BTreeMap::new();
+                                    for (name, &arg) in names.iter().zip(&args) {
+                                        if let Some(arg_dtype) = self.scoped_expression_dtype(
+                                            arg,
+                                            env,
+                                            scope,
+                                            &eval_dtypes,
+                                            &struct_envs,
+                                        )? {
+                                            map.insert(name.clone(), arg_dtype);
+                                        }
+                                    }
+                                    if !map.is_empty() {
+                                        receiver_fields = Some(map);
+                                    }
+                                }
+                                as_struct_names.entry((as_struct_raw, env)).or_insert(names);
+                            }
+                        }
+                    }
+                }
+                let output_fields = output_dtype
+                    .as_ref()
+                    .map(struct_field_map)
+                    .transpose()?
+                    .flatten();
+                if let Some(fields) = receiver_fields {
+                    struct_envs.push(fields);
+                    child_env = Some(struct_envs.len() - 1);
+                } else {
+                    child_env = None;
+                }
+                if let Some(fields) = output_fields {
+                    let mut last_index = BTreeMap::new();
+                    for (index, item) in evaluation.iter().enumerate() {
+                        last_index.insert(item.output_name.as_str(), index);
+                    }
+                    for (index, item) in evaluation.iter().enumerate() {
+                        if last_index.get(item.output_name.as_str()) == Some(&index) {
+                            if let Some(field_dtype) = fields.get(&item.output_name) {
+                                eval_dtypes
+                                    .entry((item.expr, child_env))
+                                    .or_insert_with(|| field_dtype.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if let ExprNode::Alias { expr, .. } = &node {
+                if let Some(dtype) = eval_dtypes.get(&(raw, env)).cloned() {
+                    eval_dtypes.entry((*expr, env)).or_insert(dtype);
+                }
+            }
             if let ExprNode::Function {
                 name,
                 args,
@@ -159,32 +260,50 @@ impl<'py> Walker<'_, 'py> {
                         if *height == FunctionHeight::Elementwise =>
                     {
                         // The typed visitor omits the requested dtype for these functions.
-                        let dtype = self.in_expr_scope(scope, || self.expression_dtype(raw))?;
+                        let dtype = self.scoped_expression_dtype(
+                            raw,
+                            env,
+                            scope,
+                            &eval_dtypes,
+                            &struct_envs,
+                        )?;
                         *options = options
                             .take()
                             .zip(dtype.as_ref().map(dtype_signature).transpose()?.flatten())
                             .map(|(signature, dtype)| format!("{signature} -> {dtype}"));
                     }
                     "as_struct" => {
-                        if let Some(fields) = self.struct_members(raw, args, scope)? {
+                        if let Some(fields) = self.struct_members(
+                            (raw, env),
+                            args,
+                            scope,
+                            &eval_dtypes,
+                            &as_struct_names,
+                            &struct_envs,
+                        )? {
                             node = ExprNode::Struct { fields };
                         }
                     }
                     "ListFunction.Concat" | "ArrayFunction.Concat" => {
                         let is_array = name == "ArrayFunction.Concat";
                         let container = if is_array { "Array" } else { "List" };
-                        let container_args = self.in_expr_scope(scope, || {
-                            let mut container_args = Vec::new();
-                            for &arg in args.iter() {
-                                let Some(dtype) = self.expression_dtype(arg)? else {
-                                    return Ok(None);
-                                };
-                                if string(&dtype.call_method0("base_type")?)? == container {
-                                    container_args.push(arg);
-                                }
+                        let mut container_args = Some(Vec::new());
+                        for &arg in args.iter() {
+                            let Some(dtype) = self.scoped_expression_dtype(
+                                arg,
+                                env,
+                                scope,
+                                &eval_dtypes,
+                                &struct_envs,
+                            )?
+                            else {
+                                container_args = None;
+                                break;
+                            };
+                            if string(&dtype.call_method0("base_type")?)? == container {
+                                container_args.as_mut().unwrap().push(arg);
                             }
-                            Ok(Some(container_args))
-                        })?;
+                        }
                         if let Some(container_args) = container_args {
                             node = if is_array {
                                 ExprNode::ConcatArray {
@@ -214,7 +333,13 @@ impl<'py> Walker<'_, 'py> {
                     || dtype.starts_with("List(")
                     || dtype == "String";
                 if needs_source || matches!(options, Some(1 | 2)) {
-                    let source = self.in_expr_scope(scope, || self.expression_dtype(*expr))?;
+                    let source = self.scoped_expression_dtype(
+                        *expr,
+                        env,
+                        scope,
+                        &eval_dtypes,
+                        &struct_envs,
+                    )?;
                     if let Some(source) = source {
                         let from = string(&source)?;
                         if matches!(options, Some(1 | 2)) && infallible_numeric_cast(&from, dtype) {
@@ -227,18 +352,27 @@ impl<'py> Walker<'_, 'py> {
                     }
                 }
             }
+            let is_struct_eval = matches!(node, ExprNode::StructEval { .. });
+            let mut child_index = 0usize;
             visit_children(&mut node, |id| {
-                *id = *ids.entry(*id).or_insert_with(|| {
-                    children.push(*id);
+                let raw_child = *id;
+                let target_env = if is_struct_eval && child_index == 0 {
+                    env
+                } else {
+                    child_env
+                };
+                child_index += 1;
+                *id = *ids.entry((raw_child, target_env)).or_insert_with(|| {
+                    children.push((raw_child, target_env));
                     let id = next;
                     next += 1;
                     id
                 });
             });
             if matches!(node, ExprNode::Window { .. }) {
-                windows.push(ids[&raw]);
+                windows.push(current_id);
             }
-            self.exprs.insert(ids[&raw], node);
+            self.exprs.insert(current_id, node);
             stack.extend(children.into_iter().rev());
         }
         for (description, ids) in opaque {
@@ -318,32 +452,825 @@ impl<'py> Walker<'_, 'py> {
         result
     }
 
+    pub(super) fn field_name(&self, id: ExprId) -> PyResult<Option<String>> {
+        if let Some(name) = self.recovered_field_names.get(&id) {
+            return Ok(Some(name.clone()));
+        }
+        const PREFIX: &str =
+            "`field` is not allowed in this context\n\nThis error occurred in the following expression:\n\tfield(\"";
+        const SUFFIX: &str = "\")\n";
+
+        let Some(method) = self.nt.getattr_opt("get_dtype")? else {
+            return Ok(None);
+        };
+        if !is_native_get_dtype(&method)? {
+            return Ok(None);
+        }
+        match method.call1((id,)) {
+            Ok(_) => Ok(None),
+            Err(error) => {
+                let py = self.nt.py();
+                let invalid = py
+                    .import("polars.exceptions")?
+                    .getattr("InvalidOperationError")?;
+                if !error.value(py).is_instance(&invalid)? {
+                    return Err(error);
+                }
+                let message = error.value(py).str()?;
+                let message = message.to_str()?;
+                Ok(message
+                    .strip_prefix(PREFIX)
+                    .and_then(|rest| rest.strip_suffix(SUFFIX))
+                    .map(str::to_owned))
+            }
+        }
+    }
+
+    fn struct_eval_has_unresolved_field(&self, evaluation: &[NamedExpr]) -> PyResult<bool> {
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<ExprId> = evaluation.iter().map(|item| item.expr).collect();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            match visitor_result(self.nt.call_method1("view_expression", (id,)), self.nt.py())? {
+                Ok(value) => {
+                    if let Some(mut node) = read_expr(&value)? {
+                        visit_children(&mut node, |child| stack.push(*child));
+                    }
+                }
+                Err(error) => {
+                    if error.value(self.nt.py()).str()?.to_str()? == "field"
+                        && self.field_name(id)?.is_none()
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn ensure_serialized_struct_evals(&mut self) -> PyResult<()> {
+        if self.serialized_struct_evals.is_some() {
+            return Ok(());
+        }
+        let current: usize = self.nt.call_method0("get_node")?.extract()?;
+        let py = self.nt.py();
+        let writer = Py::new(
+            py,
+            PlanWriter::for_plan_shape(super::preflight::DSL_BYTE_BUDGET),
+        )?;
+        let serialized = self
+            .serialize_preflighted_plan_json(writer.bind(py), super::preflight::DSL_BYTE_BUDGET);
+        self.nt.call_method1("set_node", (current,))?;
+        let extracted = if serialized? {
+            writer
+                .borrow(py)
+                .buffered_json()
+                .map(|plan| collect_json_struct_evals(&plan))
+        } else {
+            None
+        };
+        self.serialized_struct_evals = Some(extracted);
+        Ok(())
+    }
+
+    // Polars 2.1 omits the expression snippet from `get_dtype` errors on `field`.
+    // Recover field names from the bounded serialized DSL plan only when all
+    // structurally matching StructEval nodes agree unanimously.
+    fn recover_struct_eval_fields(
+        &mut self,
+        receiver: ExprId,
+        evaluation: &[NamedExpr],
+        with_fields: bool,
+    ) -> PyResult<()> {
+        self.ensure_serialized_struct_evals()?;
+        let Some(candidates) = self
+            .serialized_struct_evals
+            .as_ref()
+            .and_then(|v| v.as_deref())
+        else {
+            return Ok(());
+        };
+        let mut agreed: Option<BTreeMap<ExprId, String>> = None;
+        for candidate in candidates {
+            let mut bindings = BTreeMap::new();
+            if self.match_struct_eval_json(
+                candidate,
+                receiver,
+                evaluation,
+                with_fields,
+                &mut bindings,
+                0,
+            )? {
+                match &agreed {
+                    None => agreed = Some(bindings),
+                    Some(prev) if prev == &bindings => {}
+                    Some(_) => return Ok(()),
+                }
+            }
+        }
+        if let Some(bindings) = agreed {
+            self.recovered_field_names.extend(bindings);
+        }
+        Ok(())
+    }
+
+    fn match_struct_eval_json(
+        &self,
+        json: &Value,
+        receiver: ExprId,
+        evaluation: &[NamedExpr],
+        with_fields: bool,
+        bindings: &mut BTreeMap<ExprId, String>,
+        depth: usize,
+    ) -> PyResult<bool> {
+        if depth >= 64 {
+            return Ok(false);
+        }
+        let expected_variant = if with_fields { "WithFields" } else { "Select" };
+        if json.get("variant").and_then(Value::as_str) != Some(expected_variant) {
+            return Ok(false);
+        }
+        let Some(json_recv) = json.get("expr") else {
+            return Ok(false);
+        };
+        if !self.match_expr_json(json_recv, receiver, None, bindings, depth + 1)? {
+            return Ok(false);
+        }
+        let Some(json_evals) = json.get("evaluation").and_then(Value::as_array) else {
+            return Ok(false);
+        };
+        let mut ir_index = 0usize;
+        for json_item in json_evals {
+            let Some(expansion) = multi_field_expansion(json_item) else {
+                return Ok(false);
+            };
+            for choice in expansion {
+                let Some(ir_item) = evaluation.get(ir_index) else {
+                    return Ok(false);
+                };
+                ir_index += 1;
+                let inner_json = if let Some(alias) =
+                    json_item.get("Alias").and_then(Value::as_array)
+                {
+                    if alias.len() != 2 || alias[1].as_str() != Some(ir_item.output_name.as_str()) {
+                        return Ok(false);
+                    }
+                    &alias[0]
+                } else {
+                    json_item
+                };
+                if !self.match_expr_json(inner_json, ir_item.expr, choice, bindings, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(ir_index == evaluation.len())
+    }
+
+    fn match_expr_json(
+        &self,
+        mut json: &Value,
+        mut ir_id: ExprId,
+        choice: Option<usize>,
+        bindings: &mut BTreeMap<ExprId, String>,
+        depth: usize,
+    ) -> PyResult<bool> {
+        if depth >= 64 {
+            return Ok(false);
+        }
+        // Polars IR drops inner Alias wrappers inside StructEval receivers and Function args.
+        for _ in 0..32 {
+            if let Some(alias) = json.get("Alias").and_then(Value::as_array) {
+                if alias.len() == 2 {
+                    json = &alias[0];
+                    continue;
+                }
+            }
+            break;
+        }
+        let mut seen = BTreeSet::new();
+        let value = loop {
+            if !seen.insert(ir_id) {
+                return Ok(false);
+            }
+            match visitor_result(
+                self.nt.call_method1("view_expression", (ir_id,)),
+                self.nt.py(),
+            )? {
+                Ok(value) => {
+                    if kind(&value)? == "Alias" {
+                        ir_id = attr(&value, "expr")?;
+                        continue;
+                    }
+                    break value;
+                }
+                Err(error) => {
+                    if error.value(self.nt.py()).str()?.to_str()? != "field" {
+                        return Ok(false);
+                    }
+                    let Some(names) = json.get("Field").and_then(Value::as_array) else {
+                        return Ok(false);
+                    };
+                    let selected = if names.len() == 1 {
+                        names[0].as_str()
+                    } else if let Some(index) = choice {
+                        names.get(index).and_then(Value::as_str)
+                    } else {
+                        None
+                    };
+                    let Some(name) = selected else {
+                        return Ok(false);
+                    };
+                    if let Some(existing) = bindings.get(&ir_id) {
+                        return Ok(existing == name);
+                    }
+                    bindings.insert(ir_id, name.to_owned());
+                    return Ok(true);
+                }
+            }
+        };
+        match kind(&value)?.as_str() {
+            "Column" => Ok(json.get("Column").and_then(Value::as_str)
+                == Some(attr::<String>(&value, "name")?.as_str())),
+            "Len" => Ok(json.as_str() == Some("Len") || json.get("Len").is_some()),
+            "Literal" => Ok(json.get("Literal").is_some()),
+            "BinaryExpr" => {
+                let Some(obj) = json.get("BinaryExpr") else {
+                    return Ok(false);
+                };
+                let ir_op = string(&value.getattr("op")?)?;
+                let ir_op = ir_op.strip_prefix("Operator.").unwrap_or(&ir_op);
+                if obj.get("op").and_then(Value::as_str) != Some(ir_op) {
+                    return Ok(false);
+                }
+                let (Some(jl), Some(jr)) = (obj.get("left"), obj.get("right")) else {
+                    return Ok(false);
+                };
+                Ok(
+                    self.match_expr_json(jl, attr(&value, "left")?, choice, bindings, depth + 1)?
+                        && self.match_expr_json(
+                            jr,
+                            attr(&value, "right")?,
+                            choice,
+                            bindings,
+                            depth + 1,
+                        )?,
+                )
+            }
+            "Cast" => {
+                let inner_ir = attr(&value, "expr")?;
+                if let Some(je) = json.pointer("/Cast/expr") {
+                    self.match_expr_json(je, inner_ir, choice, bindings, depth + 1)
+                } else {
+                    // Polars IR inserts implicit type-coercion Cast nodes absent from DSL JSON.
+                    self.match_expr_json(json, inner_ir, choice, bindings, depth + 1)
+                }
+            }
+            "Ternary" => {
+                let Some(obj) = json.get("Ternary") else {
+                    return Ok(false);
+                };
+                let (Some(jp), Some(jt), Some(jf)) =
+                    (obj.get("predicate"), obj.get("truthy"), obj.get("falsy"))
+                else {
+                    return Ok(false);
+                };
+                Ok(self.match_expr_json(
+                    jp,
+                    attr(&value, "predicate")?,
+                    choice,
+                    bindings,
+                    depth + 1,
+                )? && self.match_expr_json(
+                    jt,
+                    attr(&value, "truthy")?,
+                    choice,
+                    bindings,
+                    depth + 1,
+                )? && self.match_expr_json(
+                    jf,
+                    attr(&value, "falsy")?,
+                    choice,
+                    bindings,
+                    depth + 1,
+                )?)
+            }
+            "Sort" => {
+                let Some(je) = json.pointer("/Sort/expr") else {
+                    return Ok(false);
+                };
+                self.match_expr_json(je, attr(&value, "expr")?, choice, bindings, depth + 1)
+            }
+            "SortBy" => {
+                let Some(obj) = json.get("SortBy") else {
+                    return Ok(false);
+                };
+                let (Some(je), Some(jby)) =
+                    (obj.get("expr"), obj.get("by").and_then(Value::as_array))
+                else {
+                    return Ok(false);
+                };
+                let by: Vec<ExprId> = attr(&value, "by")?;
+                if by.len() != jby.len()
+                    || !self.match_expr_json(
+                        je,
+                        attr(&value, "expr")?,
+                        choice,
+                        bindings,
+                        depth + 1,
+                    )?
+                {
+                    return Ok(false);
+                }
+                for (jb, b) in jby.iter().zip(by) {
+                    if !self.match_expr_json(jb, b, choice, bindings, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            "Filter" => {
+                let Some(obj) = json.get("Filter") else {
+                    return Ok(false);
+                };
+                let (Some(ji), Some(jb)) = (obj.get("input"), obj.get("by")) else {
+                    return Ok(false);
+                };
+                Ok(
+                    self.match_expr_json(ji, attr(&value, "input")?, choice, bindings, depth + 1)?
+                        && self.match_expr_json(
+                            jb,
+                            attr(&value, "by")?,
+                            choice,
+                            bindings,
+                            depth + 1,
+                        )?,
+                )
+            }
+            "Gather" => {
+                let Some(obj) = json.get("Gather") else {
+                    return Ok(false);
+                };
+                let (Some(je), Some(ji)) = (obj.get("expr"), obj.get("idx")) else {
+                    return Ok(false);
+                };
+                Ok(
+                    self.match_expr_json(je, attr(&value, "expr")?, choice, bindings, depth + 1)?
+                        && self.match_expr_json(
+                            ji,
+                            attr(&value, "idx")?,
+                            choice,
+                            bindings,
+                            depth + 1,
+                        )?,
+                )
+            }
+            "Slice" => {
+                let Some(obj) = json.get("Slice") else {
+                    return Ok(false);
+                };
+                let (Some(ji), Some(jo), Some(jl)) =
+                    (obj.get("input"), obj.get("offset"), obj.get("length"))
+                else {
+                    return Ok(false);
+                };
+                Ok(
+                    self.match_expr_json(ji, attr(&value, "input")?, choice, bindings, depth + 1)?
+                        && self.match_expr_json(
+                            jo,
+                            attr(&value, "offset")?,
+                            choice,
+                            bindings,
+                            depth + 1,
+                        )?
+                        && self.match_expr_json(
+                            jl,
+                            attr(&value, "length")?,
+                            choice,
+                            bindings,
+                            depth + 1,
+                        )?,
+                )
+            }
+            "Explode" => {
+                let Some(ji) = json.pointer("/Explode/input") else {
+                    return Ok(false);
+                };
+                self.match_expr_json(ji, attr(&value, "expr")?, choice, bindings, depth + 1)
+            }
+            "Window" => {
+                let Some(obj) = json.get("Over").or_else(|| json.get("Window")) else {
+                    return Ok(false);
+                };
+                let (Some(jf), Some(jp)) = (
+                    obj.get("function"),
+                    obj.get("partition_by").and_then(Value::as_array),
+                ) else {
+                    return Ok(false);
+                };
+                let part: Vec<ExprId> = attr(&value, "partition_by")?;
+                if part.len() != jp.len()
+                    || !self.match_expr_json(
+                        jf,
+                        attr(&value, "function")?,
+                        choice,
+                        bindings,
+                        depth + 1,
+                    )?
+                {
+                    return Ok(false);
+                }
+                for (jkey, key) in jp.iter().zip(part) {
+                    if !self.match_expr_json(jkey, key, choice, bindings, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+                let ir_order: Option<ExprId> = attr(&value, "order_by")?;
+                match (ir_order, obj.get("order_by")) {
+                    (Some(order_id), Some(Value::Array(arr))) if !arr.is_empty() => {
+                        if !self.match_expr_json(&arr[0], order_id, choice, bindings, depth + 1)? {
+                            return Ok(false);
+                        }
+                    }
+                    (None, None | Some(Value::Null)) => {}
+                    _ => return Ok(false),
+                }
+                Ok(true)
+            }
+            "Agg" => {
+                let Some(obj) = json.get("Agg").and_then(Value::as_object) else {
+                    return Ok(false);
+                };
+                let Some((variant, payload)) = obj.iter().next() else {
+                    return Ok(false);
+                };
+                let ir_name: String = attr(&value, "name")?;
+                if normalize_ident(variant) != normalize_ident(&ir_name) {
+                    return Ok(false);
+                }
+                let args: Vec<ExprId> = attr(&value, "arguments")?;
+                let jargs: Vec<&Value> = if let Some(input) = payload.get("input") {
+                    vec![input]
+                } else if let (Some(expr), Some(q)) = (payload.get("expr"), payload.get("quantile"))
+                {
+                    vec![expr, q]
+                } else {
+                    vec![payload]
+                };
+                if args.len() != jargs.len() {
+                    return Ok(false);
+                }
+                for (ja, a) in jargs.into_iter().zip(args) {
+                    if !self.match_expr_json(ja, a, choice, bindings, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            "Function" => {
+                let Some(obj) = json.get("Function") else {
+                    return Ok(false);
+                };
+                let Some(jargs) = obj.get("input").and_then(Value::as_array) else {
+                    return Ok(false);
+                };
+                let args: Vec<ExprId> = attr(&value, "input")?;
+                if args.len() != jargs.len() {
+                    return Ok(false);
+                }
+                let data = value.getattr("function_data")?;
+                let head = if data.is_instance_of::<PyTuple>() {
+                    data.get_item(0)?
+                } else {
+                    data.clone()
+                };
+                let ir_head = string(&head)?;
+                if let Some(jfunc) = obj.get("function") {
+                    if ir_head == "StructFunction.FieldByName" {
+                        let expected_field: String = item(&data, 1)?;
+                        if jfunc
+                            .pointer("/StructExpr/FieldByName")
+                            .and_then(Value::as_str)
+                            != Some(expected_field.as_str())
+                        {
+                            return Ok(false);
+                        }
+                    } else if let (Some(a), Some(b)) =
+                        (ir_function_leaf(&ir_head), json_function_leaf(jfunc))
+                    {
+                        if a != b {
+                            return Ok(false);
+                        }
+                    }
+                }
+                for (ja, a) in jargs.iter().zip(args) {
+                    if !self.match_expr_json(ja, a, choice, bindings, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            "StructEval" => {
+                let Some(jse) = json.get("StructEval") else {
+                    return Ok(false);
+                };
+                let Some(ExprNode::StructEval {
+                    expr,
+                    evaluation,
+                    with_fields,
+                }) = read_expr(&value)?
+                else {
+                    return Ok(false);
+                };
+                self.match_struct_eval_json(
+                    jse,
+                    expr,
+                    &evaluation,
+                    with_fields,
+                    bindings,
+                    depth + 1,
+                )
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn scoped_expression_dtype(
+        &self,
+        mut raw: ExprId,
+        env: Option<usize>,
+        scope: &[FieldSchema],
+        eval_dtypes: &BTreeMap<(ExprId, Option<usize>), Object<'py>>,
+        struct_envs: &[BTreeMap<String, Object<'py>>],
+    ) -> PyResult<Option<Object<'py>>> {
+        let mut seen = BTreeSet::new();
+        while seen.insert(raw) {
+            if let Some(dtype) = eval_dtypes.get(&(raw, env)) {
+                return Ok(Some(dtype.clone()));
+            }
+            match visitor_result(
+                self.nt.call_method1("view_expression", (raw,)),
+                self.nt.py(),
+            )? {
+                Ok(value) => match kind(&value)?.as_str() {
+                    "Alias" => {
+                        raw = attr(&value, "expr")?;
+                        continue;
+                    }
+                    "Cast" => return Ok(Some(value.getattr("dtype")?)),
+                    "Function" => {
+                        let data = value.getattr("function_data")?;
+                        let head = if data.is_instance_of::<PyTuple>() {
+                            data.get_item(0)?
+                        } else {
+                            data.clone()
+                        };
+                        let name = string(&head)?;
+                        let args: Vec<ExprId> = attr(&value, "input")?;
+                        if name == "set_sorted" && args.len() == 1 {
+                            raw = args[0];
+                            continue;
+                        }
+                        if name == "StructFunction.FieldByName" && args.len() == 1 {
+                            let field_name: String = item(&data, 1)?;
+                            if let Some(fields) = self
+                                .scoped_expression_dtype(
+                                    args[0],
+                                    env,
+                                    scope,
+                                    eval_dtypes,
+                                    struct_envs,
+                                )?
+                                .map(|dtype| struct_field_map(&dtype))
+                                .transpose()?
+                                .flatten()
+                                .or(self.inferred_struct_field_dtypes(
+                                    args[0],
+                                    env,
+                                    scope,
+                                    eval_dtypes,
+                                    struct_envs,
+                                    0,
+                                )?)
+                            {
+                                if let Some(dtype) = fields.get(&field_name) {
+                                    return Ok(Some(dtype.clone()));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    _ => break,
+                },
+                Err(error) => {
+                    if error.value(self.nt.py()).str()?.to_str()? == "field" {
+                        if let Some(fields) = env.map(|index| &struct_envs[index]) {
+                            return Ok(self
+                                .field_name(raw)?
+                                .and_then(|name| fields.get(&name).cloned()));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        self.in_expr_scope(scope, || self.expression_dtype(raw))
+    }
+
     fn expression_dtype(&self, id: ExprId) -> PyResult<Option<Object<'py>>> {
-        let method = self.nt.getattr("get_dtype")?;
+        let Some(method) = self.nt.getattr_opt("get_dtype")? else {
+            return Ok(None);
+        };
+        let native = is_native_get_dtype(&method)?;
         match method.call1((id,)) {
             Ok(dtype) => Ok(Some(dtype)),
-            Err(error)
-                if error
-                    .is_instance_of::<pyo3::exceptions::PyNotImplementedError>(self.nt.py())
-                    && method.is_instance_of::<pyo3::types::PyCFunction>()
-                    && kind(&method.getattr("__self__")?)? == "NodeTraverser"
-                    && attr::<String>(&method, "__name__")? == "get_dtype" =>
-            {
-                Ok(None)
+            Err(error) if native => {
+                let py = self.nt.py();
+                if error.is_instance_of::<pyo3::exceptions::PyNotImplementedError>(py) {
+                    return Ok(None);
+                }
+                let invalid = py
+                    .import("polars.exceptions")?
+                    .getattr("InvalidOperationError")?;
+                if error.value(py).is_instance(&invalid)?
+                    && error
+                        .value(py)
+                        .str()?
+                        .to_str()?
+                        .starts_with("`field` is not allowed in this context")
+                {
+                    return Ok(None);
+                }
+                Err(error)
             }
             Err(error) => Err(error),
         }
     }
 
+    fn inferred_struct_field_dtypes(
+        &self,
+        mut raw: ExprId,
+        env: Option<usize>,
+        scope: &[FieldSchema],
+        eval_dtypes: &BTreeMap<(ExprId, Option<usize>), Object<'py>>,
+        struct_envs: &[BTreeMap<String, Object<'py>>],
+        depth: usize,
+    ) -> PyResult<Option<BTreeMap<String, Object<'py>>>> {
+        if depth >= 16 {
+            return Ok(None);
+        }
+        let mut seen = BTreeSet::new();
+        while seen.insert(raw) {
+            let Ok(value) = visitor_result(
+                self.nt.call_method1("view_expression", (raw,)),
+                self.nt.py(),
+            )?
+            else {
+                return Ok(None);
+            };
+            match kind(&value)?.as_str() {
+                "Alias" => {
+                    raw = attr(&value, "expr")?;
+                    continue;
+                }
+                "Cast" => return struct_field_map(&value.getattr("dtype")?),
+                "Function" => {
+                    let data = value.getattr("function_data")?;
+                    let head = if data.is_instance_of::<PyTuple>() {
+                        data.get_item(0)?
+                    } else {
+                        data
+                    };
+                    let name = string(&head)?;
+                    let args: Vec<ExprId> = attr(&value, "input")?;
+                    if name == "set_sorted" && args.len() == 1 {
+                        raw = args[0];
+                        continue;
+                    }
+                    // The visitor omits argument aliases on as_struct; without a
+                    // resolved Struct dtype we cannot recover member names safely.
+                    return Ok(None);
+                }
+                "StructEval" => {
+                    let Some(ExprNode::StructEval {
+                        expr: inner_recv,
+                        evaluation,
+                        with_fields,
+                    }) = read_expr(&value)?
+                    else {
+                        return Ok(None);
+                    };
+                    let mut recv_fields = self
+                        .scoped_expression_dtype(inner_recv, env, scope, eval_dtypes, struct_envs)?
+                        .map(|dtype| struct_field_map(&dtype))
+                        .transpose()?
+                        .flatten();
+                    if recv_fields.is_none() {
+                        recv_fields = self.inferred_struct_field_dtypes(
+                            inner_recv,
+                            env,
+                            scope,
+                            eval_dtypes,
+                            struct_envs,
+                            depth + 1,
+                        )?;
+                    }
+                    let mut nested_envs = struct_envs.to_vec();
+                    let inner_env = recv_fields.clone().map(|fields| {
+                        nested_envs.push(fields);
+                        nested_envs.len() - 1
+                    });
+                    let mut map = if with_fields {
+                        recv_fields.unwrap_or_default()
+                    } else {
+                        BTreeMap::new()
+                    };
+                    for item in evaluation {
+                        if let Some(dtype) = self.scoped_expression_dtype(
+                            item.expr,
+                            inner_env,
+                            scope,
+                            eval_dtypes,
+                            &nested_envs,
+                        )? {
+                            map.insert(item.output_name, dtype);
+                        } else {
+                            map.remove(&item.output_name);
+                        }
+                    }
+                    return Ok((!map.is_empty()).then_some(map));
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    fn as_struct_receiver(&self, mut raw: ExprId) -> PyResult<Option<(ExprId, Vec<ExprId>)>> {
+        let mut seen = BTreeSet::new();
+        while seen.insert(raw) {
+            let Ok(value) = visitor_result(
+                self.nt.call_method1("view_expression", (raw,)),
+                self.nt.py(),
+            )?
+            else {
+                return Ok(None);
+            };
+            match kind(&value)?.as_str() {
+                "Alias" => raw = attr(&value, "expr")?,
+                "Function" => {
+                    let data = value.getattr("function_data")?;
+                    let head = if data.is_instance_of::<PyTuple>() {
+                        data.get_item(0)?
+                    } else {
+                        data
+                    };
+                    let name = string(&head)?;
+                    let args: Vec<ExprId> = attr(&value, "input")?;
+                    if name == "set_sorted" && args.len() == 1 {
+                        raw = args[0];
+                        continue;
+                    }
+                    if name == "as_struct" {
+                        return Ok(Some((raw, args)));
+                    }
+                    return Ok(None);
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
     fn struct_members(
         &self,
-        raw: ExprId,
+        (raw, env): (ExprId, Option<usize>),
         args: &[ExprId],
         scope: &[FieldSchema],
+        eval_dtypes: &BTreeMap<(ExprId, Option<usize>), Object<'py>>,
+        as_struct_names: &BTreeMap<(ExprId, Option<usize>), Vec<String>>,
+        struct_envs: &[BTreeMap<String, Object<'py>>],
     ) -> PyResult<Option<Vec<NamedExpr>>> {
         // The visitor exposes argument IDs without their aliases. The resolved
         // struct dtype retains those names, using the schema the expression reads.
-        let dtype = self.in_expr_scope(scope, || self.expression_dtype(raw))?;
+        if let Some(names) = as_struct_names.get(&(raw, env)) {
+            if names.len() == args.len() {
+                return Ok(Some(
+                    names
+                        .iter()
+                        .zip(args)
+                        .map(|(name, &expr)| NamedExpr {
+                            output_name: name.clone(),
+                            expr,
+                        })
+                        .collect(),
+                ));
+            }
+        }
+        let dtype = self.scoped_expression_dtype(raw, env, scope, eval_dtypes, struct_envs)?;
         let Some(dtype) = dtype else {
             return Ok(None);
         };
@@ -465,10 +1392,74 @@ impl<'py> Walker<'_, 'py> {
                     }
                     _ => {}
                 }
+                const MAX_EXPRS: usize = 100_000;
+                for field in super::node_schema(&self.nt)? {
+                    collect_struct_field_tokens(&field, &mut tokens);
+                }
+                let mut seen_exprs = BTreeSet::new();
+                let mut expr_stack = Vec::new();
                 for expr in self.nt.call_method0("get_exprs")?.try_iter()? {
-                    let name: String = attr(&expr?, "output_name")?;
+                    let expr = expr?;
+                    let name: String = attr(&expr, "output_name")?;
                     if let Some(token) = escaped_token(".alias", &name) {
                         tokens.insert(token);
+                    }
+                    expr_stack.push(attr::<ExprId>(&expr, "node")?);
+                }
+                while let Some(expr_id) = expr_stack.pop() {
+                    if !seen_exprs.insert(expr_id) {
+                        continue;
+                    }
+                    if seen_exprs.len() > MAX_EXPRS {
+                        return Ok(false);
+                    }
+                    let value = match visitor_result(
+                        self.nt.call_method1("view_expression", (expr_id,)),
+                        self.nt.py(),
+                    )? {
+                        Ok(value) => value,
+                        Err(error) => {
+                            if error.value(self.nt.py()).str()?.to_str()? == "field" {
+                                let Some(name) = self.field_name(expr_id)? else {
+                                    return Ok(false);
+                                };
+                                if name.contains("\")") || multiline(&name) {
+                                    return Ok(false);
+                                }
+                                if let Some(token) = escaped_token("field", &name) {
+                                    tokens.insert(token);
+                                }
+                            }
+                            continue;
+                        }
+                    };
+                    if kind(&value)? == "Alias" {
+                        let name: String = attr(&value, "name")?;
+                        if name.contains("\")") || multiline(&name) {
+                            return Ok(false);
+                        }
+                        if let Some(token) = escaped_token(".alias", &name) {
+                            tokens.insert(token);
+                        }
+                    }
+                    if let Some(mut typed) = read_expr(&value)? {
+                        if let ExprNode::StructEval { evaluation, .. } = &typed {
+                            for item in evaluation {
+                                if item.output_name.contains("\")") || multiline(&item.output_name)
+                                {
+                                    return Ok(false);
+                                }
+                                if let Some(token) = escaped_token(".alias", &item.output_name) {
+                                    tokens.insert(token);
+                                }
+                            }
+                        }
+                        if let ExprNode::StructField { name, .. } = &typed {
+                            if name.contains("\")") || multiline(name) {
+                                return Ok(false);
+                            }
+                        }
+                        visit_children(&mut typed, |child| expr_stack.push(*child));
                     }
                 }
                 Ok(true)
@@ -809,6 +1800,12 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
             } else {
                 !value.is_none()
             };
+            let all_null = if series {
+                known_len.is_some_and(|len| len > 0)
+                    && value.call_method0("null_count")?.extract::<usize>()? == known_len.unwrap()
+            } else {
+                value.is_none()
+            };
             let dtype = expr.getattr("dtype")?;
             let value = if series
                 && !is_series
@@ -827,6 +1824,7 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                     known_len
                 },
                 non_null: Some(non_null),
+                all_null,
                 value: string(&value)?,
                 // Lists carry their width even when they are scalar literals.
                 dtype: if is_series
@@ -1050,6 +2048,30 @@ pub(super) fn read_expr(expr: &Object<'_>) -> PyResult<Option<ExprNode>> {
                 expr: attr(expr, "expr")?,
                 preserves_rows: empty_as_null && keep_nulls,
                 options: Some((empty_as_null, keep_nulls)),
+            }
+        }
+        "StructEval" => {
+            let variant: String = attr(expr, "variant")?;
+            let with_fields = match variant.as_str() {
+                "with_fields" => true,
+                "select" => false,
+                _ => return Ok(None),
+            };
+            let evaluation = expr
+                .getattr("evaluation")?
+                .try_iter()?
+                .map(|item| {
+                    let item = item?;
+                    Ok(NamedExpr {
+                        output_name: attr(&item, "output_name")?,
+                        expr: attr(&item, "node")?,
+                    })
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            ExprNode::StructEval {
+                expr: attr(expr, "expr")?,
+                evaluation,
+                with_fields,
             }
         }
         "Len" => ExprNode::Len,
@@ -1296,7 +2318,15 @@ fn function_height(name: &str, data: &Object<'_>) -> PyResult<FunctionHeight> {
 pub(super) fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut ExprId)) {
     use ExprNode::*;
     match expr {
-        Column(_) | Element | Literal { .. } | Len | Opaque { .. } => {}
+        Column(_) | Field(_) | Element | Literal { .. } | Len | Opaque { .. } => {}
+        StructEval {
+            expr, evaluation, ..
+        } => {
+            visit(expr);
+            evaluation
+                .iter_mut()
+                .for_each(|field| visit(&mut field.expr));
+        }
         ListAgg { input, function } => {
             visit(input);
             visit(function);
@@ -1376,6 +2406,177 @@ fn escaped_token(wrapper: &str, name: &str) -> Option<(String, String)> {
     (raw != escaped).then_some((raw, escaped))
 }
 
+fn is_native_get_dtype(method: &Object<'_>) -> PyResult<bool> {
+    Ok(method.is_instance_of::<pyo3::types::PyCFunction>()
+        && kind(&method.getattr("__self__")?)? == "NodeTraverser"
+        && attr::<String>(method, "__name__")? == "get_dtype")
+}
+
+fn with_fields_receiver_names(
+    dtype: &Object<'_>,
+    arg_count: usize,
+    eval_names: &BTreeSet<&str>,
+) -> PyResult<Option<Vec<String>>> {
+    let struct_dtype = dtype.py().import("polars")?.getattr("Struct")?;
+    if !dtype.is_instance(&struct_dtype)? {
+        return Ok(None);
+    }
+    let fields: Vec<Object<'_>> = attr(dtype, "fields")?;
+    if fields.len() < arg_count {
+        return Ok(None);
+    }
+    let names: Vec<String> = fields
+        .iter()
+        .map(|field| attr(field, "name"))
+        .collect::<PyResult<_>>()?;
+    if !names[arg_count..]
+        .iter()
+        .all(|name| eval_names.contains(name.as_str()))
+    {
+        return Ok(None);
+    }
+    Ok(Some(names[..arg_count].to_vec()))
+}
+
+fn struct_field_map<'py>(dtype: &Object<'py>) -> PyResult<Option<BTreeMap<String, Object<'py>>>> {
+    let struct_dtype = dtype.py().import("polars")?.getattr("Struct")?;
+    if !dtype.is_instance(&struct_dtype)? {
+        return Ok(None);
+    }
+    let fields: Vec<Object<'py>> = attr(dtype, "fields")?;
+    let mut map = BTreeMap::new();
+    for field in fields {
+        map.insert(attr(&field, "name")?, field.getattr("dtype")?);
+    }
+    Ok(Some(map))
+}
+
+fn collect_json_struct_evals(plan: &Value) -> Vec<Value> {
+    let mut found = Vec::new();
+    let mut pending = vec![plan];
+    while let Some(value) = pending.pop() {
+        if let Some(se) = value.get("StructEval") {
+            found.push(se.clone());
+        }
+        match value {
+            Value::Object(obj) => pending.extend(obj.values()),
+            Value::Array(items) => pending.extend(
+                items
+                    .iter()
+                    .filter(|item| item.is_object() || item.is_array()),
+            ),
+            _ => {}
+        }
+    }
+    found
+}
+
+fn multi_field_expansion(expr: &Value) -> Option<Vec<Option<usize>>> {
+    let mut width: Option<usize> = None;
+    let mut pending = vec![expr];
+    while let Some(value) = pending.pop() {
+        if let Some(names) = value.get("Field").and_then(Value::as_array) {
+            if names.is_empty() {
+                return None;
+            }
+            if names.len() > 1 {
+                match width {
+                    None => width = Some(names.len()),
+                    Some(prev) if prev == names.len() => {}
+                    Some(_) => return None,
+                }
+            }
+            continue;
+        }
+        if let Some(se) = value.get("StructEval") {
+            // Only the receiver belongs to the enclosing StructEval scope.
+            if let Some(recv) = se.get("expr") {
+                pending.push(recv);
+            }
+            continue;
+        }
+        match value {
+            Value::Object(obj) => pending.extend(obj.values()),
+            Value::Array(items) => pending.extend(
+                items
+                    .iter()
+                    .filter(|item| item.is_object() || item.is_array()),
+            ),
+            _ => {}
+        }
+    }
+    Some(match width {
+        None => vec![None],
+        Some(len) => (0..len).map(Some).collect(),
+    })
+}
+
+fn normalize_ident(name: &str) -> String {
+    name.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+fn ir_function_leaf(head: &str) -> Option<String> {
+    let leaf = head.rsplit('.').next()?;
+    let norm = normalize_ident(leaf);
+    (!norm.is_empty()).then_some(norm)
+}
+
+fn json_function_leaf(value: &Value) -> Option<String> {
+    let mut current = value;
+    for _ in 0..8 {
+        match current {
+            Value::String(s) => {
+                let norm = normalize_ident(s);
+                return (!norm.is_empty()).then_some(norm);
+            }
+            Value::Object(map) if map.len() == 1 => {
+                let (key, inner) = map.iter().next()?;
+                if inner.is_string() || inner.as_object().is_some_and(|m| m.len() == 1) {
+                    current = inner;
+                } else {
+                    let norm = normalize_ident(key);
+                    return (!norm.is_empty()).then_some(norm);
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn collect_struct_field_tokens(field: &FieldSchema, tokens: &mut BTreeSet<(String, String)>) {
+    let mut stack = vec![field];
+    while let Some(current) = stack.pop() {
+        for child in &current.children {
+            if !child.name.contains("\")") && !child.name.contains(['\n', '\r']) {
+                if let Some(token) = escaped_token("field", &child.name) {
+                    tokens.insert(token);
+                }
+            }
+            stack.push(child);
+        }
+    }
+}
+
+fn has_ambiguous_struct_field(scope: &[FieldSchema], plan: &str) -> bool {
+    let mut stack: Vec<&FieldSchema> = scope.iter().collect();
+    while let Some(field) = stack.pop() {
+        for child in &field.children {
+            if (child.name.contains("\")") || child.name.contains(['\n', '\r']))
+                && (plan.contains(&format!("field(\"{}\")", child.name))
+                    || plan.contains(&format!("field_by_name({})", child.name)))
+            {
+                return true;
+            }
+            stack.push(child);
+        }
+    }
+    false
+}
+
 fn explained_operands<'a>(
     plan: &str,
     explain_scope: ExplainScope,
@@ -1397,6 +2598,9 @@ fn explained_operands<'a>(
     {
         return None;
     }
+    if has_ambiguous_struct_field(scope, plan) {
+        return None;
+    }
     // Column and alias names appear verbatim in the display. Match original
     // tokens only: a JSON-escaped newline may itself spell another column.
     let tokens: Vec<_> = scope
@@ -1407,7 +2611,7 @@ fn explained_operands<'a>(
         .collect();
     let mut expressions = String::with_capacity(plan.len());
     let mut rest = plan;
-    while let Some(pos) = rest.find(['c', '.', 'D']) {
+    while let Some(pos) = rest.find(['c', 'f', '.', 'D']) {
         expressions.push_str(&rest[..pos]);
         rest = &rest[pos..];
         if let Some((raw, escaped)) = tokens
@@ -1785,6 +2989,7 @@ fn recover_fixed_list_eval(
                 is_series: false,
                 non_null: Some(true),
                 known_len: None,
+                all_null: false,
             });
             nodes.push(ExprNode::BinaryExpr {
                 left: cast,
@@ -1801,6 +3006,7 @@ fn recover_fixed_list_eval(
                 non_null: Some(true),
                 known_len: None,
                 is_series: false,
+                all_null: false,
             });
             nodes.push(ExprNode::Gather {
                 expr: element,
@@ -1925,6 +3131,7 @@ fn recover_fixed_list_eval(
                 non_null: Some(true),
                 known_len: None,
                 is_series: false,
+                all_null: false,
             });
             nodes.push(match prefix {
                 "element().arr.get" | "element().array.get"
@@ -2048,6 +3255,7 @@ fn recover_collection(
             non_null: Some(false),
             known_len: None,
             is_series: false,
+            all_null: false,
         });
         return Some((nodes.len() - 1, "Null".into()));
     }
@@ -2071,6 +3279,7 @@ fn recover_collection(
             non_null: Some(true),
             known_len: Some(0),
             is_series: false,
+            all_null: false,
         });
         return Some((nodes.len() - 1, "List(Null)".into()));
     }
@@ -2096,6 +3305,7 @@ fn recover_collection(
                     non_null: Some(true),
                     known_len: None,
                     is_series: false,
+                    all_null: false,
                 });
                 nodes.push(ExprNode::Function {
                     name: if op == ".shift" {
@@ -2196,6 +3406,7 @@ fn recover_collection(
                 non_null: Some(false),
                 known_len: None,
                 is_series: false,
+                all_null: false,
             });
             (nodes.len() - 1, dtype.to_owned())
         } else {
@@ -2303,6 +3514,7 @@ fn recover_builtin(
             is_series: true,
             known_len: None,
             non_null: Some(false),
+            all_null: false,
         }
     } else if let Ok(items) = serde_json::from_str::<Vec<Value>>(display) {
         ExprNode::Literal {
@@ -2311,6 +3523,7 @@ fn recover_builtin(
             is_series: false,
             known_len: Some(items.len()),
             non_null: Some(true),
+            all_null: false,
         }
     } else if is_display_scalar(display) {
         ExprNode::Literal {
@@ -2319,6 +3532,7 @@ fn recover_builtin(
             is_series: false,
             known_len: None,
             non_null: Some(display.rsplit(": ").next() != Some("null")),
+            all_null: false,
         }
     } else {
         let mut nesting = 0usize;

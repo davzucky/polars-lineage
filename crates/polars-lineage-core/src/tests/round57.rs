@@ -17,6 +17,7 @@ fn zero() -> ExprNode {
         is_series: false,
         known_len: None,
         non_null: Some(true),
+        all_null: false,
     }
 }
 
@@ -382,6 +383,7 @@ fn nullable_struct_endpoints_preserve_the_condition_and_preceding_keys() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(false),
+                all_null: false,
             },
             ExprNode::Ternary {
                 predicate: 0,
@@ -646,6 +648,7 @@ fn projected_cast_arm_uses_the_target_field_order_and_types() {
                     is_series: false,
                     known_len: None,
                     non_null: Some(false),
+                    all_null: false,
                 },
             ),
             (
@@ -701,6 +704,7 @@ fn literal_struct_layout_resolves_through_conditional_fields() {
                         is_series: false,
                         known_len: None,
                         non_null: Some(non_null),
+                        all_null: !non_null,
                     },
                 ),
                 (
@@ -740,6 +744,7 @@ fn promoted_null_preserves_only_proven_valid_siblings() {
                         is_series: false,
                         known_len: None,
                         non_null: Some(false),
+                        all_null: false,
                     },
                     function("fill_null", vec![0, 2], FunctionHeight::Elementwise),
                     ExprNode::Struct {
@@ -819,6 +824,7 @@ fn container_cast_coalesce_checks_outer_shape() {
                     is_series: false,
                     known_len: None,
                     non_null: Some(true),
+                    all_null: false,
                 },
                 function("fill_null", vec![0, 2], FunctionHeight::Elementwise),
                 ExprNode::Cast {
@@ -910,6 +916,7 @@ fn projected_member_cast_preserves_only_infallible_outer_validity() {
                     is_series: false,
                     known_len: None,
                     non_null: Some(true),
+                    all_null: false,
                 },
                 function("fill_null", vec![0, 1], FunctionHeight::Elementwise),
                 ExprNode::Struct {
@@ -1121,6 +1128,7 @@ fn nested_list_shape_and_fixed_slot_selection() {
                 is_series: false,
                 known_len: Some(2),
                 non_null: Some(true),
+                all_null: false,
             },
             op("ListFunction.Gather", vec![3, 13]),
             op("ListFunction.Last", vec![14]),
@@ -1130,6 +1138,7 @@ fn nested_list_shape_and_fixed_slot_selection() {
                 is_series: false,
                 known_len: None,
                 non_null: Some(false),
+                all_null: false,
             },
             op("ListFunction.Get", vec![3, 16]),
             concat([vec![0], vec![1; 63]].concat(), vec![]),
@@ -1184,6 +1193,7 @@ fn differing_width_get_preserves_strict_bounds_and_nullable_container() {
                 known_len: None,
                 is_series: false,
                 non_null: Some(false),
+                all_null: false,
             },
             choose(0, 5, 6),
             ExprNode::Literal {
@@ -1192,6 +1202,7 @@ fn differing_width_get_preserves_strict_bounds_and_nullable_container() {
                 known_len: None,
                 is_series: false,
                 non_null: Some(true),
+                all_null: false,
             },
             get(5, false),
             get(5, true),
@@ -1212,6 +1223,7 @@ fn signed_padding_and_length_bounds_survive_list_projection() {
         is_series: false,
         non_null: Some(true),
         known_len: None,
+        all_null: false,
     };
     let function = |name: &str, args: Vec<usize>| ExprNode::Function {
         name: format!("ListFunction.{name}"),

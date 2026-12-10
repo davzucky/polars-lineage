@@ -21,7 +21,7 @@ use super::{
 
 pub(super) const MAX_COLLECTION_SLOTS: usize = 4096;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ProjectionHeight {
     pub(super) inherits_input: bool,
     pub(super) exact: Option<usize>,
@@ -210,9 +210,71 @@ pub(super) struct GroupCollection {
     pub element_order: Option<ElementOrder>,
 }
 
+#[derive(Clone)]
 struct StructRows {
     rows: Rc<RowSources>,
     height_controls: Option<RowSources>,
+}
+
+#[derive(Clone)]
+struct StructScope<'a> {
+    receiver: Provenance,
+    receiver_rows: Option<Rc<RowSources>>,
+    receiver_struct_rows: Option<StructRows>,
+    field_dtypes: BTreeMap<String, Vec<DtypeSource<'a>>>,
+    field_exact_dtypes: BTreeMap<String, ExactDtypes>,
+}
+
+impl<'a> StructScope<'a> {
+    fn field_scope(&self, name: &str) -> Option<Rc<RowSources>> {
+        self.receiver_rows
+            .as_ref()
+            .and_then(|rows| rows.member_scope(name))
+            .or_else(|| self.receiver_rows.clone())
+    }
+}
+
+#[derive(Clone, Default)]
+struct GroupEvalSummary {
+    column_paths: BTreeSet<(String, Vec<String>)>,
+    rows: Vec<Rc<RowSources>>,
+    uses_receiver: bool,
+    observes_membership: bool,
+}
+
+struct StructEvalSummary<'a> {
+    exact_height: Option<usize>,
+    height: ProjectionHeight,
+    field_dtypes: Option<StructLayout<'a>>,
+    field_exact_dtypes: BTreeMap<String, ExactDtypes>,
+    fields_complete: bool,
+    group_evals: [GroupEvalSummary; 4],
+    elementwise: bool,
+    frame_constant_scalar: bool,
+    order_independent_shape: bool,
+    row_local: bool,
+    uses_row_order: bool,
+    has_positional_operand: bool,
+    has_outer_col: bool,
+}
+
+type EnteredScope<'a> = (Box<Expressions<'a>>, Vec<ScopedExpr>, ScopedEval);
+
+enum ScopedEval {
+    ListAgg {
+        expr: ExprId,
+        function: ExprId,
+    },
+    Window {
+        expr: ExprId,
+        function: ExprId,
+    },
+    StructEval {
+        expr: ExprId,
+        receiver: ExprId,
+        with_fields: bool,
+        has_outer_col: bool,
+    },
 }
 
 struct SortRows {
@@ -366,12 +428,14 @@ pub(super) struct Expressions<'a> {
     exact_heights: BTreeMap<ScopedExpr, Option<usize>>,
     integer_dtypes: BTreeMap<ExprId, &'a str>,
     element: Option<ListElement>,
+    struct_scope: Option<Rc<StructScope<'a>>>,
     nonempty_group: bool,
     scoped_rows: bool,
     window_heights: BTreeMap<ScopedExpr, ProjectionHeight>,
     window_exact: BTreeMap<ScopedExpr, ExactDtypes>,
     window_rows: BTreeMap<ScopedExpr, Rc<RowSources>>,
     list_aggregations: BTreeMap<ScopedExpr, ListAggregation>,
+    struct_evals: BTreeMap<ScopedExpr, StructEvalSummary<'a>>,
     struct_rows: BTreeMap<ScopedExpr, StructRows>,
     distinct_rows: BTreeMap<ScopedExpr, (Provenance, bool, bool)>,
     memo: BTreeMap<ScopedExpr, Rc<Provenance>>,
@@ -426,12 +490,14 @@ impl<'a> Expressions<'a> {
             exact_heights: BTreeMap::new(),
             integer_dtypes: BTreeMap::new(),
             element: None,
+            struct_scope: None,
             nonempty_group: false,
             scoped_rows: false,
             window_heights: BTreeMap::new(),
             window_exact: BTreeMap::new(),
             window_rows: BTreeMap::new(),
             list_aggregations: BTreeMap::new(),
+            struct_evals: BTreeMap::new(),
             struct_rows: BTreeMap::new(),
             distinct_rows: BTreeMap::new(),
             memo: BTreeMap::new(),
@@ -514,7 +580,7 @@ impl<'a> Expressions<'a> {
                 continue;
             }
             match self.expression(id)? {
-                ExprNode::Column(_) | ExprNode::Element
+                ExprNode::Column(_) | ExprNode::Field(_) | ExprNode::Element
                     if matches!(references, RowReferences::Aligned) =>
                 {
                     scopes.push(Rc::new(self.row_sources.frame_scope()));
@@ -568,6 +634,14 @@ impl<'a> Expressions<'a> {
                 | ExprNode::Inferred { expr, .. }
                 | ExprNode::Cast { expr, .. } => id = *expr,
                 ExprNode::Column(name) => break (input_rows.column_rows.get(name).cloned(), None),
+                ExprNode::Field(name) => {
+                    break match self.struct_scope.as_ref() {
+                        Some(scope) => {
+                            (scope.field_scope(name), scope.receiver_struct_rows.as_ref())
+                        }
+                        None => (None, None),
+                    };
+                }
                 ExprNode::StructField { expr, name } => {
                     members.push(name);
                     id = *expr;
@@ -589,7 +663,7 @@ impl<'a> Expressions<'a> {
                         None,
                     );
                 }
-                ExprNode::Struct { .. } => {
+                ExprNode::Struct { .. } | ExprNode::StructEval { .. } => {
                     break self
                         .struct_rows
                         .get(&(id, self.nonempty_group))
@@ -727,101 +801,689 @@ impl<'a> Expressions<'a> {
         })
     }
 
-    fn scoped_function(&self, id: ExprId) -> Result<Option<ExprId>, LineageError> {
-        Ok(match self.expression(id)? {
-            ExprNode::ListAgg { function, .. } | ExprNode::Window { function, .. } => {
-                Some(*function)
-            }
-            _ => None,
-        })
+    fn evaluation_order(&self, id: ExprId) -> Result<Vec<ScopedExpr>, LineageError> {
+        self.evaluation_order_many([id])
     }
 
-    fn evaluation_order(&self, id: ExprId) -> Result<Vec<ScopedExpr>, LineageError> {
-        postorder(
-            (id, self.nonempty_group),
-            |id| self.memo.contains_key(&id),
-            |(id, grouped)| {
-                if let ExprNode::ListAgg { input, .. } = self.expression(id)? {
-                    return Ok(vec![(*input, grouped)]);
+    fn evaluation_order_many(
+        &self,
+        roots: impl IntoIterator<Item = ExprId>,
+    ) -> Result<Vec<ScopedExpr>, LineageError> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for root in roots {
+            let chunk = postorder(
+                (root, self.nonempty_group),
+                |id| self.memo.contains_key(&id) || seen.contains(&id),
+                |(id, grouped)| {
+                    if let ExprNode::ListAgg { input, .. } = self.expression(id)? {
+                        return Ok(vec![(*input, grouped)]);
+                    }
+                    if let ExprNode::StructEval { expr, .. } = self.expression(id)? {
+                        return Ok(vec![(*expr, grouped)]);
+                    }
+                    let children = self.children(id)?;
+                    let skip_body =
+                        usize::from(matches!(self.expression(id)?, ExprNode::Window { .. }));
+                    Ok(children
+                        .into_iter()
+                        .skip(skip_body)
+                        .map(|child| (child, grouped))
+                        .collect())
+                },
+                |(id, _)| LineageError::ExpressionCycle(id),
+            )?;
+            for item in chunk {
+                if seen.insert(item) {
+                    out.push(item);
                 }
-                let children = self.children(id)?;
-                let skip_body =
-                    usize::from(matches!(self.expression(id)?, ExprNode::Window { .. }));
-                Ok(children
+            }
+        }
+        Ok(out)
+    }
+
+    fn references_outer_column(&self, evaluation: &[NamedExpr]) -> Result<bool, LineageError> {
+        let mut pending: Vec<ExprId> = evaluation.iter().map(|e| e.expr).collect();
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            match self.expression(id)? {
+                ExprNode::Column(_) | ExprNode::Opaque { .. } => return Ok(true),
+                ExprNode::Field(_) | ExprNode::Element => {}
+                _ => pending.extend(self.children(id)?),
+            }
+        }
+        Ok(false)
+    }
+
+    fn struct_eval_scope(
+        &self,
+        receiver_expr: ExprId,
+        has_outer_col: bool,
+    ) -> Result<(RowSources, Option<usize>, StructScope<'a>), LineageError> {
+        let receiver = self.get(receiver_expr);
+        let receiver_exact = self.exact_height(receiver_expr);
+        let receiver_height = self.projection_height([receiver_expr])?;
+        let (inherited_rows, inherited_struct_rows) = self.inherited_scope(receiver_expr)?;
+        let receiver_rows = inherited_rows.or(self.alignment_scope(receiver_expr)?.map(Rc::new));
+        let mut field_dtypes = BTreeMap::new();
+        let mut field_exact_dtypes = BTreeMap::new();
+        if let Some(layout) = self.struct_dtype_fields(vec![DtypeSource::Expr(receiver_expr)]) {
+            for (name, sources) in layout {
+                let mut resolved_exact: Option<ExactDtypes> = None;
+                for source in &sources {
+                    let exact = match source {
+                        DtypeSource::Expr(e) => self.exact_dtypes_with_float(*e, 0),
+                        DtypeSource::Field(f) => field_exact_dtypes_vec(f),
+                        DtypeSource::Display(d) => display_exact_dtypes_vec(d),
+                    };
+                    resolved_exact = Some(match resolved_exact {
+                        None => exact,
+                        Some(prev) => intersect_exact_dtypes(prev, exact),
+                    });
+                }
+                field_exact_dtypes.insert(name.clone(), resolved_exact.unwrap_or_default());
+                // Keep only scope-independent sources (or Expr when not nested in a struct_scope).
+                let safe_sources: Vec<_> = sources
                     .into_iter()
-                    .skip(skip_body)
-                    .map(|child| (child, grouped))
-                    .collect())
+                    .filter(|s| self.struct_scope.is_none() || !matches!(s, DtypeSource::Expr(_)))
+                    .collect();
+                if !safe_sources.is_empty() {
+                    field_dtypes.insert(name, safe_sources);
+                }
+            }
+        }
+        if let Ok(unaliased) = self.unaliased_id(receiver_expr) {
+            if let Some(summary) = self.struct_evals.get(&(unaliased, self.nonempty_group)) {
+                for (name, exact) in &summary.field_exact_dtypes {
+                    field_exact_dtypes
+                        .entry(name.clone())
+                        .or_insert_with(|| exact.clone());
+                }
+            }
+        }
+        let (rows, input_height) = if has_outer_col {
+            let input_height = broadcast_height([receiver_exact, self.input_height]);
+            let mut rows = self.row_sources.as_ref().clone();
+            if !receiver_height.preserves_input_height() && receiver_exact != Some(1) {
+                let recv_rows = receiver_height.operand_rows(&self.row_sources);
+                rows.add_presence(recv_rows.presence);
+                rows.add_multiplicity(recv_rows.multiplicity);
+            }
+            if input_height.is_some() && receiver_height.is_fixed() && self.input_height.is_some() {
+                rows.clear_height();
+            }
+            (rows, input_height)
+        } else {
+            let mut rows = receiver_height.operand_rows(&self.row_sources);
+            if let Some(scope) = &receiver_rows {
+                if rows.ordering.is_empty() {
+                    rows.ordering.clone_from(&scope.ordering);
+                }
+            }
+            if receiver_exact.is_some() && receiver_height.is_fixed() {
+                rows.clear_height();
+            }
+            (rows, receiver_exact)
+        };
+        let scope = StructScope {
+            receiver,
+            receiver_rows,
+            receiver_struct_rows: inherited_struct_rows.cloned(),
+            field_dtypes,
+            field_exact_dtypes,
+        };
+        Ok((rows, input_height, scope))
+    }
+
+    fn finish_struct_eval(
+        &mut self,
+        id: ExprId,
+        receiver_expr: ExprId,
+        with_fields: bool,
+        has_outer_col: bool,
+        inner: Expressions<'a>,
+    ) -> Result<(), LineageError> {
+        let ExprNode::StructEval { evaluation, .. } = self.expression(id)? else {
+            unreachable!();
+        };
+        let receiver = self.get(receiver_expr);
+        let receiver_exact = self.exact_height(receiver_expr);
+        let receiver_height = self.projection_height([receiver_expr])?;
+        let inner_height = inner.projection_height(evaluation.iter().map(|e| e.expr))?;
+        let exact_height = broadcast_height(
+            std::iter::once(receiver_exact)
+                .chain(has_outer_col.then_some(self.input_height))
+                .chain(evaluation.iter().map(|e| inner.exact_height(e.expr))),
+        );
+
+        let mut height = receiver_height.clone();
+        height.exact = exact_height;
+        if has_outer_col {
+            height.inherits_input = true;
+            height.uses_frame_rows |= inner_height.uses_frame_rows;
+        }
+        height.inherits_presence |= inner_height.inherits_presence
+            && (has_outer_col
+                || receiver_height.inherits_input
+                || receiver_height.inherits_presence);
+        height.has_series_literal |= inner_height.has_series_literal;
+        height.may_drop_rows |= inner_height.may_drop_rows;
+        height.changes_input_height |= inner_height.changes_input_height;
+        height.order_sensitive |= inner_height.order_sensitive;
+        height.materializes_padding |= inner_height.materializes_padding;
+        height.has_struct_height_controls |= inner_height.has_struct_height_controls;
+        height.scopes.extend(inner_height.scopes.iter().cloned());
+        if has_outer_col || !receiver_height.is_fixed() || !inner_height.is_fixed() {
+            if height.sibling_counts.is_some() || inner_height.sibling_counts.is_some() {
+                let (lp, lm) = height.sibling_counts.take().unwrap_or_else(|| {
+                    (
+                        height.effects.presence.clone(),
+                        height.effects.multiplicity.clone(),
+                    )
+                });
+                let (rp, rm) = inner_height.sibling_counts.as_ref().map_or_else(
+                    || {
+                        (
+                            inner_height.effects.presence.clone(),
+                            inner_height.effects.multiplicity.clone(),
+                        )
+                    },
+                    |(p, m)| (p.clone(), m.clone()),
+                );
+                height.sibling_counts =
+                    Some((Provenance::merge([lp, rp]), Provenance::merge([lm, rm])));
+            }
+            height.effects.presence = Provenance::merge([
+                height.effects.presence,
+                inner_height.effects.presence.clone(),
+            ]);
+            height.effects.multiplicity = Provenance::merge([
+                height.effects.multiplicity,
+                inner_height.effects.multiplicity.clone(),
+            ]);
+            height.effects.ordering = Provenance::merge([
+                height.effects.ordering,
+                inner_height.effects.ordering.clone(),
+            ]);
+            height
+                .effects
+                .epochs
+                .extend(inner_height.effects.epochs.clone());
+            height.value_controls =
+                Provenance::merge([height.value_controls, inner_height.value_controls.clone()]);
+        }
+
+        // Build StructRows when alignment or variable height needs per-member tracking.
+        let (recv_inherited_rows, _) = self.inherited_scope(receiver_expr)?;
+        let recv_scope = recv_inherited_rows.or(self.alignment_scope(receiver_expr)?.map(Rc::new));
+        if (!height.is_fixed() || height.has_series_literal)
+            && (!height.preserves_input_height()
+                || self.tracks_alignment()
+                || inner.tracks_alignment()
+                || recv_scope.is_some())
+        {
+            let mut rows = height.operand_rows(&self.row_sources);
+            let mut member_scopes: BTreeMap<String, Option<RowSources>> = BTreeMap::new();
+            if with_fields {
+                if let Some(members) = &receiver.members {
+                    for name in members.keys() {
+                        let scope = recv_scope
+                            .as_ref()
+                            .and_then(|r| r.member_scope(name))
+                            .or_else(|| recv_scope.clone())
+                            .map(|r| r.as_ref().clone());
+                        member_scopes.insert(name.clone(), scope);
+                    }
+                }
+            }
+            let mut height_controls = Vec::new();
+            let mut multiplicity = Vec::new();
+            for field in evaluation {
+                let fh = inner.projection_height([field.expr])?;
+                let scope = inner.alignment_scope(field.expr)?;
+                if !fh.preserves_input_height() && !fh.is_fixed() {
+                    let controls = fh.operand_rows(&inner.row_sources);
+                    height_controls.push(controls.presence);
+                    multiplicity.push(controls.multiplicity);
+                }
+                member_scopes.insert(field.output_name.clone(), scope);
+            }
+            let mut scopes = member_scopes.values().filter_map(|s| s.as_ref());
+            let common = scopes.next().filter(|first| {
+                let first = SortScope::from(*first);
+                scopes.all(|scope| SortScope::from(scope) == first)
+            });
+            if let Some(scope) =
+                common.or_else(|| height.preserves_input_height().then_some(&self.row_sources))
+            {
+                rows.epochs.clone_from(&scope.epochs);
+                rows.cartesian_sides.clone_from(&scope.cartesian_sides);
+                rows.branch_order.clone_from(&scope.branch_order);
+            }
+            let height_controls = Provenance::merge(height_controls);
+            let multiplicity = Provenance::merge(multiplicity);
+            for (name, scope) in member_scopes {
+                if scope.is_some() || !height_controls.is_empty() || !multiplicity.is_empty() {
+                    let mut scope = scope.unwrap_or_else(|| rows.frame_scope());
+                    scope.add_presence(height_controls.clone());
+                    scope.add_multiplicity(multiplicity.clone());
+                    rows.column_rows.insert(name, Rc::new(scope));
+                }
+            }
+            let height_controls = (!height.preserves_input_height() && !height.is_fixed())
+                .then_some(RowSources {
+                    presence: height_controls,
+                    multiplicity,
+                    ..RowSources::default()
+                });
+            self.struct_rows.insert(
+                (id, self.nonempty_group),
+                StructRows {
+                    rows: Rc::new(rows),
+                    height_controls,
+                },
+            );
+        }
+
+        // Field dtypes and exact dtypes for downstream StructField consumers.
+        let mut field_exact_dtypes = BTreeMap::new();
+        let mut layout_map: Vec<(String, Vec<DtypeSource<'a>>)> = Vec::new();
+        let mut layout_complete = true;
+        let mut fields_complete = true;
+        if with_fields {
+            if let Some(scope) = &inner.struct_scope {
+                field_exact_dtypes = scope.field_exact_dtypes.clone();
+            }
+            if let Some(base) = self.struct_dtype_fields(vec![DtypeSource::Expr(receiver_expr)]) {
+                layout_map = base;
+            } else {
+                layout_complete = false;
+                fields_complete = false;
+            }
+        }
+        for field in evaluation {
+            let exact = inner.exact_dtypes_with_float(field.expr, 0);
+            field_exact_dtypes.insert(field.output_name.clone(), exact);
+            let sources = inner
+                .dtype_sources(vec![DtypeSource::Expr(field.expr)], inner.nonempty_group)
+                .map(|srcs| {
+                    srcs.into_iter()
+                        .filter(|s| !matches!(s, DtypeSource::Expr(_)))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|srcs| !srcs.is_empty());
+            if let Some(sources) = sources {
+                if let Some(existing) = layout_map
+                    .iter_mut()
+                    .find(|(name, _)| name == &field.output_name)
+                {
+                    existing.1 = sources;
+                } else {
+                    layout_map.push((field.output_name.clone(), sources));
+                }
+            } else {
+                layout_map.retain(|(name, _)| name != &field.output_name);
+                layout_complete = false;
+            }
+        }
+        let field_dtypes = (layout_complete && !layout_map.is_empty()).then_some(layout_map);
+
+        // Compute behavioral summaries inside inner while inner's memo is live.
+        let eval_ids: Vec<ExprId> = evaluation.iter().map(|e| e.expr).collect();
+        let group_evals = [
+            inner.summarize_group_inputs(&eval_ids, false, false)?,
+            inner.summarize_group_inputs(&eval_ids, false, true)?,
+            inner.summarize_group_inputs(&eval_ids, true, false)?,
+            inner.summarize_group_inputs(&eval_ids, true, true)?,
+        ];
+        let elementwise = inner.evaluated_elementwise()?;
+        let frame_constant_scalar = !has_outer_col
+            && self.is_frame_constant_scalar(receiver_expr)?
+            && eval_ids
+                .iter()
+                .all(|&e| inner.is_frame_constant_scalar(e).unwrap_or(false));
+        let order_independent_shape =
+            inner.order_independent_shape(eval_ids.iter().copied(), false)?;
+        let row_local = eval_ids
+            .iter()
+            .all(|&e| inner.window_body_is_row_local(e).unwrap_or(false));
+        let mut uses_row_order = false;
+        let mut has_positional_operand = false;
+        for &e in &eval_ids {
+            if inner.uses_row_order(e)? {
+                uses_row_order = true;
+            }
+            if inner.has_positional_operand(e)? {
+                has_positional_operand = true;
+            }
+        }
+
+        // Build output Provenance.
+        let mut value = if receiver.outer_all_null {
+            let mut members = Columns::new();
+            if with_fields {
+                if let Some(base) = &receiver.members {
+                    for name in base.keys() {
+                        members.insert(name.clone(), Provenance::all_null());
+                    }
+                }
+            }
+            for field in evaluation {
+                members.insert(field.output_name.clone(), Provenance::all_null());
+            }
+            let mut out = Provenance::from_members(members);
+            out.outer_non_null = false;
+            out.outer_all_null = true;
+            out.inferred = receiver.inferred;
+            out.struct_container_inferred = receiver.struct_container_inferred;
+            out
+        } else {
+            let explicit_outer_nulls = receiver.struct_outer_null_mask();
+
+            let mut members = if with_fields {
+                receiver.members.as_deref().cloned().unwrap_or_default()
+            } else {
+                Columns::new()
+            };
+            for field in evaluation {
+                let mut val = inner.get(field.expr).project_value("StructEval");
+                val.is_frame_constant_scalar = receiver.outer_non_null
+                    && matches!(
+                        inner.unaliased(field.expr)?,
+                        ExprNode::Literal {
+                            is_series: false,
+                            ..
+                        }
+                    );
+                let eval_scope = inner.alignment_scope(field.expr)?;
+                if let Some(order) = &mut val.row_order {
+                    if let Some(rows) = &eval_scope {
+                        Rc::make_mut(order).order_identity = Self::permutation_identity(rows);
+                    }
+                }
+                if let Some(outer_mask) = &explicit_outer_nulls {
+                    let mask = if !inner.is_frame_constant_scalar(field.expr)?
+                        && !val.outer_all_null
+                    {
+                        if let (Some(recv_rows), Some(eval_rows)) =
+                            (recv_scope.as_deref(), eval_scope.as_ref())
+                        {
+                            let alignment =
+                                Self::paired_scope_control(&[recv_rows.clone(), eval_rows.clone()]);
+                            if alignment.is_empty() {
+                                outer_mask.clone()
+                            } else {
+                                outer_mask.clone().with_control(&alignment)
+                            }
+                        } else {
+                            outer_mask.clone()
+                        }
+                    } else {
+                        outer_mask.clone()
+                    };
+                    val = val.nullable_selection(&mask);
+                    val.zero_or_one = None;
+                    val.is_frame_constant_scalar = false;
+                }
+                members.insert(field.output_name.clone(), val);
+            }
+
+            let mut out = Provenance::from_members(members);
+            if with_fields {
+                if receiver.members.is_none() {
+                    let mut fallback = receiver.clone();
+                    fallback.outer_non_null = false;
+                    fallback.inferred |= !receiver.is_empty() || receiver.has_deferred_nulls();
+                    out.inferred |= fallback.inferred;
+                    out.struct_container_inferred |= fallback.inferred;
+                    out.with_value_control(receiver.value_paths());
+                    out.opaque_members = Some(Rc::new(fallback));
+                } else if let Some(opaque) = &receiver.opaque_members {
+                    out.inferred |= opaque.inferred;
+                    out.with_value_control(opaque.value_paths());
+                    out.opaque_members = Some(Rc::clone(opaque));
+                }
+            }
+            out = out.apply_container_validity(&receiver);
+
+            // Pairing control across evaluation items and (for with_fields) receiver fields.
+            if eval_ids.len() > 1 {
+                let control = inner.paired_control(eval_ids.iter().copied(), false)?;
+                out.with_value_control(control);
+            }
+            if with_fields && !eval_ids.is_empty() {
+                if let Some(recv_rows) = &recv_scope {
+                    let mut scopes = vec![recv_rows.as_ref().clone()];
+                    for &e in &eval_ids {
+                        if let Some(s) = inner.alignment_scope(e)? {
+                            scopes.push(s);
+                        }
+                    }
+                    if scopes.len() > 1 {
+                        let control = Self::paired_scope_control(&scopes);
+                        if !control.is_empty() {
+                            out.with_value_control(control);
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        let key = (id, self.nonempty_group);
+        self.struct_evals.insert(
+            key,
+            StructEvalSummary {
+                exact_height,
+                height,
+                field_dtypes,
+                field_exact_dtypes,
+                fields_complete,
+                group_evals,
+                elementwise,
+                frame_constant_scalar,
+                order_independent_shape,
+                row_local,
+                uses_row_order,
+                has_positional_operand,
+                has_outer_col,
             },
-            |(id, _)| LineageError::ExpressionCycle(id),
-        )
+        );
+        self.exact_heights.insert(key, exact_height);
+        if value.has_positional_null_mask && value.mask_identity.is_none() && !self.scoped_rows {
+            value.mask_identity = Some(Rc::new(MaskIdentity {
+                node: self.node,
+                grouped: self.nonempty_group,
+                origin: MaskOrigin::Expression(id),
+            }));
+        }
+        self.memo.insert(key, Rc::new(value));
+        self.record_alignment(id)?;
+        Ok(())
+    }
+
+    fn enter_scoped_eval(&self, expr: ExprId) -> Result<Option<EnteredScope<'a>>, LineageError> {
+        match self.expression(expr)? {
+            ExprNode::ListAgg { input, function } => {
+                let (input, function) = (*input, *function);
+                let (rows, element) = self.list_agg_scope(expr, input);
+                let mut inner = Box::new(Self::with_rows(
+                    self.arena,
+                    self.columns,
+                    self.schema,
+                    Cow::Owned(rows),
+                    self.node,
+                    self.sort_domain,
+                    self.sort_interner,
+                ));
+                inner.element = element;
+                inner.scoped_rows = true;
+                inner.nonempty_group = false;
+                let inner_order = inner.evaluation_order(function)?;
+                Ok(Some((
+                    inner,
+                    inner_order,
+                    ScopedEval::ListAgg { expr, function },
+                )))
+            }
+            ExprNode::Window {
+                function, rolling, ..
+            } => {
+                let (function, rolling) = (*function, *rolling);
+                let rows = self.window_scope(expr, function)?;
+                let mut inner = Box::new(Self::with_rows(
+                    self.arena,
+                    self.columns,
+                    self.schema,
+                    Cow::Owned(rows),
+                    self.node,
+                    self.sort_domain,
+                    self.sort_interner,
+                ));
+                inner.element = self.element.clone();
+                inner.struct_scope = self.struct_scope.clone();
+                inner.scoped_rows = true;
+                inner.nonempty_group = !rolling;
+                let inner_order = inner.evaluation_order(function)?;
+                Ok(Some((
+                    inner,
+                    inner_order,
+                    ScopedEval::Window { expr, function },
+                )))
+            }
+            ExprNode::StructEval {
+                expr: receiver,
+                evaluation,
+                with_fields,
+            } => {
+                let (receiver, with_fields) = (*receiver, *with_fields);
+                let eval_roots: Vec<ExprId> = evaluation.iter().map(|e| e.expr).collect();
+                let has_outer_col = self.references_outer_column(evaluation)?;
+                let receiver_exact = self.exact_height(receiver);
+                let receiver_height = self.projection_height([receiver])?;
+                let preserves_nonempty = receiver_exact.is_some_and(|n| n > 0)
+                    || (receiver_exact != Some(0) && receiver_height.preserves_input_height());
+                let effective_preserves = if has_outer_col {
+                    receiver_exact == Some(1) || preserves_nonempty
+                } else {
+                    preserves_nonempty
+                };
+                let (rows, input_height, scope) =
+                    self.struct_eval_scope(receiver, has_outer_col)?;
+                let mut inner = Box::new(Self::with_rows(
+                    self.arena,
+                    self.columns,
+                    self.schema,
+                    Cow::Owned(rows),
+                    self.node,
+                    self.sort_domain,
+                    self.sort_interner,
+                ));
+                inner.input_projection = self.input_projection;
+                inner.row_layout = self.row_layout;
+                inner.input_height = input_height;
+                inner.input_nonempty = if input_height.is_some_and(|n| n > 0) {
+                    true
+                } else if effective_preserves {
+                    self.input_nonempty
+                } else {
+                    false
+                };
+                inner.collected_heights = self.collected_heights;
+                inner.element = self.element.clone();
+                inner.struct_scope = Some(Rc::new(scope));
+                inner.scoped_rows = self.scoped_rows;
+                inner.nonempty_group = effective_preserves && self.nonempty_group;
+                let inner_order = inner.evaluation_order_many(eval_roots)?;
+                Ok(Some((
+                    inner,
+                    inner_order,
+                    ScopedEval::StructEval {
+                        expr,
+                        receiver,
+                        with_fields,
+                        has_outer_col,
+                    },
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn exit_scoped_eval(
+        &mut self,
+        scope: ScopedEval,
+        mut inner: Box<Self>,
+    ) -> Result<ExprId, LineageError> {
+        match scope {
+            ScopedEval::ListAgg { expr, function } => {
+                let ExprNode::ListAgg { input, .. } = *self.expression(expr)? else {
+                    unreachable!();
+                };
+                let receiver = self.get(input);
+                let (general, mut aggregation) =
+                    inner.list_agg_result(function, receiver.clone())?;
+                let fixed = inner.fixed_list_body(function, &receiver)?;
+                aggregation.fixed_result = fixed.is_some()
+                    || (receiver.list_elements.is_some()
+                        && matches!(inner.expression(function)?, ExprNode::Agg { name, args }
+                        if matches!(name.as_str(), "sum" | "min" | "max" | "mean")
+                        && matches!(args.as_slice(), [arg] if matches!(inner.expression(*arg)?, ExprNode::Element))));
+                let value = fixed.unwrap_or(general);
+                let key = (expr, self.nonempty_group);
+                self.list_aggregations.insert(key, aggregation);
+                self.record_exact_height(expr)?;
+                self.memo.insert(key, Rc::new(value));
+                self.record_alignment(expr)?;
+                Ok(expr)
+            }
+            ScopedEval::Window { expr, function } => {
+                let body = inner.window_body(
+                    function,
+                    self.has_ordered_window_scope(expr)?,
+                    &self.row_sources,
+                )?;
+                self.record_value(expr, Some(body))?;
+                Ok(expr)
+            }
+            ScopedEval::StructEval {
+                expr,
+                receiver,
+                with_fields,
+                has_outer_col,
+            } => {
+                self.finish_struct_eval(expr, receiver, with_fields, has_outer_col, *inner)?;
+                Ok(expr)
+            }
+        }
     }
 
     pub fn value(&mut self, id: ExprId) -> Result<Provenance, LineageError> {
         let grouped = self.nonempty_group;
         let mut order = self.evaluation_order(id)?.into_iter();
-        // Keep the outer evaluation suspended while a window or list body
-        // uses local rows. Expression IDs can appear in both scopes.
-        let mut parents = Vec::new();
+        // Keep the outer evaluation suspended while a window, list body, or
+        // struct evaluation uses local rows/fields. Expression IDs can appear in both scopes.
+        let mut parents: Vec<(Box<Self>, std::vec::IntoIter<ScopedExpr>, ScopedEval)> = Vec::new();
         let mut active_scopes = BTreeSet::new();
         let result = (|| loop {
             if let Some((expr, grouped)) = order.next() {
                 self.nonempty_group = grouped;
-                if let Some(function) = self.scoped_function(expr)? {
+                if let Some((inner, inner_order, scope)) = self.enter_scoped_eval(expr)? {
                     if !active_scopes.insert(expr) {
                         return Err(LineageError::ExpressionCycle(expr));
                     }
-                    let (rows, element) = match *self.expression(expr)? {
-                        ExprNode::ListAgg { input, .. } => self.list_agg_scope(expr, input),
-                        _ => (self.window_scope(expr, function)?, self.element.clone()),
-                    };
-                    let mut inner = Self::with_rows(
-                        self.arena,
-                        self.columns,
-                        self.schema,
-                        Cow::Owned(rows),
-                        self.node,
-                        self.sort_domain,
-                        self.sort_interner,
-                    );
-                    inner.element = element;
-                    inner.scoped_rows = true;
-                    inner.nonempty_group = matches!(
-                        self.expression(expr)?,
-                        ExprNode::Window { rolling: false, .. }
-                    );
-                    let inner_order = inner.evaluation_order(function)?.into_iter();
-                    parents.push((std::mem::replace(self, inner), order, expr, function));
-                    order = inner_order;
+                    let parent = Box::new(std::mem::replace(self, *inner));
+                    parents.push((parent, order, scope));
+                    order = inner_order.into_iter();
                 } else {
                     self.record_value(expr, None)?;
                 }
-            } else if let Some((parent, remaining, expr, function)) = parents.pop() {
-                let mut inner = std::mem::replace(self, parent);
-                if let ExprNode::ListAgg { input, .. } = *self.expression(expr)? {
-                    let receiver = self.get(input);
-                    let (general, mut aggregation) =
-                        inner.list_agg_result(function, receiver.clone())?;
-                    let fixed = inner.fixed_list_body(function, &receiver)?;
-                    aggregation.fixed_result = fixed.is_some()
-                        || (receiver.list_elements.is_some()
-                            && matches!(inner.expression(function)?, ExprNode::Agg { name, args }
-                            if matches!(name.as_str(), "sum" | "min" | "max" | "mean")
-                            && matches!(args.as_slice(), [arg] if matches!(inner.expression(*arg)?, ExprNode::Element))));
-                    let value = fixed.unwrap_or(general);
-                    let key = (expr, self.nonempty_group);
-                    self.list_aggregations.insert(key, aggregation);
-                    self.record_exact_height(expr)?;
-                    self.memo.insert(key, Rc::new(value));
-                    self.record_alignment(expr)?;
-                } else {
-                    let body = inner.window_body(
-                        function,
-                        self.has_ordered_window_scope(expr)?,
-                        &self.row_sources,
-                    )?;
-                    self.record_value(expr, Some(body))?;
-                }
+            } else if let Some((parent, remaining, scope)) = parents.pop() {
+                let inner = Box::new(std::mem::replace(self, *parent));
+                let expr = self.exit_scoped_eval(scope, inner)?;
                 active_scopes.remove(&expr);
                 order = remaining;
             } else {
@@ -829,7 +1491,7 @@ impl<'a> Expressions<'a> {
             }
         })();
         if let Some((outer, ..)) = parents.into_iter().next() {
-            *self = outer;
+            *self = *outer;
         }
         self.nonempty_group = grouped;
         result?;
@@ -1161,6 +1823,17 @@ impl<'a> Expressions<'a> {
                     pending.push((*input, needs_anchor));
                     continue;
                 }
+                StructEval { expr, .. } => {
+                    if self
+                        .struct_evals
+                        .get(&(id, self.nonempty_group))
+                        .is_none_or(|summary| summary.has_outer_col)
+                    {
+                        return Ok(false);
+                    }
+                    pending.push((*expr, needs_anchor));
+                    continue;
+                }
                 Opaque { .. } => return Ok(false),
                 _ if !needs_anchor => false,
                 Element
@@ -1384,7 +2057,7 @@ impl<'a> Expressions<'a> {
         use ExprNode::*;
 
         let exact = match self.expression(id)? {
-            Column(_) | Element => self.input_height,
+            Column(_) | Field(_) | Element => self.input_height,
             Literal {
                 is_series: true,
                 known_len,
@@ -1409,6 +2082,10 @@ impl<'a> Expressions<'a> {
             {
                 self.exact_height(*input)
             }
+            StructEval { .. } => self
+                .struct_evals
+                .get(&(id, self.nonempty_group))
+                .and_then(|summary| summary.exact_height),
             Window {
                 explode_mapping: false,
                 ..
@@ -1619,6 +2296,49 @@ impl<'a> Expressions<'a> {
                         height.scopes.push(Rc::clone(scope));
                     } else {
                         height.uses_frame_rows = true;
+                    }
+                }
+                Field(name) => {
+                    height.inherits_input = true;
+                    if let Some(scope) = self
+                        .struct_scope
+                        .as_ref()
+                        .and_then(|scope| scope.field_scope(name))
+                    {
+                        height.scopes.push(scope);
+                    } else {
+                        height.uses_frame_rows = true;
+                    }
+                }
+                StructEval { .. } => {
+                    if let Some(summary) = self.struct_evals.get(&(id, self.nonempty_group)) {
+                        height.inherits_input |= summary.height.inherits_input;
+                        height.inherits_presence |= summary.height.inherits_presence;
+                        height.uses_frame_rows |= summary.height.uses_frame_rows;
+                        height.has_series_literal |= summary.height.has_series_literal;
+                        height.may_drop_rows |= summary.height.may_drop_rows;
+                        height.changes_input_height |= summary.height.changes_input_height;
+                        height.order_sensitive |= summary.height.order_sensitive;
+                        height.materializes_padding |= summary.height.materializes_padding;
+                        height.has_struct_height_controls |=
+                            summary.height.has_struct_height_controls;
+                        height.scopes.extend(summary.height.scopes.iter().cloned());
+                        if let Some((sib_p, sib_m)) = &summary.height.sibling_counts {
+                            presence.push(sib_p.clone());
+                            group_counts.push(sib_m.clone());
+                        } else {
+                            presence.push(summary.height.effects.presence.clone());
+                        }
+                        multiplicity.push(summary.height.effects.multiplicity.clone());
+                        height.effects.ordering = Provenance::merge([
+                            std::mem::take(&mut height.effects.ordering),
+                            summary.height.effects.ordering.clone(),
+                        ]);
+                        height
+                            .effects
+                            .epochs
+                            .extend(summary.height.effects.epochs.clone());
+                        value_controls.push(summary.height.value_controls.clone());
                     }
                 }
                 StructField { expr, .. } => {
@@ -1955,8 +2675,17 @@ impl<'a> Expressions<'a> {
 
     // Call after evaluating the predicate or keys in a fresh expression scope.
     pub fn evaluated_elementwise(&self) -> Result<bool, LineageError> {
-        for &(id, _) in self.memo.keys() {
-            if !Self::is_elementwise(self.expression(id)?) {
+        for &(id, grouped) in self.memo.keys() {
+            let expr = self.expression(id)?;
+            if matches!(expr, ExprNode::StructEval { .. }) {
+                if !self
+                    .struct_evals
+                    .get(&(id, grouped))
+                    .is_some_and(|summary| summary.elementwise)
+                {
+                    return Ok(false);
+                }
+            } else if !Self::is_elementwise(expr) {
                 return Ok(false);
             }
         }
@@ -1966,6 +2695,7 @@ impl<'a> Expressions<'a> {
     fn is_elementwise(expr: &ExprNode) -> bool {
         match expr {
             ExprNode::Column(_)
+            | ExprNode::Field(_)
             | ExprNode::Element
             | ExprNode::ListAgg { .. }
             | ExprNode::Literal { .. }
@@ -2007,6 +2737,17 @@ impl<'a> Expressions<'a> {
             if let ExprNode::ListAgg { input, .. } = expr {
                 pending.push((*input, ignore_sequence));
                 continue;
+            }
+            if let ExprNode::StructEval { expr: recv, .. } = expr {
+                if self
+                    .struct_evals
+                    .get(&(id, self.nonempty_group))
+                    .is_some_and(|summary| summary.order_independent_shape)
+                {
+                    pending.push((*recv, ignore_sequence));
+                    continue;
+                }
+                return Ok(false);
             }
             if ignore_sequence {
                 match expr {
@@ -2073,6 +2814,16 @@ impl<'a> Expressions<'a> {
             }
             match self.expression(id)? {
                 ExprNode::ListAgg { input, .. } => pending.push(*input),
+                ExprNode::StructEval { expr, .. } => {
+                    if self
+                        .struct_evals
+                        .get(&(id, self.nonempty_group))
+                        .is_some_and(|summary| summary.uses_row_order)
+                    {
+                        return Ok(true);
+                    }
+                    pending.push(*expr);
+                }
                 _ => pending.extend(self.children(id)?),
             }
         }
@@ -2128,6 +2879,17 @@ impl<'a> Expressions<'a> {
             .collect()
     }
 
+    fn exact_dtypes_with_float(&self, id: ExprId, start: usize) -> ExactDtypes {
+        let mut exact = self.exact_dtypes(id, start);
+        if start == 0 && self.has_exact_dtype(id, 0, ExactDtype::Float) {
+            if exact.is_empty() {
+                exact.push(BTreeSet::new());
+            }
+            exact[0].insert(ExactDtype::Float);
+        }
+        exact
+    }
+
     fn has_exact_dtype(&self, id: ExprId, depth: usize, kind: ExactDtype) -> bool {
         use ExprNode::*;
 
@@ -2146,6 +2908,13 @@ impl<'a> Expressions<'a> {
                             .get(depth)
                             .is_some_and(|kinds| kinds.contains(&kind))
                     }) => {}
+                Some(Field(name))
+                    if self
+                        .struct_scope
+                        .as_ref()
+                        .and_then(|scope| scope.field_exact_dtypes.get(name))
+                        .and_then(|exact| exact.get(depth))
+                        .is_some_and(|kinds| kinds.contains(&kind)) => {}
                 Some(ListAgg { .. })
                     if self
                         .list_aggregations
@@ -2194,7 +2963,31 @@ impl<'a> Expressions<'a> {
                 {
                     pending.extend(fields.iter().map(|field| child(field.expr, depth, kind)));
                 }
-                Some(StructField { .. }) => {
+                Some(StructEval { .. })
+                    if depth == 0
+                        && matches!(kind, ExactDtype::Ordered | ExactDtype::TieSafeOrder)
+                        && self
+                            .struct_evals
+                            .get(&(id, grouped))
+                            .is_some_and(|summary| {
+                                summary.fields_complete
+                                    && !summary.field_exact_dtypes.is_empty()
+                                    && summary.field_exact_dtypes.values().all(|exact| {
+                                        exact.first().is_some_and(|kinds| kinds.contains(&kind))
+                                    })
+                            }) => {}
+                Some(StructField { expr, name }) => {
+                    if let Ok(base_id) = self.unaliased_id(*expr) {
+                        if self
+                            .struct_evals
+                            .get(&(base_id, grouped))
+                            .and_then(|summary| summary.field_exact_dtypes.get(name))
+                            .and_then(|exact| exact.get(depth))
+                            .is_some_and(|kinds| kinds.contains(&kind))
+                        {
+                            continue;
+                        }
+                    }
                     let Some(sources) = self.dtype_sources(vec![DtypeSource::Expr(id)], grouped)
                     else {
                         return false;
@@ -2367,6 +3160,7 @@ impl<'a> Expressions<'a> {
             if matches!(
                 expr,
                 ExprNode::Column(_)
+                    | ExprNode::Field(_)
                     | ExprNode::Element
                     | ExprNode::Opaque { .. }
                     | ExprNode::Inferred { .. }
@@ -2451,8 +3245,16 @@ impl<'a> Expressions<'a> {
                 {
                     pending.push(*input);
                 }
+                StructEval { .. }
+                    if self
+                        .struct_evals
+                        .get(&(id, self.nonempty_group))
+                        .is_some_and(|summary| summary.frame_constant_scalar) => {}
                 _ if Self::is_elementwise(expr)
-                    && !matches!(expr, Column(_) | Element | ListAgg { .. } | Literal { .. }) =>
+                    && !matches!(
+                        expr,
+                        Column(_) | Field(_) | Element | ListAgg { .. } | Literal { .. }
+                    ) =>
                 {
                     pending.extend(self.children(id)?);
                 }
@@ -2515,6 +3317,14 @@ impl<'a> Expressions<'a> {
                 {
                     pending.push(*input);
                 }
+                ExprNode::StructEval { expr: recv, .. }
+                    if self
+                        .struct_evals
+                        .get(&(id, self.nonempty_group))
+                        .is_some_and(|summary| summary.row_local) =>
+                {
+                    pending.push(*recv);
+                }
                 _ if Self::is_elementwise(expr) && !matches!(expr, ExprNode::ListAgg { .. }) => {
                     pending.extend(self.children(id)?);
                 }
@@ -2554,6 +3364,225 @@ impl<'a> Expressions<'a> {
             _ => return None,
         };
         local_epochs.next().is_none().then_some(order)
+    }
+
+    fn summarize_group_inputs(
+        &self,
+        roots: &[ExprId],
+        in_generator: bool,
+        ignores_order: bool,
+    ) -> Result<GroupEvalSummary, LineageError> {
+        let mut pending: Vec<_> = roots
+            .iter()
+            .map(|&id| (id, in_generator, ignores_order))
+            .collect();
+        let mut visited = BTreeSet::new();
+        let mut summary = GroupEvalSummary::default();
+        while let Some((id, in_generator, ignores_order)) = pending.pop() {
+            if !visited.insert((id, in_generator, ignores_order)) {
+                continue;
+            }
+            let expr = self.expression(id)?;
+            if matches!(expr, ExprNode::StructField { .. }) {
+                let mut cur = id;
+                let mut path: Vec<String> = Vec::new();
+                let mut seen = BTreeSet::new();
+                let mut handled = false;
+                loop {
+                    if !seen.insert(cur) {
+                        return Err(LineageError::ExpressionCycle(cur));
+                    }
+                    if let Some(rows) = self.permutation_rows.get(&(cur, self.nonempty_group)) {
+                        let mut scope = Some(Rc::clone(rows));
+                        for member in path.iter().rev() {
+                            scope = scope.and_then(|r| r.member_scope(member));
+                        }
+                        if let Some(rows) = scope {
+                            summary.rows.push(rows);
+                            handled = true;
+                        }
+                        break;
+                    }
+                    match self.expression(cur)? {
+                        ExprNode::Alias { expr, .. }
+                        | ExprNode::Inferred { expr, .. }
+                        | ExprNode::Cast { expr, .. } => cur = *expr,
+                        ExprNode::StructField { expr, name } => {
+                            path.push(name.clone());
+                            cur = *expr;
+                        }
+                        ExprNode::Column(name) => {
+                            path.reverse();
+                            summary.column_paths.insert((name.clone(), path));
+                            handled = true;
+                            break;
+                        }
+                        ExprNode::Field(_) => {
+                            summary.uses_receiver = true;
+                            handled = true;
+                            break;
+                        }
+                        ExprNode::Sort { .. } | ExprNode::SortBy { .. } => {
+                            let mut scope = self
+                                .sort_rows
+                                .get(&(cur, self.nonempty_group))
+                                .and_then(|sort| sort.rows.clone());
+                            for member in path.iter().rev() {
+                                scope = scope.and_then(|r| r.member_scope(member));
+                            }
+                            if let Some(rows) = scope {
+                                summary.rows.push(rows);
+                                handled = true;
+                            }
+                            break;
+                        }
+                        ExprNode::Window {
+                            explode_mapping: false,
+                            ..
+                        } => {
+                            let mut scope =
+                                self.window_rows.get(&(cur, self.nonempty_group)).cloned();
+                            for member in path.iter().rev() {
+                                scope = scope.and_then(|r| r.member_scope(member));
+                            }
+                            if let Some(rows) = scope {
+                                summary.rows.push(rows);
+                                handled = true;
+                            }
+                            break;
+                        }
+                        ExprNode::Struct { .. } | ExprNode::StructEval { .. } => {
+                            let mut scope = self
+                                .struct_rows
+                                .get(&(cur, self.nonempty_group))
+                                .map(|s| Rc::clone(&s.rows));
+                            for member in path.iter().rev() {
+                                scope = scope.and_then(|r| r.member_scope(member));
+                            }
+                            if let Some(rows) = scope {
+                                summary.rows.push(rows);
+                                handled = true;
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                if handled {
+                    continue;
+                }
+            }
+            match expr {
+                ExprNode::Column(name) => {
+                    summary.column_paths.insert((name.clone(), Vec::new()));
+                }
+                ExprNode::Opaque {
+                    referenced_columns, ..
+                } => {
+                    for name in referenced_columns {
+                        summary.column_paths.insert((name.clone(), Vec::new()));
+                    }
+                }
+                ExprNode::Field(_) => summary.uses_receiver = true,
+                ExprNode::Len => summary.observes_membership |= in_generator,
+                ExprNode::Agg { name, args }
+                    if matches!(name.as_str(), "null_count" | "BooleanFunction.HasNulls")
+                        && args.len() == 1 =>
+                {
+                    if !self.get(args[0]).outer_non_null {
+                        summary.observes_membership |=
+                            self.projection_height([args[0]])?.inherits_input;
+                        pending.push((args[0], in_generator, true));
+                    }
+                }
+                ExprNode::Agg { name, args }
+                    if name == "len"
+                        && self
+                            .projection_height(args.iter().copied())?
+                            .preserves_input_height() =>
+                {
+                    summary.observes_membership |= in_generator;
+                }
+                ExprNode::Agg { name, args } if self.is_order_invariant_reduction(name, args) => {
+                    if let Some((&receiver, settings)) = args.split_first() {
+                        pending.push((receiver, in_generator, true));
+                        pending.extend(settings.iter().map(|&arg| (arg, in_generator, false)));
+                    }
+                }
+                ExprNode::Sort { expr, .. } | ExprNode::SortBy { expr, .. } if ignores_order => {
+                    pending.push((*expr, in_generator, true));
+                    pending.extend(
+                        self.sort_rows[&(id, self.nonempty_group)]
+                            .height_keys
+                            .iter()
+                            .map(|&key| (key, in_generator, false)),
+                    );
+                }
+                ExprNode::ListAgg { input, .. } => pending.push((*input, in_generator, false)),
+                ExprNode::StructEval {
+                    expr: recv,
+                    with_fields,
+                    ..
+                } => {
+                    if let Some(nested) = self.struct_evals.get(&(id, self.nonempty_group)) {
+                        let elem = nested.elementwise && !nested.has_outer_col;
+                        let eval_ignores_order = ignores_order && elem;
+                        let mode =
+                            (usize::from(in_generator) << 1) | usize::from(eval_ignores_order);
+                        let eval_summary = &nested.group_evals[mode];
+                        summary.observes_membership |= eval_summary.observes_membership;
+                        summary.rows.extend(eval_summary.rows.iter().cloned());
+                        summary
+                            .column_paths
+                            .extend(eval_summary.column_paths.iter().cloned());
+                        if *with_fields
+                            || eval_summary.uses_receiver
+                            || !self.get(*recv).outer_non_null
+                        {
+                            pending.push((*recv, in_generator, eval_ignores_order));
+                        }
+                    } else {
+                        pending.push((*recv, in_generator, false));
+                    }
+                }
+                ExprNode::Window { .. } => {}
+                _ if ignores_order && Self::is_elementwise(expr) => {
+                    let children = self.children(id)?;
+                    let mut row_operands = 0;
+                    if children.len() > 1 {
+                        for &child in &children {
+                            if !self.is_frame_constant_scalar(child)? {
+                                row_operands += 1;
+                                if row_operands == 2 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    pending.extend(
+                        children
+                            .into_iter()
+                            .map(|child| (child, in_generator, row_operands < 2)),
+                    );
+                }
+                _ => {
+                    let in_generator = in_generator
+                        || matches!(
+                            expr,
+                            ExprNode::Function {
+                                height: FunctionHeight::Generating,
+                                ..
+                            }
+                        );
+                    pending.extend(
+                        self.children(id)?
+                            .into_iter()
+                            .map(|child| (child, in_generator, false)),
+                    );
+                }
+            }
+        }
+        Ok(summary)
     }
 
     pub(super) fn group_inputs(
@@ -2627,7 +3656,38 @@ impl<'a> Expressions<'a> {
                             .map(|&key| (key, in_generator, false)),
                     );
                 }
+                ExprNode::Field(_) => {}
                 ExprNode::ListAgg { input, .. } => pending.push((*input, in_generator, false)),
+                ExprNode::StructEval {
+                    expr: recv,
+                    with_fields,
+                    ..
+                } => {
+                    if let Some(summary) = self.struct_evals.get(&(id, self.nonempty_group)) {
+                        let elem = summary.elementwise && !summary.has_outer_col;
+                        let eval_ignores_order = ignores_order && elem;
+                        let mode =
+                            (usize::from(in_generator) << 1) | usize::from(eval_ignores_order);
+                        let eval_summary = &summary.group_evals[mode];
+                        inputs.observes_membership |= eval_summary.observes_membership;
+                        inputs.rows.extend(eval_summary.rows.iter().cloned());
+                        for (col, path) in &eval_summary.column_paths {
+                            let mut scope = input_rows.column_rows.get(col).cloned();
+                            for member in path {
+                                scope = scope.and_then(|rows| rows.member_scope(member));
+                            }
+                            inputs.rows.push(scope.unwrap_or_else(|| Rc::clone(&frame)));
+                        }
+                        if *with_fields
+                            || eval_summary.uses_receiver
+                            || !self.get(*recv).outer_non_null
+                        {
+                            pending.push((*recv, in_generator, eval_ignores_order));
+                        }
+                    } else {
+                        pending.push((*recv, in_generator, false));
+                    }
+                }
                 ExprNode::Window { .. } => {}
                 _ if ignores_order && Self::is_elementwise(expr) => {
                     let children = self.children(id)?;
@@ -2696,6 +3756,16 @@ impl<'a> Expressions<'a> {
                 ExprNode::Function { name, args, .. } if name == "reverse" => {
                     pending.extend(args);
                 }
+                ExprNode::StructEval { expr: recv, .. } => {
+                    if self
+                        .struct_evals
+                        .get(&(id, self.nonempty_group))
+                        .is_some_and(|summary| summary.has_positional_operand)
+                    {
+                        return Ok(true);
+                    }
+                    pending.push(*recv);
+                }
                 _ if Self::is_elementwise(expr) => pending.extend(self.children(id)?),
                 _ => {}
             }
@@ -2710,6 +3780,15 @@ impl<'a> Expressions<'a> {
             || !self.sort_rows.is_empty()
             || !self.permutation_rows.is_empty()
             || !self.window_rows.is_empty()
+            || self.struct_scope.as_ref().is_some_and(|scope| {
+                scope.receiver_rows.as_ref().is_some_and(|rows| {
+                    !rows.column_rows.is_empty()
+                        || !rows.position_epochs.is_empty()
+                        || !rows.epochs.is_empty()
+                        || !rows.branch_order.is_empty()
+                        || !rows.cartesian_sides.is_empty()
+                })
+            })
     }
 
     fn canonical_sort_key(&mut self, id: ExprId) -> Result<Option<ExprId>, LineageError> {
@@ -3620,6 +4699,13 @@ impl<'a> Expressions<'a> {
                     Column(name) => {
                         DtypeSource::Field(self.schema.iter().find(|field| field.name == *name)?)
                     }
+                    Field(name) => {
+                        let sources = self.struct_scope.as_ref()?.field_dtypes.get(name)?;
+                        for &src in sources {
+                            pending.push((src, path.clone()));
+                        }
+                        continue;
+                    }
                     Sort { expr, .. }
                     | SortBy { expr, .. }
                     | Gather { expr, .. }
@@ -3645,6 +4731,33 @@ impl<'a> Expressions<'a> {
                     Struct { fields } if !path.is_empty() => {
                         let name = path.pop()?;
                         DtypeSource::Expr(fields.iter().find(|f| f.output_name == name)?.expr)
+                    }
+                    StructEval {
+                        expr,
+                        evaluation,
+                        with_fields,
+                    } if !path.is_empty() => {
+                        let name = path.pop()?;
+                        let target = self.unaliased_id(id).ok()?;
+                        if let Some(sources) = self
+                            .struct_evals
+                            .get(&(target, grouped))
+                            .and_then(|summary| summary.field_dtypes.as_ref())
+                            .and_then(|layout| {
+                                layout.iter().find(|(k, _)| k == name).map(|(_, srcs)| srcs)
+                            })
+                        {
+                            for &src in sources {
+                                pending.push((src, path.clone()));
+                            }
+                            continue;
+                        }
+                        if *with_fields && !evaluation.iter().any(|f| f.output_name == name) {
+                            path.push(name);
+                            DtypeSource::Expr(*expr)
+                        } else {
+                            return None;
+                        }
                     }
                     _ if path.is_empty() => {
                         resolved.push(source);
@@ -3684,6 +4797,22 @@ impl<'a> Expressions<'a> {
                         .iter()
                         .map(|f| (f.output_name.clone(), DtypeSource::Expr(f.expr)))
                         .collect(),
+                    ExprNode::StructEval { .. } => {
+                        let base_id = self.unaliased_id(id).ok()?;
+                        let eval_layout = self
+                            .struct_evals
+                            .get(&(base_id, self.nonempty_group))?
+                            .field_dtypes
+                            .as_ref()?;
+                        let mut flattened = Vec::new();
+                        for (name, srcs) in eval_layout {
+                            let [only] = srcs.as_slice() else {
+                                return None;
+                            };
+                            flattened.push((name.clone(), *only));
+                        }
+                        flattened
+                    }
                     _ => return None,
                 },
                 DtypeSource::Display(dtype) => display_struct_fields(dtype)?
@@ -5228,7 +6357,7 @@ impl<'a> Expressions<'a> {
 
         let expr = self.expression(id)?;
         Ok(match expr {
-            Column(_) | Element | Literal { .. } | Len | Opaque { .. } => vec![],
+            Column(_) | Field(_) | Element | Literal { .. } | Len | Opaque { .. } => vec![],
             ListAgg { input, function } => vec![*input, *function],
             Alias { expr, .. }
             | Inferred { expr, .. }
@@ -5240,6 +6369,11 @@ impl<'a> Expressions<'a> {
             ConcatList { args, .. } | ConcatArray { args, .. } => args.clone(),
             MinMaxBy { expr, by, .. } => vec![*expr, *by],
             Struct { fields } => fields.iter().map(|field| field.expr).collect(),
+            StructEval {
+                expr, evaluation, ..
+            } => std::iter::once(*expr)
+                .chain(evaluation.iter().map(|field| field.expr))
+                .collect(),
             BinaryExpr { left, right, .. } => vec![*left, *right],
             Ternary {
                 predicate,
@@ -6522,6 +7656,22 @@ impl<'a> Expressions<'a> {
                 }
                 value
             }
+            ExprNode::Field(name) => {
+                let scope = self
+                    .struct_scope
+                    .as_ref()
+                    .ok_or(LineageError::InvalidNode {
+                        node: self.node,
+                        reason: "field outside a struct evaluation",
+                    })?;
+                let mut value = scope.receiver.struct_field(name, &format!("field({name})"));
+                if self.scoped_rows {
+                    value.clear_multiset_facts();
+                    value.positional_shift_nulls = false;
+                    value.padding_base_non_null = false;
+                }
+                value
+            }
             ExprNode::Element => self
                 .element
                 .as_ref()
@@ -6532,18 +7682,19 @@ impl<'a> Expressions<'a> {
                 .value
                 .clone(),
             ExprNode::ListAgg { .. } => unreachable!("evaluated in its element scope"),
+            ExprNode::StructEval { .. } => unreachable!("evaluated in its struct scope"),
             ExprNode::Literal {
                 dtype,
                 value: literal,
                 non_null,
+                all_null,
                 is_series,
                 known_len,
-                ..
             } => {
                 let mut value = Provenance::default()
                     .with_list_length(is_list_dtype(dtype).then(Provenance::default));
                 value.outer_non_null = *non_null == Some(true);
-                value.outer_all_null = !is_series && *non_null == Some(false);
+                value.outer_all_null = *all_null || (!is_series && *non_null == Some(false));
                 if !is_series && *non_null == Some(true) && zero_or_one_dtype(dtype) {
                     value.zero_or_one = match literal.as_str() {
                         "0" | "0.0" | "False" => Some(false),
@@ -7988,6 +9139,14 @@ impl<'a> Expressions<'a> {
                     // element as well as any named inputs.
                     inputs = Provenance::merge([inputs, element.value.clone().into_list_value()]);
                 }
+                if let Some(struct_scope) = &self.struct_scope {
+                    // An opaque expression inside struct.eval/with_fields may reference
+                    // any field of the receiver struct via pl.field(...).
+                    inputs = Provenance::merge([
+                        inputs,
+                        struct_scope.receiver.clone().into_list_value(),
+                    ]);
+                }
                 // A batch can observe rows contributed by a source even when
                 // every column from that source has been projected away.
                 let controls = self.row_sources.all().without_covered_row_counts(&inputs);
@@ -8869,6 +10028,65 @@ fn is_exact_function_output(name: &str, options: Option<&str>, kind: ExactDtype)
                 | "ArgMax"
         )
     )
+}
+
+fn field_exact_dtypes_vec(field: &FieldSchema) -> ExactDtypes {
+    let mut exact: ExactDtypes = (0..)
+        .take_while(|&depth| field_has_exact_dtype(field, depth, ExactDtype::Ordered))
+        .map(|depth| {
+            [
+                ExactDtype::Ordered,
+                ExactDtype::Integer,
+                ExactDtype::Summable,
+                ExactDtype::ScalarOrder,
+                ExactDtype::TieSafeOrder,
+            ]
+            .into_iter()
+            .filter(|&kind| {
+                kind == ExactDtype::Ordered || field_has_exact_dtype(field, depth, kind)
+            })
+            .collect()
+        })
+        .collect();
+    if field_has_exact_dtype(field, 0, ExactDtype::Float) {
+        if exact.is_empty() {
+            exact.push(BTreeSet::new());
+        }
+        exact[0].insert(ExactDtype::Float);
+    }
+    exact
+}
+
+fn display_exact_dtypes_vec(dtype: &str) -> ExactDtypes {
+    let mut exact: ExactDtypes = (0..)
+        .take_while(|&depth| dtype_is_exact(dtype, depth, ExactDtype::Ordered))
+        .map(|depth| {
+            [
+                ExactDtype::Ordered,
+                ExactDtype::Integer,
+                ExactDtype::Summable,
+                ExactDtype::ScalarOrder,
+                ExactDtype::TieSafeOrder,
+            ]
+            .into_iter()
+            .filter(|&kind| kind == ExactDtype::Ordered || dtype_is_exact(dtype, depth, kind))
+            .collect()
+        })
+        .collect();
+    if dtype_is_exact(dtype, 0, ExactDtype::Float) {
+        if exact.is_empty() {
+            exact.push(BTreeSet::new());
+        }
+        exact[0].insert(ExactDtype::Float);
+    }
+    exact
+}
+
+fn intersect_exact_dtypes(a: ExactDtypes, b: ExactDtypes) -> ExactDtypes {
+    a.into_iter()
+        .zip(b)
+        .map(|(x, y)| x.intersection(&y).copied().collect())
+        .collect()
 }
 
 fn field_has_exact_dtype(field: &FieldSchema, depth: usize, kind: ExactDtype) -> bool {

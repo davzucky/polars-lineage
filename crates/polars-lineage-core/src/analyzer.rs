@@ -306,6 +306,13 @@ impl RowSources {
         self.ordering = Provenance::merge([std::mem::take(&mut self.ordering), sources]);
     }
 
+    fn set_ordering(&mut self, sources: Provenance) {
+        for rows in self.column_rows.values_mut() {
+            Rc::make_mut(rows).set_ordering(sources.clone());
+        }
+        self.ordering = sources;
+    }
+
     fn filter_cartesian_order(&mut self, order: &Provenance, independent: Option<NodeId>) {
         for rows in self.column_rows.values_mut() {
             Rc::make_mut(rows).filter_cartesian_order(order, independent);
@@ -439,6 +446,9 @@ impl RowSources {
         if !self.ordering.is_empty() {
             self.position_epochs
                 .insert(OrderEpoch::FramePosition(node), self.ordering.clone());
+        }
+        for rows in self.column_rows.values_mut() {
+            Rc::make_mut(rows).record_position_order(node);
         }
     }
 
@@ -922,6 +932,7 @@ impl Analyzer<'_> {
             } => {
                 vec![*input_left, *input_right]
             }
+            Gather { input, idxs, .. } => vec![*input, *idxs],
             Union { inputs, .. } | HConcat { inputs, .. } | Opaque { inputs, .. } => inputs.clone(),
             Select { input, .. }
             | HStack { input, .. }
@@ -936,6 +947,149 @@ impl Analyzer<'_> {
             | Reduce { input, .. }
             | Sink { input, .. } => vec![*input],
         })
+    }
+
+    fn evaluate_gather(
+        &self,
+        id: NodeId,
+        input: NodeId,
+        idxs: NodeId,
+        null_on_oob: bool,
+    ) -> NodeLineage {
+        let upstream = self.get(input);
+        let indices = self.get(idxs);
+        let idx_col = if indices.columns.len() == 1 {
+            indices.columns.values().next().unwrap().clone()
+        } else {
+            Provenance::merge(indices.columns.values().cloned())
+        };
+        let idx_value = idx_col.clone().into_list_value().without_row_order();
+        let idx_filter = idx_value.clone().indirect(FilterEffect, "gather indices");
+        let mut dataset_lineage = upstream.dataset_lineage.clone();
+        dataset_lineage.extend(indices.dataset_lineage.iter().cloned());
+        dataset_lineage.extend(idx_filter.dependencies());
+
+        if is_provably_empty(&indices) {
+            return NodeLineage {
+                columns: upstream
+                    .columns
+                    .keys()
+                    .map(|name| (name.clone(), Provenance::default()))
+                    .collect(),
+                dataset_lineage,
+                exact_height: Some(0),
+                ..NodeLineage::default()
+            };
+        }
+        if is_provably_empty(&upstream) || idx_col.outer_all_null {
+            let mut rows = indices.rows.frame_scope();
+            let exact_height = indices.exact_height;
+            if exact_height.is_some() {
+                rows.clear_height();
+            }
+            return NodeLineage {
+                columns: upstream
+                    .columns
+                    .keys()
+                    .map(|name| (name.clone(), Provenance::all_null()))
+                    .collect(),
+                dataset_lineage,
+                rows,
+                exact_height,
+                nonempty: indices.has_rows(),
+                ..NodeLineage::default()
+            };
+        }
+
+        let idx_frame = indices.rows.frame_scope();
+        let idx_col_scope = if indices.columns.len() == 1 {
+            let name = indices.columns.keys().next().unwrap();
+            indices.rows.column_scope(name, &idx_frame).clone()
+        } else {
+            idx_frame.clone()
+        };
+        let idx_order = Provenance::merge(
+            [
+                idx_value.clone().indirect(SortEffect, "gather order"),
+                indices.rows.ordering.clone(),
+                idx_col_scope.ordering.clone(),
+            ]
+            .into_iter()
+            .chain(idx_col.row_order.as_deref().cloned()),
+        );
+
+        let mut value = NodeLineage {
+            columns: upstream.columns.clone(),
+            dataset_lineage,
+            rows: upstream.rows.clone(),
+            exact_height: indices.exact_height,
+            nonempty: indices.has_rows(),
+            ..NodeLineage::default()
+        };
+        let upstream_height = upstream.rows.height();
+        value.rows.include_multiplicity_in_presence();
+        value.rows.include_ordering_in_membership();
+        value.rows.add_membership(upstream_height.clone());
+
+        let needs_nullability = !idx_col.outer_non_null || null_on_oob;
+        let null_control = needs_nullability.then(|| {
+            let mut parts = Vec::new();
+            if !idx_col.outer_non_null {
+                parts.push(
+                    idx_col
+                        .outer_null_sources()
+                        .without_row_order()
+                        .indirect(FilterEffect, "null gather index"),
+                );
+            }
+            if null_on_oob {
+                parts.push(
+                    Provenance::merge([idx_value.clone(), upstream_height.clone()])
+                        .indirect(FilterEffect, "gather out-of-bounds null"),
+                );
+            }
+            Rc::new(Provenance::merge(parts))
+        });
+
+        let frame = value.rows.frame_scope();
+        for (name, col) in &mut value.columns {
+            let mut next = std::mem::take(col).observe_row_order();
+            if next.has_null_padding() {
+                let padding = next.null_padding();
+                let scope = value
+                    .rows
+                    .column_rows
+                    .entry(name.clone())
+                    .or_insert_with(|| Rc::new(frame.clone()));
+                Rc::make_mut(scope).add_membership(padding);
+                next = next.expose_null_padding();
+            }
+            if !next.zero_padding().is_empty() {
+                next = next.expose_zero_padding();
+            }
+            if let Some(control) = &null_control {
+                if !next.outer_all_null {
+                    next = next.with_nullability(control);
+                }
+            }
+            *col = next;
+        }
+
+        let selection = Provenance::merge([idx_filter, indices.rows.all(), idx_col_scope.all()]);
+        value.rows.add_membership(selection);
+        value.rows.set_ordering(idx_order.clone());
+        value.rows.record_position_order(id);
+        if !idx_order.is_empty() {
+            value.rows.add_epoch(&OrderEpoch::FrameSort(id), &idx_order);
+        }
+        if value.exact_height.is_some() {
+            value.rows.clear_height();
+        } else {
+            let (idx_p, idx_m) = indices.rows.height_parts();
+            value.rows.set_height(idx_p.clone(), idx_m.clone());
+            value.rows.set_emptiness(indices.rows.emptiness());
+        }
+        value
     }
 
     fn evaluate_node(&mut self, id: NodeId) -> Result<NodeLineage, LineageError> {
@@ -2106,6 +2260,12 @@ impl Analyzer<'_> {
                 }
                 value
             }
+            Gather {
+                input,
+                idxs,
+                null_on_oob,
+                ..
+            } => self.evaluate_gather(id, *input, *idxs, *null_on_oob),
         };
 
         if !matches!(
@@ -2113,6 +2273,7 @@ impl Analyzer<'_> {
             HConcat { .. }
                 | Union { .. }
                 | Join { .. }
+                | Gather { .. }
                 | HStack { .. }
                 | Select { .. }
                 | SimpleProjection { .. }
