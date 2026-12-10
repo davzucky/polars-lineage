@@ -321,6 +321,51 @@ impl<'py> Walker<'_, 'py> {
                     _ => {}
                 }
             }
+            if let ExprNode::Function {
+                name,
+                args,
+                options,
+                ..
+            } = &mut node
+            {
+                if name == "ArrayFunction.ToStruct" && options.is_none() {
+                    if let [input_arg] = args.as_slice() {
+                        if let (Some(input_dtype), Some(out_dtype)) = (
+                            self.scoped_expression_dtype(
+                                *input_arg,
+                                env,
+                                scope,
+                                &eval_dtypes,
+                                &struct_envs,
+                            )?,
+                            self.scoped_expression_dtype(
+                                raw,
+                                env,
+                                scope,
+                                &eval_dtypes,
+                                &struct_envs,
+                            )?,
+                        ) {
+                            let input_width = parse_array_width(&string(&input_dtype)?);
+                            let struct_dtype =
+                                out_dtype.py().import("polars")?.getattr("Struct")?;
+                            if let Some(width) = input_width {
+                                if out_dtype.is_instance(&struct_dtype)? {
+                                    let fields: Vec<Object<'_>> = attr(&out_dtype, "fields")?;
+                                    let names: Vec<String> = fields
+                                        .iter()
+                                        .map(|field| attr(field, "name"))
+                                        .collect::<PyResult<_>>()?;
+                                    let unique = names.iter().collect::<BTreeSet<_>>().len();
+                                    if names.len() == width && unique == names.len() {
+                                        *options = serde_json::to_string(&names).ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let ExprNode::Cast {
                 source_dtype,
                 expr,
@@ -534,6 +579,33 @@ impl<'py> Walker<'_, 'py> {
         };
         self.serialized_struct_evals = Some(extracted);
         Ok(())
+    }
+
+    fn eval_display_safety_for(&mut self, output_name: &str) -> PyResult<EvalDisplaySafety> {
+        if self.serialized_eval_safety.is_none() {
+            let current: usize = self.nt.call_method0("get_node")?.extract()?;
+            let py = self.nt.py();
+            let writer = Py::new(
+                py,
+                PlanWriter::for_plan_shape(super::preflight::DSL_BYTE_BUDGET),
+            )?;
+            let serialized = self.serialize_preflighted_plan_json(
+                writer.bind(py),
+                super::preflight::DSL_BYTE_BUDGET,
+            );
+            self.nt.call_method1("set_node", (current,))?;
+            let safety = if serialized? {
+                match writer.borrow(py).buffered_json() {
+                    Some(plan) => collect_serialized_eval_safety(&plan, py)?,
+                    None => SerializedEvalSafety::unverified(),
+                }
+            } else {
+                SerializedEvalSafety::unverified()
+            };
+            self.serialized_eval_safety = Some(safety);
+        }
+        let safety = self.serialized_eval_safety.as_ref().unwrap();
+        Ok(safety.for_output(output_name))
     }
 
     // Polars 2.1 omits the expression snippet from `get_dtype` errors on `field`.
@@ -1549,8 +1621,46 @@ impl<'py> Walker<'_, 'py> {
                         continue;
                     }
                 }
+                let is_eval_marker = matches!(
+                    marker,
+                    Some(
+                        ".list.eval("
+                            | ".list.agg("
+                            | ".array.eval("
+                            | ".arr.eval("
+                            | ".array.agg("
+                            | ".arr.agg("
+                    )
+                );
+                let eval_safety =
+                    if !is_eval_marker || display_has_no_unverified_strings(&display, scope) {
+                        EvalDisplaySafety::Safe
+                    } else {
+                        self.eval_display_safety_for(output_name)?
+                    };
+                if is_eval_marker && eval_safety == EvalDisplaySafety::UnsafeQuote {
+                    let description = match marker {
+                        Some(".list.eval(" | ".list.agg(") => "opaque_udf:list.eval",
+                        _ => "opaque_udf:arr.eval",
+                    };
+                    self.exprs.insert(
+                        id,
+                        ExprNode::Opaque {
+                            description: description.into(),
+                            referenced_columns: scope
+                                .iter()
+                                .map(|field| field.name.clone())
+                                .collect(),
+                        },
+                    );
+                    continue;
+                }
                 let mut nodes = Vec::new();
-                let exact = recover_fixed_list_eval(&display, scope, &mut nodes);
+                let exact = if is_eval_marker && eval_safety == EvalDisplaySafety::Safe {
+                    recover_list_eval_exact(&display, scope, &mut nodes)
+                } else {
+                    None
+                };
                 if let Some(root) = exact.or_else(|| {
                     nodes.clear();
                     recover_builtin(&display, scope, &mut nodes, 0, false)
@@ -2197,6 +2307,14 @@ fn function_options(name: &str, data: &Object<'_>, expr: &Object<'_>) -> PyResul
             .into(),
         ));
     }
+    if matches!(name, "ListFunction.ToStruct" | "ArrayFunction.ToStruct") {
+        if tuple.len() == 2 {
+            if let Ok(fields) = tuple.get_item(1)?.extract::<Vec<String>>() {
+                return Ok(serde_json::to_string(&fields).ok());
+            }
+        }
+        return Ok(None);
+    }
     if name == "ListFunction.SetOperation" && tuple.len() == 2 {
         // The analyzer uses the operation to determine which operand supplies order.
         return Ok(tuple.get_item(1)?.extract().ok());
@@ -2327,7 +2445,7 @@ pub(super) fn visit_children(expr: &mut ExprNode, mut visit: impl FnMut(&mut Exp
                 .iter_mut()
                 .for_each(|field| visit(&mut field.expr));
         }
-        ListAgg { input, function } => {
+        ListAgg { input, function } | ListEval { input, function } => {
             visit(input);
             visit(function);
         }
@@ -2451,6 +2569,569 @@ fn struct_field_map<'py>(dtype: &Object<'py>) -> PyResult<Option<BTreeMap<String
     Ok(Some(map))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EvalDisplaySafety {
+    Safe,
+    Unverified,
+    UnsafeQuote,
+}
+
+impl EvalDisplaySafety {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::UnsafeQuote, _) | (_, Self::UnsafeQuote) => Self::UnsafeQuote,
+            (Self::Unverified, _) | (_, Self::Unverified) => Self::Unverified,
+            (Self::Safe, Self::Safe) => Self::Safe,
+        }
+    }
+}
+
+pub(super) struct SerializedEvalSafety {
+    plan_wide: EvalDisplaySafety,
+    by_output: BTreeMap<String, EvalDisplaySafety>,
+    unnamed: EvalDisplaySafety,
+}
+
+impl SerializedEvalSafety {
+    fn unverified() -> Self {
+        Self {
+            plan_wide: EvalDisplaySafety::Unverified,
+            by_output: BTreeMap::new(),
+            unnamed: EvalDisplaySafety::Unverified,
+        }
+    }
+
+    fn for_output(&self, output_name: &str) -> EvalDisplaySafety {
+        if !output_name.is_empty() {
+            if let Some(&safety) = self.by_output.get(output_name) {
+                return safety;
+            }
+            if self.unnamed == EvalDisplaySafety::Safe && !self.by_output.is_empty() {
+                return self.plan_wide;
+            }
+        }
+        self.plan_wide
+    }
+}
+
+fn is_unsafe_display_string(s: &str) -> bool {
+    s.contains('"') || s.contains('\n') || s.contains('\r') || s.ends_with('\\')
+}
+
+fn is_unsafe_field_by_name(s: &str) -> bool {
+    s.contains(['(', ')', '"', '\n', '\r']) || s.ends_with('\\')
+}
+
+fn json_dtype_is_display_safe(root: &Value) -> bool {
+    let mut pending = vec![root];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(map) => {
+                if let Some(name) = map.get("name").and_then(Value::as_str) {
+                    if is_unsafe_display_string(name) {
+                        return false;
+                    }
+                }
+                for child in map.values() {
+                    if child.is_object() || child.is_array() {
+                        pending.push(child);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    if item.is_object() || item.is_array() {
+                        pending.push(item);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn is_verbatim_cast_plus_string(eval: &Value) -> Option<&str> {
+    let bin = eval.get("BinaryExpr")?.as_object()?;
+    if bin.get("op").and_then(Value::as_str) != Some("Plus") {
+        return None;
+    }
+    let cast = bin.get("left")?.get("Cast")?.as_object()?;
+    if cast.get("expr").and_then(Value::as_str) != Some("Element") {
+        return None;
+    }
+    let is_string_dtype = match cast.get("dtype") {
+        Some(Value::String(s)) => s == "String",
+        Some(Value::Object(obj)) => obj.get("Literal").and_then(Value::as_str) == Some("String"),
+        _ => false,
+    };
+    if !is_string_dtype {
+        return None;
+    }
+    if cast.get("options").and_then(Value::as_str) != Some("Strict") {
+        return None;
+    }
+    let lit = bin.get("right")?.get("Literal")?.as_object()?;
+    if let Some(s) = lit
+        .get("Scalar")
+        .and_then(|v| v.get("String"))
+        .and_then(Value::as_str)
+    {
+        return Some(s);
+    }
+    if let Some(s) = lit.get("String").and_then(Value::as_str) {
+        return Some(s);
+    }
+    None
+}
+
+fn ipc_series_display_safety(arr: &[Value], py: Python<'_>) -> PyResult<EvalDisplaySafety> {
+    if arr.len() > super::preflight::DSL_BYTE_BUDGET {
+        return Ok(EvalDisplaySafety::Unverified);
+    }
+    let mut bytes = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(byte) = item.as_u64().and_then(|n| u8::try_from(n).ok()) else {
+            return Ok(EvalDisplaySafety::Unverified);
+        };
+        bytes.push(byte);
+    }
+    let py_bytes = pyo3::types::PyBytes::new(py, &bytes);
+    let verdict: String = py
+        .import("polars_lineage._plan_shape")?
+        .call_method1("_ipc_series_display_safety", (py_bytes,))?
+        .extract()?;
+    Ok(match verdict.as_str() {
+        "safe" => EvalDisplaySafety::Safe,
+        "unsafe_quote" => EvalDisplaySafety::UnsafeQuote,
+        _ => EvalDisplaySafety::Unverified,
+    })
+}
+
+fn json_literal_display_safety(lit: &Value, py: Python<'_>) -> PyResult<EvalDisplaySafety> {
+    let Some(obj) = lit.as_object() else {
+        return Ok(EvalDisplaySafety::Safe);
+    };
+    let inner = obj
+        .get("Scalar")
+        .or_else(|| obj.get("Dyn"))
+        .and_then(Value::as_object)
+        .unwrap_or(obj);
+    let mut verdict = EvalDisplaySafety::Safe;
+    for (key, value) in inner {
+        let step = match key.as_str() {
+            "String" | "Str" => match value.as_str() {
+                Some(s) if is_unsafe_display_string(s) => EvalDisplaySafety::UnsafeQuote,
+                Some(_) => EvalDisplaySafety::Safe,
+                None => EvalDisplaySafety::Unverified,
+            },
+            "Binary" => {
+                let Some(arr) = value.as_array() else {
+                    return Ok(EvalDisplaySafety::Unverified);
+                };
+                let mut last_byte = None;
+                for item in arr {
+                    let Some(byte) = item.as_u64().and_then(|n| u8::try_from(n).ok()) else {
+                        return Ok(EvalDisplaySafety::Unverified);
+                    };
+                    if matches!(byte, b'"' | b'\n' | b'\r') {
+                        return Ok(EvalDisplaySafety::UnsafeQuote);
+                    }
+                    last_byte = Some(byte);
+                }
+                if last_byte == Some(b'\\') {
+                    EvalDisplaySafety::UnsafeQuote
+                } else {
+                    EvalDisplaySafety::Safe
+                }
+            }
+            "Struct" => {
+                // Polars serializes Struct scalars as `[[field_name, field_scalar], ...]`.
+                let Some(entries) = value.as_array() else {
+                    return Ok(EvalDisplaySafety::Unverified);
+                };
+                let mut struct_verdict = EvalDisplaySafety::Safe;
+                for entry in entries {
+                    let Some(pair) = entry.as_array() else {
+                        struct_verdict = struct_verdict.merge(EvalDisplaySafety::Unverified);
+                        continue;
+                    };
+                    let [Value::String(name), field_val] = pair.as_slice() else {
+                        struct_verdict = struct_verdict.merge(EvalDisplaySafety::Unverified);
+                        continue;
+                    };
+                    if is_unsafe_display_string(name) {
+                        return Ok(EvalDisplaySafety::UnsafeQuote);
+                    }
+                    struct_verdict =
+                        struct_verdict.merge(json_literal_display_safety(field_val, py)?);
+                    if struct_verdict == EvalDisplaySafety::UnsafeQuote {
+                        return Ok(EvalDisplaySafety::UnsafeQuote);
+                    }
+                }
+                struct_verdict
+            }
+            "List" | "Array" | "Series" => {
+                let Some(arr) = value.as_array() else {
+                    return Ok(EvalDisplaySafety::Unverified);
+                };
+                ipc_series_display_safety(arr, py)?
+            }
+            _ => EvalDisplaySafety::Safe,
+        };
+        verdict = verdict.merge(step);
+        if verdict == EvalDisplaySafety::UnsafeQuote {
+            return Ok(EvalDisplaySafety::UnsafeQuote);
+        }
+    }
+    Ok(verdict)
+}
+
+fn json_eval_subtree_safety(
+    root: &Value,
+    py: Python<'_>,
+    allow_verbatim_str_plus: bool,
+) -> PyResult<EvalDisplaySafety> {
+    let mut verdict = EvalDisplaySafety::Safe;
+    let mut pending = vec![(root, allow_verbatim_str_plus)];
+    while let Some((value, allow_verbatim)) = pending.pop() {
+        if allow_verbatim {
+            if let Some(s) = is_verbatim_cast_plus_string(value) {
+                if s.contains("\")") {
+                    return Ok(EvalDisplaySafety::UnsafeQuote);
+                }
+                continue;
+            }
+        }
+        match value {
+            Value::Object(map) => {
+                if let Some(eval_obj) = map.get("Eval").and_then(Value::as_object) {
+                    if let Some(expr) = eval_obj.get("expr") {
+                        pending.push((expr, false));
+                    }
+                    if let Some(evaluation) = eval_obj.get("evaluation") {
+                        pending.push((evaluation, true));
+                    }
+                    continue;
+                }
+                if let Some(alias) = map.get("Alias").and_then(Value::as_array) {
+                    if let [inner, Value::String(name)] = alias.as_slice() {
+                        if is_unsafe_display_string(name) {
+                            return Ok(EvalDisplaySafety::UnsafeQuote);
+                        }
+                        pending.push((inner, false));
+                        continue;
+                    }
+                }
+                if let Some(field) = map.get("Field") {
+                    match field {
+                        Value::String(name) if is_unsafe_display_string(name) => {
+                            return Ok(EvalDisplaySafety::UnsafeQuote);
+                        }
+                        Value::Array(names) => {
+                            for item in names {
+                                if item.as_str().is_some_and(is_unsafe_display_string) {
+                                    return Ok(EvalDisplaySafety::UnsafeQuote);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                if let Some(name) = map.get("FieldByName").and_then(Value::as_str) {
+                    if is_unsafe_field_by_name(name) {
+                        return Ok(EvalDisplaySafety::UnsafeQuote);
+                    }
+                    continue;
+                }
+                if let Some(names) = map
+                    .get("ByName")
+                    .and_then(|v| v.get("names"))
+                    .and_then(Value::as_array)
+                {
+                    for item in names {
+                        if item.as_str().is_some_and(is_unsafe_display_string) {
+                            return Ok(EvalDisplaySafety::UnsafeQuote);
+                        }
+                    }
+                }
+                if let Some(lit) = map.get("Literal") {
+                    verdict = verdict.merge(json_literal_display_safety(lit, py)?);
+                    if verdict == EvalDisplaySafety::UnsafeQuote {
+                        return Ok(EvalDisplaySafety::UnsafeQuote);
+                    }
+                    continue;
+                }
+                if map.contains_key("Column") {
+                    continue;
+                }
+                for (key, child) in map {
+                    // `DataTypeExpr` fields (e.g. `Cast.dtype`) also use a `"Literal"` wrapper
+                    // such as `{"Literal": {"List": "Int64"}}`; validate any embedded struct
+                    // field names without mistaking them for `Expr::Literal` payloads.
+                    if matches!(key.as_str(), "dtype" | "return_dtype") {
+                        if !json_dtype_is_display_safe(child) {
+                            return Ok(EvalDisplaySafety::UnsafeQuote);
+                        }
+                        continue;
+                    }
+                    if child.is_object() || child.is_array() {
+                        pending.push((child, false));
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    if item.is_object() || item.is_array() {
+                        pending.push((item, false));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(verdict)
+}
+
+fn json_expr_eval_safety(expr: &Value, py: Python<'_>) -> PyResult<EvalDisplaySafety> {
+    let mut verdict = EvalDisplaySafety::Safe;
+    let mut pending = vec![expr];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(obj) => {
+                if let Some(eval_obj) = obj.get("Eval").and_then(Value::as_object) {
+                    if let Some(recv) = eval_obj.get("expr") {
+                        verdict = verdict.merge(json_eval_subtree_safety(recv, py, false)?);
+                    }
+                    if let Some(evaluation) = eval_obj.get("evaluation") {
+                        verdict = verdict.merge(json_eval_subtree_safety(evaluation, py, true)?);
+                    }
+                    if verdict == EvalDisplaySafety::UnsafeQuote {
+                        return Ok(EvalDisplaySafety::UnsafeQuote);
+                    }
+                    continue;
+                }
+                if let Some(list_agg) = obj.get("ListAgg") {
+                    verdict = verdict.merge(json_eval_subtree_safety(list_agg, py, false)?);
+                    if verdict == EvalDisplaySafety::UnsafeQuote {
+                        return Ok(EvalDisplaySafety::UnsafeQuote);
+                    }
+                    continue;
+                }
+                for child in obj.values() {
+                    if child.is_object() || child.is_array() {
+                        pending.push(child);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    if item.is_object() || item.is_array() {
+                        pending.push(item);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(verdict)
+}
+
+fn json_expr_output_name(mut value: &Value) -> Option<&str> {
+    for _ in 0..64 {
+        let obj = value.as_object()?;
+        if let Some(name) = obj
+            .get("Alias")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.get(1))
+            .and_then(Value::as_str)
+        {
+            return Some(name);
+        }
+        if let Some(name) = obj.get("Column").and_then(Value::as_str) {
+            return Some(name);
+        }
+        if let Some(inner) = obj
+            .get("Eval")
+            .and_then(|v| v.get("expr"))
+            .or_else(|| obj.get("Cast").and_then(|v| v.get("expr")))
+            .or_else(|| obj.get("Filter").and_then(|v| v.get("input")))
+            .or_else(|| obj.get("Sort").and_then(|v| v.get("expr")))
+            .or_else(|| obj.get("SortBy").and_then(|v| v.get("expr")))
+            .or_else(|| obj.get("Slice").and_then(|v| v.get("input")))
+            .or_else(|| obj.get("BinaryExpr").and_then(|v| v.get("left")))
+            .or_else(|| obj.get("Ternary").and_then(|v| v.get("truthy")))
+            .or_else(|| obj.get("StructEval").and_then(|v| v.get("expr")))
+            .or_else(|| {
+                obj.get("Function")
+                    .and_then(|v| v.get("input"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+            })
+            .or_else(|| {
+                obj.get("Agg")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.values().next())
+            })
+        {
+            value = inner;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn collect_serialized_eval_safety(plan: &Value, py: Python<'_>) -> PyResult<SerializedEvalSafety> {
+    let mut plan_wide = EvalDisplaySafety::Safe;
+    let mut by_output: BTreeMap<String, EvalDisplaySafety> = BTreeMap::new();
+    let mut unnamed = EvalDisplaySafety::Safe;
+    let mut pending = vec![plan];
+    while let Some(value) = pending.pop() {
+        let Some(obj) = value.as_object() else {
+            if let Some(items) = value.as_array() {
+                for item in items {
+                    if item.is_object() || item.is_array() {
+                        pending.push(item);
+                    }
+                }
+            }
+            continue;
+        };
+        let mut handled_expr_list = false;
+        for (op_key, op_val) in obj {
+            let Some(op_obj) = op_val.as_object() else {
+                continue;
+            };
+            let expr_keys: &[&str] = match op_key.as_str() {
+                "Select" => &["expr"],
+                "HStack" => &["exprs"],
+                "GroupBy" => &["aggs", "keys"],
+                _ => &[],
+            };
+            if !expr_keys.is_empty() {
+                handled_expr_list = true;
+                for (child_key, child_val) in op_obj {
+                    if expr_keys.contains(&child_key.as_str()) {
+                        if let Some(exprs) = child_val.as_array() {
+                            for expr in exprs {
+                                let safety = json_expr_eval_safety(expr, py)?;
+                                plan_wide = plan_wide.merge(safety);
+                                if let Some(name) = json_expr_output_name(expr) {
+                                    let entry = by_output
+                                        .entry(name.to_owned())
+                                        .or_insert(EvalDisplaySafety::Safe);
+                                    *entry = entry.merge(safety);
+                                } else {
+                                    unnamed = unnamed.merge(safety);
+                                }
+                            }
+                        }
+                    } else if child_val.is_object() || child_val.is_array() {
+                        pending.push(child_val);
+                    }
+                }
+            }
+        }
+        if handled_expr_list {
+            continue;
+        }
+        if let Some(eval_obj) = obj.get("Eval").and_then(Value::as_object) {
+            let mut safety = EvalDisplaySafety::Safe;
+            if let Some(expr) = eval_obj.get("expr") {
+                safety = safety.merge(json_eval_subtree_safety(expr, py, false)?);
+            }
+            if let Some(evaluation) = eval_obj.get("evaluation") {
+                safety = safety.merge(json_eval_subtree_safety(evaluation, py, true)?);
+            }
+            plan_wide = plan_wide.merge(safety);
+            unnamed = unnamed.merge(safety);
+            continue;
+        }
+        if let Some(list_agg) = obj.get("ListAgg") {
+            let safety = json_eval_subtree_safety(list_agg, py, false)?;
+            plan_wide = plan_wide.merge(safety);
+            unnamed = unnamed.merge(safety);
+            continue;
+        }
+        for child in obj.values() {
+            if child.is_object() || child.is_array() {
+                pending.push(child);
+            }
+        }
+    }
+    Ok(SerializedEvalSafety {
+        plan_wide,
+        by_output,
+        unnamed,
+    })
+}
+
+fn display_has_no_unverified_strings(display: &str, scope: &[FieldSchema]) -> bool {
+    if display.contains("\\\"") || display.contains(['\n', '\r']) {
+        return false;
+    }
+    let known_cols: BTreeSet<&str> = scope.iter().map(|field| field.name.as_str()).collect();
+    let mut known_fields = BTreeSet::new();
+    let mut stack: Vec<&FieldSchema> = scope.iter().collect();
+    while let Some(field) = stack.pop() {
+        if field.children.is_empty() {
+            let mut nested = Vec::new();
+            collect_dtype_struct_field_names(&field.dtype, &mut nested);
+            for name in nested {
+                if !is_unsafe_field_by_name(&name) {
+                    known_fields.insert(name);
+                }
+            }
+        }
+        for child in &field.children {
+            if !is_unsafe_field_by_name(&child.name) {
+                known_fields.insert(child.name.clone());
+            }
+            stack.push(child);
+        }
+    }
+
+    let mut rest = display;
+    while let Some(pos) = rest.find('"') {
+        let before = &rest[..pos];
+        let is_col = before.ends_with("col(");
+        let is_field = before.ends_with("field(");
+        if !is_col && !is_field {
+            return false;
+        }
+        let Some((name, len)) = quoted(&rest[pos..]) else {
+            return false;
+        };
+        let after = &rest[pos + len..];
+        if !after.starts_with(')') {
+            return false;
+        }
+        if is_col && !known_cols.contains(name.as_str()) {
+            return false;
+        }
+        if is_field && !known_fields.contains(name.as_str()) {
+            return false;
+        }
+        rest = &after[1..];
+    }
+
+    let mut fbn = display;
+    while let Some(pos) = fbn.find("field_by_name(") {
+        let after = &fbn[pos + "field_by_name(".len()..];
+        let Some(end) = after.find(")()") else {
+            return false;
+        };
+        let raw_name = &after[..end];
+        if is_unsafe_field_by_name(raw_name) || !known_fields.contains(raw_name) {
+            return false;
+        }
+        fbn = &after[end + 3..];
+    }
+    true
+}
+
 fn collect_json_struct_evals(plan: &Value) -> Vec<Value> {
     let mut found = Vec::new();
     let mut pending = vec![plan];
@@ -2547,9 +3228,140 @@ fn json_function_leaf(value: &Value) -> Option<String> {
     None
 }
 
+fn collect_dtype_struct_field_names(dtype: &str, out: &mut Vec<String>) {
+    if let Some(inner) = strip_container_dtype(dtype) {
+        collect_dtype_struct_field_names(&inner, out);
+        return;
+    }
+    if let Some(fields) = parse_display_struct_fields(dtype) {
+        for (name, child_dtype) in fields {
+            out.push(name);
+            collect_dtype_struct_field_names(child_dtype, out);
+        }
+    }
+}
+
+fn strip_container_dtype(dtype: &str) -> Option<String> {
+    if let Some(inner) = dtype.strip_prefix("List(") {
+        return inner.strip_suffix(')').map(str::to_owned);
+    }
+    let inner = dtype.strip_prefix("Array(")?.strip_suffix(')')?;
+    if let Some((elem, shape)) = inner.rsplit_once(", shape=(") {
+        let dims: Vec<&str> = shape
+            .strip_suffix(')')?
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect();
+        return match dims.as_slice() {
+            [_] => Some(elem.to_owned()),
+            [_, d1] => Some(format!("Array({elem}, {d1})")),
+            [_, rest @ ..] if !rest.is_empty() => {
+                Some(format!("Array({elem}, shape=({}))", rest.join(", ")))
+            }
+            _ => None,
+        };
+    }
+    inner.rsplit_once(", ").map(|(t, _)| t.to_owned())
+}
+
+fn parse_display_struct_fields(dtype: &str) -> Option<Vec<(String, &str)>> {
+    let fields = dtype.strip_prefix("Struct({")?.strip_suffix("})")?;
+    if fields.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let mut nesting = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut parts = fields.split(move |ch| {
+        if let Some(delimiter) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == delimiter {
+                quote = None;
+            }
+        } else {
+            match ch {
+                '\'' | '"' => quote = Some(ch),
+                '(' | '[' | '{' => nesting += 1,
+                ')' | ']' | '}' => nesting = nesting.saturating_sub(1),
+                ',' | ':' if nesting == 0 => return true,
+                _ => {}
+            }
+        }
+        false
+    });
+    let mut out = Vec::new();
+    while let Some(raw_name) = parts.next() {
+        let name_tok = raw_name.trim();
+        let child_dtype = parts.next()?.trim();
+        let decoded = decode_dtype_field_name(name_tok)?;
+        out.push((decoded, child_dtype));
+    }
+    Some(out)
+}
+
+fn decode_dtype_field_name(quoted_name: &str) -> Option<String> {
+    let quote = quoted_name.chars().next()?;
+    if !matches!(quote, '\'' | '"') {
+        return None;
+    }
+    let mut chars = quoted_name
+        .strip_prefix(quote)?
+        .strip_suffix(quote)?
+        .chars();
+    let mut result = String::new();
+    while let Some(ch) = chars.next() {
+        result.push(if ch != '\\' {
+            ch
+        } else {
+            match chars.next()? {
+                esc @ ('\\' | '\'' | '"') => esc,
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                '0' => '\0',
+                esc @ ('x' | 'u' | 'U') => {
+                    let hex = if esc == 'u' && chars.as_str().starts_with('{') {
+                        chars.next();
+                        let (digits, rest) = chars.as_str().split_once('}')?;
+                        chars = rest.chars();
+                        digits
+                    } else {
+                        let len = match esc {
+                            'x' => 2,
+                            'u' => 4,
+                            _ => 8,
+                        };
+                        let digits = chars.as_str().get(..len)?;
+                        chars = chars.as_str()[len..].chars();
+                        digits
+                    };
+                    char::from_u32(u32::from_str_radix(hex, 16).ok()?)?
+                }
+                _ => return None,
+            }
+        });
+    }
+    Some(result)
+}
+
 fn collect_struct_field_tokens(field: &FieldSchema, tokens: &mut BTreeSet<(String, String)>) {
     let mut stack = vec![field];
     while let Some(current) = stack.pop() {
+        if current.children.is_empty() {
+            let mut nested = Vec::new();
+            collect_dtype_struct_field_names(&current.dtype, &mut nested);
+            for name in nested {
+                if !name.contains("\")") && !name.contains(['\n', '\r']) {
+                    if let Some(token) = escaped_token("field", &name) {
+                        tokens.insert(token);
+                    }
+                }
+            }
+        }
         for child in &current.children {
             if !child.name.contains("\")") && !child.name.contains(['\n', '\r']) {
                 if let Some(token) = escaped_token("field", &child.name) {
@@ -2563,16 +3375,42 @@ fn collect_struct_field_tokens(field: &FieldSchema, tokens: &mut BTreeSet<(Strin
 
 fn has_ambiguous_struct_field(scope: &[FieldSchema], plan: &str) -> bool {
     let mut stack: Vec<&FieldSchema> = scope.iter().collect();
+    let mut names = Vec::new();
     while let Some(field) = stack.pop() {
+        if field.children.is_empty() {
+            collect_dtype_struct_field_names(&field.dtype, &mut names);
+        }
         for child in &field.children {
-            if (child.name.contains("\")") || child.name.contains(['\n', '\r']))
-                && (plan.contains(&format!("field(\"{}\")", child.name))
-                    || plan.contains(&format!("field_by_name({})", child.name)))
-            {
-                return true;
-            }
+            names.push(child.name.clone());
             stack.push(child);
         }
+    }
+    for name in names {
+        if (name.contains("\")") || name.contains(['\n', '\r']))
+            && (plan.contains(&format!("field(\"{name}\")"))
+                || plan.contains(&format!("field_by_name({name})")))
+        {
+            return true;
+        }
+        if name.contains(['(', ')', '"', '\n', '\r'])
+            && plan.contains(&format!("field_by_name({name})"))
+        {
+            return true;
+        }
+    }
+    // Also reject dynamically created struct field names containing quotes,
+    // parens, newlines, or trailing backslashes inside `field_by_name(...)()`.
+    let mut rest = plan;
+    while let Some(pos) = rest.find("field_by_name(") {
+        let after = &rest[pos + "field_by_name(".len()..];
+        let Some(end) = after.find(")()") else {
+            return true;
+        };
+        let raw_name = &after[..end];
+        if raw_name.contains(['(', ')', '"', '\n', '\r']) || raw_name.ends_with('\\') {
+            return true;
+        }
+        rest = &after[end + 3..];
     }
     false
 }
@@ -2918,564 +3756,1661 @@ fn displayed_column(display: &str) -> Option<String> {
     (display.get(4 + end..) == Some(")")).then_some(name)
 }
 
-// The visitor stops at Eval on both supported Polars versions. Only promote
-// complete fixed-collection displays whose receiver and body we can reconstruct.
-fn recover_fixed_list_eval(
+// The visitor stops at Eval on both supported Polars versions. Reconstruct
+// complete list/array eval and agg expressions into typed IR nodes when every
+// receiver and body sub-expression parses unambiguously without opaque fallback.
+fn recover_list_eval_exact(
     display: &str,
     scope: &[FieldSchema],
     nodes: &mut Vec<ExprNode>,
 ) -> Option<ExprId> {
-    let (receiver, body, agg) = display
-        .rsplit_once(".list.agg(")
-        .map(|(r, b)| (r, b, true))
-        .or_else(|| {
-            display
-                .rsplit_once(".list.eval(")
-                .map(|(r, b)| (r, b, false))
-        })?;
-    let body = body.strip_suffix(')')?;
-    let (input, dtype) = recover_collection(receiver, scope, nodes, 0)?;
-    let projected = matches!(nodes[input], ExprNode::Column(_));
-    if projected && body == "element().reverse()" && !agg {
-        // The ordinary reverse recovery also models ordering of variable-width lists.
-        return None;
-    }
-    let element_type = dtype.strip_prefix("List(")?.strip_suffix(')')?;
-    if !agg && matches!(body, "element().unique_stable()" | "element().unique()") {
-        nodes.push(ExprNode::Function {
-            name: if body.contains("stable") {
-                "ListFunction.Unique(stable)"
-            } else {
-                "ListFunction.Unique"
-            }
-            .into(),
-            args: vec![input],
-            options: None,
-            height: FunctionHeight::Elementwise,
-        });
-        return Some(nodes.len() - 1);
-    }
-    let element = nodes.len();
-    nodes.push(ExprNode::Element);
-    let get_index = body
-        .strip_prefix("element().get(")
-        .and_then(|s| s.strip_suffix(')'))
-        .and_then(|s| s.parse::<i64>().ok());
-    let function = match body {
-        _ if body.starts_with("element().strict_cast(String) + ") => {
-            let text = body.strip_prefix("element().strict_cast(String) + ")?;
-            // Polars displays physical newlines inside literals. Require exactly one string argument.
-            let literal = serde_json::from_str::<String>(&text.replace('\n', "\\n"))
-                .ok()
-                .or_else(|| {
-                    // describe_plan also prints verbatim quotes inside multiline literals.
-                    let raw = text.strip_prefix('"')?.strip_suffix('"')?;
-                    raw.char_indices()
-                        .all(|(i, c)| {
-                            c != '"' || raw[i + 1..].trim_start_matches('"').starts_with('\n')
-                        })
-                        .then(|| raw.to_owned())
-                })?;
-            let cast = nodes.len();
-            nodes.push(ExprNode::Cast {
-                expr: element,
-                source_dtype: Some(element_type.into()),
-                dtype: "String".into(),
-                options: Some(0),
-            });
-            nodes.push(ExprNode::Literal {
-                value: literal,
-                dtype: "String".into(),
-                is_series: false,
-                non_null: Some(true),
-                known_len: None,
-                all_null: false,
-            });
-            nodes.push(ExprNode::BinaryExpr {
-                left: cast,
-                right: cast + 1,
-                op: "Plus".into(),
-            });
-            nodes.len() - 1
-        }
-        _ if get_index.is_some() => {
-            let idx = nodes.len();
-            nodes.push(ExprNode::Literal {
-                value: get_index?.to_string(),
-                dtype: "Int64".into(),
-                non_null: Some(true),
-                known_len: None,
-                is_series: false,
-                all_null: false,
-            });
-            nodes.push(ExprNode::Gather {
-                expr: element,
-                idx,
-                scalar: true,
-            });
-            nodes.len() - 1
-        }
-        _ if !agg && is_display_scalar(body) => {
-            let literal = recover_builtin(body, scope, nodes, 0, false)?;
-            nodes.push(ExprNode::Function {
-                name: "ListEvalBroadcast".into(),
-                args: vec![element, literal],
-                height: FunctionHeight::Elementwise,
-                options: None,
-            });
-            nodes.len() - 1
-        }
-        "element().is_null()" | "element().list.length()" => {
-            nodes.push(ExprNode::Function {
-                name: if body.ends_with("is_null()") {
-                    "BooleanFunction.IsNull"
-                } else {
-                    "ListFunction.Length"
-                }
-                .into(),
-                args: vec![element],
-                height: FunctionHeight::Elementwise,
-                options: None,
-            });
-            nodes.len() - 1
-        }
-        _ if body.starts_with("element().fill_null([") => {
-            let literal = body
-                .strip_prefix("element().fill_null([")?
-                .strip_suffix("])")?;
-            if !is_display_scalar(literal) {
-                return None;
-            }
-            let literal = recover_builtin(literal, scope, nodes, 0, false)?;
-            nodes.push(ExprNode::Function {
-                name: "fill_null".into(),
-                args: vec![element, literal],
-                height: FunctionHeight::Elementwise,
-                options: None,
-            });
-            nodes.len() - 1
-        }
-        _ if body.starts_with("element().alias(") => {
-            let rest = body.strip_prefix("element().alias(")?;
-            let (first, end) = quoted(rest)?;
-            let arg = rest[end..]
-                .strip_prefix(").as_struct([")?
-                .strip_suffix("])")?;
-            let (literal, alias) = arg.split_once(".alias(")?;
-            let (second, end) = quoted(alias)?;
-            if &alias[end..] != ")" || !is_display_scalar(literal) || first == second {
-                return None;
-            }
-            let literal = recover_builtin(literal, scope, nodes, 0, false)?;
-            nodes.push(ExprNode::Struct {
-                fields: vec![
-                    NamedExpr {
-                        output_name: first,
-                        expr: element,
-                    },
-                    NamedExpr {
-                        output_name: second,
-                        expr: literal,
-                    },
-                ],
-            });
-            nodes.len() - 1
-        }
-        "len()" | "element().len()" if !agg => {
-            nodes.push(ExprNode::Len);
-            nodes.len() - 1
-        }
-        "element()" => element,
-        "element().reverse()" => {
-            nodes.push(ExprNode::Function {
-                name: "reverse".into(),
-                args: vec![element],
-                options: None,
-                height: FunctionHeight::Preserving,
-            });
-            nodes.len() - 1
-        }
-        "element().first()"
-        | "element().last()"
-        | "element().min()"
-        | "element().max()"
-        | "element().sum()"
-        | "element().mean()"
-        | "element().arg_min()"
-        | "element().arg_max()"
-        | "element().null_count()" => {
-            nodes.push(ExprNode::Agg {
-                name: body.strip_prefix("element().")?.strip_suffix("()")?.into(),
-                args: vec![element],
-            });
-            nodes.len() - 1
-        }
-        _ if [
-            "element().arr.get(",
-            "element().array.get(",
-            "element().list.concat(",
-        ]
-        .iter()
-        .any(|prefix| body.starts_with(prefix)) =>
-        {
-            let (prefix, arg) = body.strip_suffix("])")?.split_once("([")?;
-            let n = arg
-                .strip_prefix("dyn int: ")
-                .unwrap_or(arg)
-                .parse::<i64>()
-                .ok()?;
-            let lit = nodes.len();
-            nodes.push(ExprNode::Literal {
-                value: n.to_string(),
-                dtype: "Int64".into(),
-                non_null: Some(true),
-                known_len: None,
-                is_series: false,
-                all_null: false,
-            });
-            nodes.push(match prefix {
-                "element().arr.get" | "element().array.get"
-                    if element_type
-                        .strip_prefix("Array(")
-                        .and_then(|s| s.strip_suffix(')'))
-                        .and_then(|s| match s.rsplit_once(", shape=(") {
-                            Some((_, shape)) => shape.split(',').next(),
-                            None => s.rsplit_once(", ").map(|(_, width)| width),
-                        })
-                        .and_then(|width| width.parse::<i64>().ok())
-                        .is_some_and(|width| (-width..width).contains(&n)) =>
-                {
-                    ExprNode::Function {
-                        name: "ArrayFunction.Get".into(),
-                        args: vec![element, lit],
-                        options: None,
-                        height: FunctionHeight::Elementwise,
-                    }
-                }
-                "element().list.concat" => ExprNode::ConcatList {
-                    args: vec![element, lit],
-                    length_args: if element_type.starts_with("List(") {
-                        vec![element]
-                    } else {
-                        vec![]
-                    },
-                },
-                _ => return None,
-            });
-            nodes.len() - 1
-        }
-        _ => {
-            let start = nodes.len();
-            let function = recover_builtin(body, scope, nodes, 0, false)?;
-            let tree = &nodes[start..];
-            if !tree.iter().any(|node| matches!(node, ExprNode::Element))
-                || !tree.iter().all(ExprNode::is_scalar_element_operation)
-            {
-                return None;
-            }
-            function
-        }
+    let mut parser = DisplayParser { scope, nodes };
+    let (root, _) = parser.parse(display, ParseScope::root(), 0)?;
+    // Only promote expressions whose outermost node is a list/array eval/agg
+    // (or a unique/reverse lowering of one).
+    let is_list_eval_root = match parser.nodes.get(root) {
+        Some(ExprNode::ListEval { .. } | ExprNode::ListAgg { .. }) => true,
+        Some(ExprNode::Function { name, .. }) => matches!(
+            name.as_str(),
+            "ListFunction.Unique"
+                | "ListFunction.Unique(stable)"
+                | "ArrayFunction.Unique"
+                | "ArrayFunction.Unique(stable)"
+        ),
+        _ => false,
     };
-    nodes.push(ExprNode::ListAgg { input, function });
-    if projected
-        && !agg
-        && nodes[function].is_scalar_element_operation()
-        && !matches!(nodes[function], ExprNode::Element)
-    {
-        nodes.push(ExprNode::Function {
-            name: "ListEvalPointwise".into(),
-            args: vec![input, nodes.len() - 1],
-            options: None,
-            height: FunctionHeight::Elementwise,
-        });
-    } else if let ExprNode::Column(name) = &nodes[input] {
-        // Only the analyzer knows whether a projected column has fixed slots.
-        nodes.push(ExprNode::Inferred {
-            expr: nodes.len() - 1,
-            null_inputs: Some(vec![name.clone()]),
-        });
+    if is_list_eval_root {
+        Some(root)
+    } else {
+        None
     }
-    if !agg
-        && (get_index.is_some() || matches!(nodes[function], ExprNode::Agg { .. } | ExprNode::Len))
-    {
-        nodes.push(ExprNode::Function {
-            name: "ListEvalSingleton".into(),
-            args: vec![input, nodes.len() - 1],
-            options: None,
-            height: FunctionHeight::Elementwise,
-        });
-    }
-    Some(nodes.len() - 1)
 }
 
-// Track the collection type while rebuilding concat so an array inside a list
-// contributes one element, and a list inside a list contributes its elements.
-fn recover_collection(
-    display: &str,
-    scope: &[FieldSchema],
-    nodes: &mut Vec<ExprNode>,
-    depth: usize,
-) -> Option<(ExprId, String)> {
-    if depth >= 64 {
-        return None;
+#[derive(Clone)]
+struct ParseScope {
+    allow_element: bool,
+    allow_field: bool,
+    requires_list: bool,
+    element_dtype: Option<String>,
+    struct_fields: Option<Vec<(String, String)>>,
+}
+
+impl ParseScope {
+    fn root() -> Self {
+        Self {
+            allow_element: false,
+            allow_field: false,
+            requires_list: false,
+            element_dtype: None,
+            struct_fields: None,
+        }
     }
-    if let Some(name) = displayed_column(display) {
-        let dtype = scope.iter().find(|field| field.name == name)?.dtype.clone();
-        nodes.push(ExprNode::Column(name));
-        return Some((nodes.len() - 1, dtype));
+
+    fn list_body(element_dtype: Option<String>) -> Self {
+        let struct_fields = element_dtype
+            .as_deref()
+            .and_then(parse_display_struct_fields)
+            .map(|fields| fields.into_iter().map(|(k, v)| (k, v.to_owned())).collect());
+        Self {
+            allow_element: true,
+            allow_field: false,
+            requires_list: false,
+            element_dtype,
+            struct_fields,
+        }
     }
-    if let Some(receiver) = display.strip_suffix(".list.sort()") {
-        let (input, dtype) = recover_collection(receiver, scope, nodes, depth + 1)?;
-        dtype.strip_prefix("List(")?;
-        nodes.push(ExprNode::Function {
-            name: "ListFunction.Sort".into(),
-            args: vec![input],
-            options: None,
-            height: FunctionHeight::Elementwise,
-        });
-        return Some((nodes.len() - 1, dtype));
+
+    fn struct_body(&self, recv_dtype: Option<&str>) -> Self {
+        let struct_fields = recv_dtype
+            .and_then(parse_display_struct_fields)
+            .map(|fields| fields.into_iter().map(|(k, v)| (k, v.to_owned())).collect());
+        Self {
+            allow_element: self.allow_element,
+            allow_field: true,
+            requires_list: false,
+            element_dtype: self.element_dtype.clone(),
+            struct_fields,
+        }
     }
-    if let Some(receiver) = display.strip_suffix(".list.eval(element().reverse())") {
-        let (input, dtype) = recover_collection(receiver, scope, nodes, depth + 1)?;
-        if !dtype.starts_with("List(") || matches!(nodes[input], ExprNode::Column(_)) {
+
+    fn with_requires_list(&self, requires_list: bool) -> Self {
+        let mut next = self.clone();
+        next.requires_list = requires_list;
+        next
+    }
+}
+
+struct DisplayParser<'a> {
+    scope: &'a [FieldSchema],
+    nodes: &'a mut Vec<ExprNode>,
+}
+
+impl<'a> DisplayParser<'a> {
+    fn push(&mut self, node: ExprNode) -> ExprId {
+        let id = self.nodes.len();
+        self.nodes.push(node);
+        id
+    }
+
+    fn parse(
+        &mut self,
+        display: &str,
+        ctx: ParseScope,
+        depth: usize,
+    ) -> Option<(ExprId, Option<String>)> {
+        if depth >= 64 {
             return None;
         }
-        nodes.push(ExprNode::Function {
-            name: "ListFunction.Reverse".into(),
-            args: vec![input],
-            options: None,
-            height: FunctionHeight::Elementwise,
-        });
-        return Some((nodes.len() - 1, dtype));
-    }
-    if display == "null" {
-        nodes.push(ExprNode::Literal {
-            value: "None".into(),
-            dtype: "Null".into(),
-            non_null: Some(false),
-            known_len: None,
-            is_series: false,
-            all_null: false,
-        });
-        return Some((nodes.len() - 1, "Null".into()));
-    }
-    let mut level = 0usize;
-    let mut dot = None;
-    for (pos, c) in punctuation(display) {
-        match c {
-            '(' | '[' | '{' => level += 1,
-            ')' | ']' | '}' => level = level.checked_sub(1)?,
-            '.' if level == 0 => dot = Some(pos),
-            _ => {}
+        let display = display.trim();
+        if display.is_empty() {
+            return None;
         }
-    }
-    if level != 0 {
-        return None;
-    }
-    if display == "[]" {
-        nodes.push(ExprNode::Literal {
-            value: "[]".into(),
-            dtype: "List(Null)".into(),
-            non_null: Some(true),
-            known_len: Some(0),
-            is_series: false,
-            all_null: false,
-        });
-        return Some((nodes.len() - 1, "List(Null)".into()));
-    }
-    if let Some(pos) = dot {
-        let (receiver, method) = display.split_at(pos);
-        if let Some((op, literal)) = method.strip_suffix("])").and_then(|s| s.split_once("([")) {
-            if matches!(op, ".repeat_by" | ".shift") {
-                let receiver = if op == ".shift" {
-                    receiver.strip_suffix(".list")?
-                } else {
-                    receiver
-                };
-                let n = literal
-                    .strip_prefix("dyn int: ")
-                    .unwrap_or(literal)
-                    .parse::<i64>()
-                    .ok()?;
-                let (input, dtype) = recover_collection(receiver, scope, nodes, depth + 1)?;
-                let count = nodes.len();
-                nodes.push(ExprNode::Literal {
-                    value: n.to_string(),
-                    dtype: "Int64".into(),
-                    non_null: Some(true),
-                    known_len: None,
-                    is_series: false,
-                    all_null: false,
+
+        // 1. Atoms & literals
+        if display == "len()" {
+            return Some((self.push(ExprNode::Len), Some("UInt32".into())));
+        }
+        if display == "element()" {
+            if !ctx.allow_element {
+                return None;
+            }
+            return Some((self.push(ExprNode::Element), ctx.element_dtype));
+        }
+        if let Some(name) = displayed_column(display) {
+            // Polars forbids outer `col(...)` inside list/array eval bodies.
+            if ctx.allow_element {
+                return None;
+            }
+            let field = self.scope.iter().find(|field| field.name == name)?;
+            return Some((self.push(ExprNode::Column(name)), Some(field.dtype.clone())));
+        }
+        if let Some(name) = displayed_field(display) {
+            if !ctx.allow_field {
+                return None;
+            }
+            let dtype = ctx.struct_fields.as_ref().and_then(|fields| {
+                fields
+                    .iter()
+                    .find(|(k, _)| k == &name)
+                    .map(|(_, v)| v.clone())
+            });
+            return Some((self.push(ExprNode::Field(name)), dtype));
+        }
+        if display == "Series" {
+            let id = self.push(ExprNode::Literal {
+                value: display.into(),
+                dtype: String::new(),
+                is_series: true,
+                known_len: None,
+                non_null: Some(false),
+                all_null: false,
+            });
+            return Some((id, None));
+        }
+        if display == "null" {
+            let id = self.push(ExprNode::Literal {
+                value: "None".into(),
+                dtype: "Null".into(),
+                is_series: false,
+                known_len: None,
+                non_null: Some(false),
+                all_null: false,
+            });
+            return Some((id, Some("Null".into())));
+        }
+        if display == "[]" {
+            let id = self.push(ExprNode::Literal {
+                value: "[]".into(),
+                dtype: "List(Null)".into(),
+                is_series: false,
+                known_len: Some(0),
+                non_null: Some(true),
+                all_null: false,
+            });
+            return Some((id, Some("List(Null)".into())));
+        }
+        if let Some((len, dtype)) = parse_list_literal(display) {
+            let id = self.push(ExprNode::Literal {
+                value: display.into(),
+                dtype: dtype.clone(),
+                is_series: false,
+                known_len: Some(len),
+                non_null: Some(true),
+                all_null: false,
+            });
+            return Some((id, Some(dtype)));
+        }
+        if is_display_scalar(display) {
+            let dtype = displayed_literal_dtype(display);
+            let raw_value = display
+                .strip_prefix("dyn ")
+                .and_then(|typed| typed.split_once(": "))
+                .map_or(display, |(_, value)| value);
+            let is_null = raw_value == "null";
+            let id = self.push(ExprNode::Literal {
+                value: raw_value.into(),
+                dtype: dtype.into(),
+                is_series: false,
+                known_len: None,
+                non_null: Some(!is_null),
+                all_null: is_null,
+            });
+            return Some((id, (!dtype.is_empty()).then(|| dtype.into())));
+        }
+
+        // 2. Binary expressions (evaluated before postfix calls so `a.b() == "x"` splits at `==`)
+        if let Some((left, op, right)) = displayed_binary(display) {
+            let (left_id, left_ty) = self.parse(left, ctx.clone(), depth + 1)?;
+            let (right_id, right_ty) = self.parse(right, ctx, depth + 1)?;
+            let dtype = match op {
+                "Eq" | "NotEq" | "EqValidity" | "NotEqValidity" | "Lt" | "LtEq" | "Gt" | "GtEq" => {
+                    Some("Boolean".into())
+                }
+                "And" | "Or" | "Xor"
+                    if left_ty.as_deref() == Some("Boolean")
+                        || right_ty.as_deref() == Some("Boolean") =>
+                {
+                    Some("Boolean".into())
+                }
+                _ => None,
+            };
+            let id = self.push(ExprNode::BinaryExpr {
+                left: left_id,
+                op: format!("Operator.{op}"),
+                right: right_id,
+            });
+            return Some((id, dtype));
+        }
+
+        // 3. Outer parentheses wrapping the entire expression
+        if display.starts_with('(') && wraps_entire_expr(display) {
+            let inner = display.strip_prefix('(')?.strip_suffix(')')?;
+            return self.parse(inner, ctx, depth + 1);
+        }
+
+        // 4. `when(p).then(t).otherwise(f)` when `.otherwise(...)` is the outermost call
+        if let Some(ternary) = self.try_parse_when(display, &ctx, depth) {
+            return Some(ternary);
+        }
+
+        // 5. Postfix method call: `<receiver>[.<ns>].<method>(<args>)`
+        let open = outermost_call_open(display)?;
+        let arguments = display[open + 1..].strip_suffix(')')?;
+        let prefix = &display[..open];
+        let dot_pos = last_top_level_dot(prefix)?;
+        let (recv_and_ns, method) = (&prefix[..dot_pos], &prefix[dot_pos + 1..]);
+        let (receiver, namespace) = split_namespace(recv_and_ns);
+
+        // Special handling for `struct.field_by_name(name)()`
+        if namespace == "struct" && arguments.is_empty() {
+            if let Some(field_name) = method
+                .strip_prefix("field_by_name(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                if field_name.contains(['(', ')', '"', '\n', '\r']) {
+                    return None;
+                }
+                let (expr, recv_dtype) = self.parse(receiver, ctx, depth + 1)?;
+                let field_dtype = recv_dtype
+                    .as_deref()
+                    .and_then(parse_display_struct_fields)
+                    .and_then(|fields| {
+                        fields
+                            .into_iter()
+                            .find(|(k, _)| k == field_name)
+                            .map(|(_, v)| v.to_owned())
+                    });
+                let id = self.push(ExprNode::StructField {
+                    expr,
+                    name: field_name.to_owned(),
                 });
-                nodes.push(ExprNode::Function {
-                    name: if op == ".shift" {
-                        "ListFunction.Shift"
-                    } else {
-                        "repeat_by"
+                return Some((id, field_dtype));
+            }
+        }
+
+        // Never promote Python UDFs to exact.
+        if namespace.is_empty() && method == "python_udf" {
+            return None;
+        }
+
+        let requires_list = ctx.requires_list;
+        let recv_ctx = ctx.with_requires_list(namespace == "list" && method != "concat");
+        let (expr, recv_dtype) = self.parse(receiver, recv_ctx, depth + 1)?;
+        let ctx = ctx.with_requires_list(false);
+
+        match (namespace, method) {
+            // --- List / Array eval & agg ---
+            ("list" | "arr" | "array", "eval" | "agg") => {
+                self.parse_list_eval_or_agg(namespace, method, expr, recv_dtype, arguments, depth)
+            }
+
+            // --- Struct namespace ---
+            ("struct", "with_fields" | "eval") => {
+                let with_fields = method == "with_fields";
+                let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                if !rest.is_empty() || parts.is_empty() {
+                    return None;
+                }
+                let inner_ctx = ctx.struct_body(recv_dtype.as_deref());
+                let mut evaluation = Vec::with_capacity(parts.len());
+                let mut seen_names = BTreeSet::new();
+                for part in parts {
+                    let (item_id, _) = self.parse(part, inner_ctx.clone(), depth + 1)?;
+                    let (output_name, clean_expr) = self.extract_named_expr(item_id)?;
+                    if !seen_names.insert(output_name.clone()) {
+                        return None;
                     }
-                    .into(),
-                    args: vec![input, count],
+                    evaluation.push(NamedExpr {
+                        output_name,
+                        expr: clean_expr,
+                    });
+                }
+                let id = self.push(ExprNode::StructEval {
+                    expr,
+                    evaluation,
+                    with_fields,
+                });
+                Some((id, Some("Struct".into())))
+            }
+
+            // --- Struct construction (`as_struct`) ---
+            ("", "as_struct") => {
+                let mut item_ids = vec![expr];
+                if !arguments.is_empty() {
+                    let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                    if !rest.is_empty() {
+                        return None;
+                    }
+                    for part in parts {
+                        let (arg_id, _) = self.parse(part, ctx.clone(), depth + 1)?;
+                        item_ids.push(arg_id);
+                    }
+                }
+                let mut fields = Vec::with_capacity(item_ids.len());
+                let mut seen_names = BTreeSet::new();
+                for item_id in item_ids {
+                    let (output_name, clean_expr) = self.extract_named_expr(item_id)?;
+                    if !seen_names.insert(output_name.clone()) {
+                        return None;
+                    }
+                    fields.push(NamedExpr {
+                        output_name,
+                        expr: clean_expr,
+                    });
+                }
+                let id = self.push(ExprNode::Struct { fields });
+                Some((id, Some("Struct".into())))
+            }
+
+            // --- Alias ---
+            ("", "alias") => {
+                let (name, end) = quoted(arguments)?;
+                if end != arguments.len() {
+                    return None;
+                }
+                let id = self.push(ExprNode::Alias { expr, name });
+                Some((id, recv_dtype))
+            }
+
+            // --- Cast / Strict cast ---
+            ("", "cast" | "strict_cast") => {
+                let target = arguments.trim();
+                if target.is_empty() {
+                    return None;
+                }
+                let id = self.push(ExprNode::Cast {
+                    expr,
+                    source_dtype: (method == "strict_cast").then_some(recv_dtype).flatten(),
+                    dtype: target.into(),
+                    options: (method == "strict_cast").then_some(0),
+                });
+                Some((id, Some(target.into())))
+            }
+
+            // --- Core elementwise methods ---
+            ("", "fill_null" | "coalesce" | "replace" | "replace_strict") => {
+                let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                if !rest.is_empty() || parts.is_empty() {
+                    return None;
+                }
+                let mut args = vec![expr];
+                let mut out_dtype = if matches!(method, "fill_null" | "coalesce") {
+                    recv_dtype
+                } else {
+                    // `replace` and `replace_strict` may change element dtype
+                    // (including to List/Array/Struct via `return_dtype`).
+                    None
+                };
+                for part in parts {
+                    let (arg_id, arg_ty) = self.parse(part, ctx.clone(), depth + 1)?;
+                    if matches!(method, "fill_null" | "coalesce") {
+                        out_dtype = merge_recovered_dtypes(out_dtype, arg_ty);
+                    }
+                    args.push(arg_id);
+                }
+                let id = self.push(ExprNode::Function {
+                    name: method.into(),
+                    args,
                     height: FunctionHeight::Elementwise,
                     options: None,
                 });
-                return Some((
-                    count + 1,
-                    if op == ".shift" {
-                        dtype
-                    } else {
-                        format!("List({dtype})")
-                    },
-                ));
+                Some((id, out_dtype))
             }
-        }
-        if let Some(target) = method
-            .strip_prefix(".strict_cast(")
-            .or_else(|| method.strip_prefix(".cast("))
-            .and_then(|s| s.strip_suffix(')'))
-        {
-            let (expr, source) = recover_collection(receiver, scope, nodes, depth + 1)?;
-            nodes.push(ExprNode::Cast {
-                expr,
-                source_dtype: Some(source),
-                dtype: target.into(),
-                options: Some(if method.starts_with(".strict_cast") {
-                    0
+            ("", "is_null" | "is_not_null" | "is_nan" | "is_not_nan" | "not")
+                if arguments.is_empty() =>
+            {
+                let name = match method {
+                    "is_null" => "BooleanFunction.IsNull",
+                    "is_not_null" => "BooleanFunction.IsNotNull",
+                    "is_nan" => "BooleanFunction.IsNan",
+                    "is_not_nan" => "BooleanFunction.IsNotNan",
+                    "not" => "BooleanFunction.Not",
+                    _ => unreachable!(),
+                };
+                let id = self.push(ExprNode::Function {
+                    name: name.into(),
+                    args: vec![expr],
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                });
+                Some((id, Some("Boolean".into())))
+            }
+            ("", "is_in") => {
+                let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                let [other] = parts.as_slice() else {
+                    return None;
+                };
+                if !rest.is_empty() {
+                    return None;
+                }
+                let (other_id, _) = self.parse(other, ctx, depth + 1)?;
+                let id = self.push(ExprNode::Function {
+                    name: "BooleanFunction.IsIn".into(),
+                    args: vec![expr, other_id],
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                });
+                Some((id, Some("Boolean".into())))
+            }
+            ("", "abs" | "negate" | "round" | "sign" | "ceil" | "floor")
+                if arguments.is_empty() =>
+            {
+                let id = self.push(ExprNode::Function {
+                    name: method.into(),
+                    args: vec![expr],
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                });
+                Some((id, recv_dtype))
+            }
+            ("", "clip") => {
+                let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                if !rest.is_empty() || parts.is_empty() || parts.len() > 2 {
+                    return None;
+                }
+                let mut args = vec![expr];
+                for part in parts {
+                    let (arg_id, _) = self.parse(part, ctx.clone(), depth + 1)?;
+                    args.push(arg_id);
+                }
+                let id = self.push(ExprNode::Function {
+                    name: "clip".into(),
+                    args,
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                });
+                Some((id, recv_dtype))
+            }
+            ("", "map_field_names") if arguments.is_empty() => {
+                let id = self.push(ExprNode::Function {
+                    name: "StructFunction.MapFieldNames".into(),
+                    args: vec![expr],
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                });
+                Some((id, Some("Struct".into())))
+            }
+            ("", "repeat_by") => {
+                let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                let [count] = parts.as_slice() else {
+                    return None;
+                };
+                if !rest.is_empty() {
+                    return None;
+                }
+                let (count_id, _) = self.parse(count, ctx, depth + 1)?;
+                let id = self.push(ExprNode::Function {
+                    name: "repeat_by".into(),
+                    args: vec![expr, count_id],
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                });
+                let out_dtype = recv_dtype.map(|t| format!("List({t})"));
+                Some((id, out_dtype))
+            }
+
+            // --- Height-preserving / height-changing series ops ---
+            ("", "diff") => {
+                // describe_plan omits null_behavior ("drop" vs "ignore"), so model
+                // conservatively as Changing (preserves soundness for both modes).
+                let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                if !rest.is_empty() || parts.len() != 1 {
+                    return None;
+                }
+                let (n_id, _) = self.parse(parts[0], ctx, depth + 1)?;
+                let id = self.push(ExprNode::Function {
+                    name: "diff".into(),
+                    args: vec![expr, n_id],
+                    height: FunctionHeight::Changing,
+                    options: None,
+                });
+                Some((id, None))
+            }
+            ("", "reverse" | "unique" | "unique_stable" | "drop_nulls" | "drop_nans")
+                if arguments.is_empty() =>
+            {
+                let height = if method == "reverse" {
+                    FunctionHeight::Preserving
                 } else {
-                    1
-                }),
-            });
-            return Some((nodes.len() - 1, target.into()));
-        }
-        if let Some(other) = method
-            .strip_prefix(".fill_null([")
-            .and_then(|s| s.strip_suffix("])"))
-        {
-            let (expr, source) = recover_collection(receiver, scope, nodes, depth + 1)?;
-            let (fallback, ty) = recover_collection(other, scope, nodes, depth + 1)?;
-            if source != ty {
-                return None;
+                    FunctionHeight::Changing
+                };
+                let id = self.push(ExprNode::Function {
+                    name: method.into(),
+                    args: vec![expr],
+                    height,
+                    options: None,
+                });
+                Some((id, recv_dtype))
             }
-            nodes.push(ExprNode::Function {
-                name: "fill_null".into(),
-                args: vec![expr, fallback],
-                height: FunctionHeight::Elementwise,
-                options: None,
-            });
-            return Some((nodes.len() - 1, source));
+            ("", "cum_sum" | "cum_count" | "cum_min" | "cum_max" | "cum_prod")
+                if arguments.is_empty() =>
+            {
+                let id = self.push(ExprNode::Function {
+                    name: method.into(),
+                    args: vec![expr],
+                    height: FunctionHeight::Preserving,
+                    options: None,
+                });
+                let out_dtype = if matches!(method, "cum_min" | "cum_max") {
+                    recv_dtype
+                } else {
+                    None
+                };
+                Some((id, out_dtype))
+            }
+            ("", "sort") if matches!(arguments, "asc" | "desc") => {
+                let id = self.push(ExprNode::Sort {
+                    expr,
+                    descending: arguments == "desc",
+                    nulls_last: None,
+                });
+                Some((id, recv_dtype))
+            }
+            ("", "filter") => {
+                let (by, _) = self.parse(arguments, ctx, depth + 1)?;
+                let id = self.push(ExprNode::Filter { input: expr, by });
+                Some((id, recv_dtype))
+            }
+            ("", "get" | "gather") => {
+                let (idx, _) = self.parse(arguments, ctx, depth + 1)?;
+                let id = self.push(ExprNode::Gather {
+                    expr,
+                    idx,
+                    scalar: method == "get",
+                });
+                Some((id, recv_dtype))
+            }
+            ("", "slice") => {
+                let (parts, rest) = split_expressions(arguments);
+                if !rest.is_empty() {
+                    return None;
+                }
+                let [offset, length] = parts.as_slice() else {
+                    return None;
+                };
+                let (off_id, _) =
+                    self.parse(offset.strip_prefix("offset=")?, ctx.clone(), depth + 1)?;
+                let (len_id, _) = self.parse(length.strip_prefix("length=")?, ctx, depth + 1)?;
+                let id = self.push(ExprNode::Slice {
+                    input: expr,
+                    offset: off_id,
+                    length: len_id,
+                });
+                Some((id, recv_dtype))
+            }
+            ("", "shift" | "shift_and_fill") => {
+                let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                let expected = if method == "shift" { 1 } else { 2 };
+                if !rest.is_empty() || parts.len() != expected {
+                    return None;
+                }
+                let mut args = vec![expr];
+                for part in parts {
+                    let (arg_id, _) = self.parse(part, ctx.clone(), depth + 1)?;
+                    args.push(arg_id);
+                }
+                let id = self.push(ExprNode::Function {
+                    name: method.into(),
+                    args,
+                    height: FunctionHeight::Preserving,
+                    options: None,
+                });
+                Some((id, recv_dtype))
+            }
+            ("", "over") => {
+                // Display omits mapping_strategy. Only promote to exact when a
+                // list operation immediately consumes a windowed scalar column
+                // (proving mapping_strategy="join").
+                if ctx.allow_element || !requires_list {
+                    return None;
+                }
+                let col_dtype = match &self.nodes[expr] {
+                    ExprNode::Column(_) => recv_dtype.as_deref()?,
+                    _ => return None,
+                };
+                if col_dtype.starts_with("List(") || matches!(col_dtype, "Unknown" | "Object") {
+                    return None;
+                }
+                let (partitions, tail) = split_expressions(
+                    arguments
+                        .strip_prefix("partition_by: ")
+                        .unwrap_or(arguments)
+                        .strip_prefix('[')?,
+                );
+                let mut partition_by = Vec::with_capacity(partitions.len());
+                for part in partitions {
+                    let (pid, _) = self.parse(part, ctx.clone(), depth + 1)?;
+                    partition_by.push(pid);
+                }
+                let order_by = if tail.is_empty() {
+                    Vec::new()
+                } else {
+                    let (oid, _) =
+                        self.parse(tail.strip_prefix(", order_by: ")?, ctx.clone(), depth + 1)?;
+                    vec![oid]
+                };
+                let out_dtype = format!("List({col_dtype})");
+                let id = self.push(ExprNode::Window {
+                    function: expr,
+                    partition_by,
+                    order_by,
+                    order_options: None,
+                    join_mapping: true,
+                    explode_mapping: false,
+                    rolling: false,
+                });
+                Some((id, Some(out_dtype)))
+            }
+            ("", "int_range" | "repeat") => {
+                let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                let [end] = parts.as_slice() else {
+                    return None;
+                };
+                if !rest.is_empty() {
+                    return None;
+                }
+                let (end_id, _) = self.parse(end, ctx, depth + 1)?;
+                let id = self.push(ExprNode::Function {
+                    name: if method == "int_range" {
+                        "RangeFunction.IntRange".into()
+                    } else {
+                        method.into()
+                    },
+                    args: vec![expr, end_id],
+                    height: FunctionHeight::Generating,
+                    options: None,
+                });
+                Some((id, None))
+            }
+
+            // --- Aggregations ---
+            (
+                "",
+                "implode" | "first" | "last" | "first_non_null" | "last_non_null" | "sum" | "mean"
+                | "median" | "product" | "count" | "len" | "null_count" | "n_unique"
+                | "approx_n_unique" | "arg_min" | "arg_max" | "nan_min" | "nan_max",
+            ) if arguments.is_empty() => {
+                let out_dtype = match method {
+                    "first" | "last" | "first_non_null" | "last_non_null" => recv_dtype,
+                    "implode" => recv_dtype.map(|t| format!("List({t})")),
+                    _ => None,
+                };
+                let id = self.push(ExprNode::Agg {
+                    name: method.into(),
+                    args: vec![expr],
+                });
+                Some((id, out_dtype))
+            }
+            ("", "item") if matches!(arguments, "" | "allow_empty=true" | "allow_empty=false") => {
+                let id = self.push(ExprNode::Agg {
+                    name: "item".into(),
+                    args: vec![expr],
+                });
+                Some((id, recv_dtype))
+            }
+            ("", "min" | "max")
+                if matches!(
+                    arguments,
+                    "" | "propagate_nulls"
+                        | "ignore_nulls"
+                        | "propagate_nulls=true"
+                        | "propagate_nulls=false"
+                        | "ignore_nulls=true"
+                        | "ignore_nulls=false"
+                ) =>
+            {
+                let id = self.push(ExprNode::Agg {
+                    name: method.into(),
+                    args: vec![expr],
+                });
+                Some((id, recv_dtype))
+            }
+            ("", "std" | "var" | "skew" | "kurtosis" | "entropy") => {
+                let id = self.push(ExprNode::Agg {
+                    name: method.into(),
+                    args: vec![expr],
+                });
+                Some((id, Some("Float64".into())))
+            }
+            ("", "has_nulls") if arguments.is_empty() => {
+                let id = self.push(ExprNode::Agg {
+                    name: "BooleanFunction.HasNulls".into(),
+                    args: vec![expr],
+                });
+                Some((id, Some("Boolean".into())))
+            }
+            ("", "quantile") => {
+                let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                let [q] = parts.as_slice() else {
+                    return None;
+                };
+                if !rest.is_empty() {
+                    return None;
+                }
+                let (q_id, _) = self.parse(q, ctx, depth + 1)?;
+                let id = self.push(ExprNode::Agg {
+                    name: "quantile".into(),
+                    args: vec![expr, q_id],
+                });
+                Some((id, Some("Float64".into())))
+            }
+            ("", "any_ignore_nulls" | "all_ignore_nulls" | "any" | "all") => {
+                let name = match (method, arguments) {
+                    ("any_ignore_nulls", "") | ("any", "ignore_nulls" | "ignore_nulls=true") => {
+                        "BooleanFunction.Any"
+                    }
+                    ("all_ignore_nulls", "") | ("all", "ignore_nulls" | "ignore_nulls=true") => {
+                        "BooleanFunction.All"
+                    }
+                    ("any", "" | "ignore_nulls=false") => "BooleanFunction.Any(ignore_nulls=false)",
+                    ("all", "" | "ignore_nulls=false") => "BooleanFunction.All(ignore_nulls=false)",
+                    _ => return None,
+                };
+                let id = self.push(ExprNode::Agg {
+                    name: name.into(),
+                    args: vec![expr],
+                });
+                Some((id, Some("Boolean".into())))
+            }
+
+            // --- String namespace ---
+            ("str", _) => self.parse_str_method(method, expr, arguments, ctx, depth),
+
+            // --- Temporal namespace ---
+            ("dt", _) => self.parse_dt_method(method, expr, arguments, ctx, depth),
+
+            // --- List / Array namespace (non-eval/agg) ---
+            ("list" | "arr" | "array", _) => self.parse_list_or_array_method(
+                namespace, method, expr, recv_dtype, arguments, ctx, depth,
+            ),
+
+            _ => None,
         }
     }
-    if let Some(mask) = display
-        .strip_prefix("when(")
-        .filter(|_| dot.is_some_and(|i| display[i..].starts_with(".otherwise(")))
-    {
-        // Consume each complete argument, ignoring nested calls and quoted delimiters.
-        let argument = |start: usize| {
-            let mut depth = 0usize;
+
+    fn parse_list_eval_or_agg(
+        &mut self,
+        namespace: &str,
+        method: &str,
+        input: ExprId,
+        recv_dtype: Option<String>,
+        arguments: &str,
+        depth: usize,
+    ) -> Option<(ExprId, Option<String>)> {
+        let is_agg = method == "agg";
+        let is_array = namespace != "list";
+        let (body, as_list) = if is_array && !is_agg {
+            if let Some(stripped) = arguments.strip_suffix(", as_list=true") {
+                (stripped.trim(), true)
+            } else if let Some(stripped) = arguments.strip_suffix(", as_list=false") {
+                (stripped.trim(), false)
+            } else {
+                (arguments.trim(), false)
+            }
+        } else {
+            (arguments.trim(), false)
+        };
+        let element_dtype = recv_dtype.as_deref().and_then(strip_container_dtype);
+
+        // Preserve exact lowering for list.unique() / list.unique(maintain_order=True)
+        if !is_agg && matches!(body, "element().unique()" | "element().unique_stable()") {
+            let prefix = if is_array && !as_list {
+                "ArrayFunction"
+            } else {
+                "ListFunction"
+            };
+            let op = if body.contains("stable") {
+                "Unique(stable)"
+            } else {
+                "Unique"
+            };
+            let id = self.push(ExprNode::Function {
+                name: format!("{prefix}.{op}"),
+                args: vec![input],
+                options: None,
+                height: FunctionHeight::Elementwise,
+            });
+            let out_dtype = if is_array && as_list {
+                element_dtype.map(|ty| format!("List({ty})"))
+            } else {
+                recv_dtype
+            };
+            return Some((id, out_dtype));
+        }
+
+        // Preserve verbatim multiline string literal recovery for
+        // `element().strict_cast(String) + "..."`
+        let (function, body_dtype) =
+            if !is_agg && body.starts_with("element().strict_cast(String) + ") {
+                let text = body.strip_prefix("element().strict_cast(String) + ")?;
+                let literal = serde_json::from_str::<String>(&text.replace('\n', "\\n"))
+                    .ok()
+                    .or_else(|| {
+                        let raw = text.strip_prefix('"')?.strip_suffix('"')?;
+                        raw.char_indices()
+                            .all(|(i, c)| {
+                                c != '"' || raw[i + 1..].trim_start_matches('"').starts_with('\n')
+                            })
+                            .then(|| raw.to_owned())
+                    })?;
+                let elem = self.push(ExprNode::Element);
+                let cast = self.push(ExprNode::Cast {
+                    expr: elem,
+                    source_dtype: element_dtype,
+                    dtype: "String".into(),
+                    options: Some(0),
+                });
+                let lit = self.push(ExprNode::Literal {
+                    value: literal,
+                    dtype: "String".into(),
+                    is_series: false,
+                    non_null: Some(true),
+                    known_len: None,
+                    all_null: false,
+                });
+                let bin = self.push(ExprNode::BinaryExpr {
+                    left: cast,
+                    right: lit,
+                    op: "Plus".into(),
+                });
+                (bin, Some("String".into()))
+            } else {
+                self.parse(body, ParseScope::list_body(element_dtype), depth + 1)?
+            };
+
+        let out_dtype = if is_agg {
+            matches!(self.nodes[function], ExprNode::Agg { .. } | ExprNode::Len)
+                .then_some(body_dtype)
+                .flatten()
+        } else if is_array && !as_list {
+            let width = recv_dtype.as_deref().and_then(parse_array_width);
+            match (body_dtype, width) {
+                (Some(inner), Some(w)) => Some(format!("Array({inner}, {w})")),
+                _ => Some("Array(Unknown, 0)".into()),
+            }
+        } else {
+            Some(format!(
+                "List({})",
+                body_dtype.as_deref().unwrap_or("Unknown")
+            ))
+        };
+
+        let node = if is_agg {
+            ExprNode::ListAgg { input, function }
+        } else {
+            ExprNode::ListEval { input, function }
+        };
+        Some((self.push(node), out_dtype))
+    }
+
+    fn parse_str_method(
+        &mut self,
+        method: &str,
+        expr: ExprId,
+        arguments: &str,
+        ctx: ParseScope,
+        depth: usize,
+    ) -> Option<(ExprId, Option<String>)> {
+        let (name, height, out_dtype) = match method {
+            "strip_chars" => (
+                "StringFunction.StripChars",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "strip_chars_start" => (
+                "StringFunction.StripCharsStart",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "strip_chars_end" => (
+                "StringFunction.StripCharsEnd",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "strip_prefix" => (
+                "StringFunction.StripPrefix",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "strip_suffix" => (
+                "StringFunction.StripSuffix",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "replace" | "replace_all" => (
+                "StringFunction.Replace",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "replace_many" => (
+                "StringFunction.ReplaceMany",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "split" => (
+                "StringFunction.Split",
+                FunctionHeight::Elementwise,
+                Some("List(String)"),
+            ),
+            "split_exact" => (
+                "StringFunction.SplitExact",
+                FunctionHeight::Elementwise,
+                Some("Struct"),
+            ),
+            "splitn" => (
+                "StringFunction.SplitN",
+                FunctionHeight::Elementwise,
+                Some("Struct"),
+            ),
+            "starts_with" => (
+                "StringFunction.StartsWith",
+                FunctionHeight::Elementwise,
+                Some("Boolean"),
+            ),
+            "ends_with" => (
+                "StringFunction.EndsWith",
+                FunctionHeight::Elementwise,
+                Some("Boolean"),
+            ),
+            "contains" => (
+                "StringFunction.Contains",
+                FunctionHeight::Elementwise,
+                Some("Boolean"),
+            ),
+            "contains_any" => (
+                "StringFunction.ContainsAny",
+                FunctionHeight::Elementwise,
+                Some("Boolean"),
+            ),
+            "to_uppercase" => (
+                "StringFunction.Uppercase",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "to_lowercase" => (
+                "StringFunction.Lowercase",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "to_titlecase" => (
+                "StringFunction.Titlecase",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "slice" => (
+                "StringFunction.Slice",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "head" => (
+                "StringFunction.Head",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "tail" => (
+                "StringFunction.Tail",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "extract" => (
+                "StringFunction.Extract",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "extract_all" => (
+                "StringFunction.ExtractAll",
+                FunctionHeight::Elementwise,
+                Some("List(String)"),
+            ),
+            "len_chars" => (
+                "StringFunction.LenChars",
+                FunctionHeight::Elementwise,
+                Some("UInt32"),
+            ),
+            "len_bytes" => (
+                "StringFunction.LenBytes",
+                FunctionHeight::Elementwise,
+                Some("UInt32"),
+            ),
+            "to_integer" => (
+                "StringFunction.ToInteger",
+                FunctionHeight::Elementwise,
+                None,
+            ),
+            "to_decimal" => (
+                "StringFunction.ToDecimal",
+                FunctionHeight::Elementwise,
+                None,
+            ),
+            "pad_start" => (
+                "StringFunction.PadStart",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "pad_end" => (
+                "StringFunction.PadEnd",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "zfill" => (
+                "StringFunction.ZFill",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "reverse" => (
+                "StringFunction.Reverse",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "count_matches" => (
+                "StringFunction.CountMatches",
+                FunctionHeight::Elementwise,
+                Some("UInt32"),
+            ),
+            "find" => (
+                "StringFunction.Find",
+                FunctionHeight::Elementwise,
+                Some("UInt32"),
+            ),
+            "escape_regex" => (
+                "StringFunction.EscapeRegex",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "normalize" => (
+                "StringFunction.Normalize",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "json_path_match" => (
+                "StringFunction.JsonPathMatch",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "hex_encode" => (
+                "StringFunction.HexEncode",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "hex_decode" => (
+                "StringFunction.HexDecode",
+                FunctionHeight::Elementwise,
+                Some("Binary"),
+            ),
+            "base64_encode" => (
+                "StringFunction.Base64Encode",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            "base64_decode" => (
+                "StringFunction.Base64Decode",
+                FunctionHeight::Elementwise,
+                Some("Binary"),
+            ),
+            "concat_horizontal" => (
+                "StringFunction.ConcatHorizontal",
+                FunctionHeight::Elementwise,
+                Some("String"),
+            ),
+            // describe_plan omits whether format is None (inferred across series) or explicit.
+            "strptime" => ("StringFunction.Strptime", FunctionHeight::Preserving, None),
+            "concat_vertical" => {
+                let mut args = vec![expr];
+                if !arguments.is_empty() {
+                    let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                    if !rest.is_empty() {
+                        return None;
+                    }
+                    for part in parts {
+                        let (arg_id, _) = self.parse(part, ctx.clone(), depth + 1)?;
+                        args.push(arg_id);
+                    }
+                }
+                let id = self.push(ExprNode::Agg {
+                    name: "StringFunction.ConcatVertical".into(),
+                    args,
+                });
+                return Some((id, Some("String".into())));
+            }
+            _ => return None,
+        };
+        let mut args = vec![expr];
+        if !arguments.is_empty() {
+            let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+            if !rest.is_empty() {
+                return None;
+            }
+            for part in parts {
+                let (arg_id, _) = self.parse(part, ctx.clone(), depth + 1)?;
+                args.push(arg_id);
+            }
+        }
+        let id = self.push(ExprNode::Function {
+            name: name.into(),
+            args,
+            height,
+            options: None,
+        });
+        Some((id, out_dtype.map(str::to_owned)))
+    }
+
+    fn parse_dt_method(
+        &mut self,
+        method: &str,
+        expr: ExprId,
+        arguments: &str,
+        ctx: ParseScope,
+        depth: usize,
+    ) -> Option<(ExprId, Option<String>)> {
+        let (name, out_dtype) = match method {
+            "year" => ("TemporalFunction.Year", Some("Int32")),
+            "month" => ("TemporalFunction.Month", Some("Int8")),
+            "day" => ("TemporalFunction.Day", Some("Int8")),
+            "hour" => ("TemporalFunction.Hour", Some("Int8")),
+            "minute" => ("TemporalFunction.Minute", Some("Int8")),
+            "second" => ("TemporalFunction.Second", Some("Int8")),
+            "millisecond" => ("TemporalFunction.Millisecond", Some("Int32")),
+            "microsecond" => ("TemporalFunction.Microsecond", Some("Int32")),
+            "nanosecond" => ("TemporalFunction.Nanosecond", Some("Int32")),
+            "ordinal_day" => ("TemporalFunction.OrdinalDay", Some("Int16")),
+            "weekday" => ("TemporalFunction.WeekDay", Some("Int8")),
+            "week" => ("TemporalFunction.Week", Some("Int8")),
+            "iso_year" => ("TemporalFunction.IsoYear", Some("Int32")),
+            "quarter" => ("TemporalFunction.Quarter", Some("Int8")),
+            "date" => ("TemporalFunction.Date", Some("Date")),
+            "time" => ("TemporalFunction.Time", Some("Time")),
+            "to_string" | "strftime" => ("TemporalFunction.ToString", Some("String")),
+            "truncate" => ("TemporalFunction.Truncate", None),
+            "round" => ("TemporalFunction.Round", None),
+            "offset_by" => ("TemporalFunction.OffsetBy", None),
+            "epoch" => ("TemporalFunction.Epoch", Some("Int64")),
+            "timestamp" => ("TemporalFunction.Timestamp", Some("Int64")),
+            "total_days" => ("TemporalFunction.TotalDays", Some("Int64")),
+            "total_hours" => ("TemporalFunction.TotalHours", Some("Int64")),
+            "total_minutes" => ("TemporalFunction.TotalMinutes", Some("Int64")),
+            "total_seconds" => ("TemporalFunction.TotalSeconds", Some("Int64")),
+            "total_milliseconds" => ("TemporalFunction.TotalMilliseconds", Some("Int64")),
+            "total_microseconds" => ("TemporalFunction.TotalMicroseconds", Some("Int64")),
+            "total_nanoseconds" => ("TemporalFunction.TotalNanoseconds", Some("Int64")),
+            "replace_time_zone" => ("TemporalFunction.ReplaceTimeZone", None),
+            "convert_time_zone" => ("TemporalFunction.ConvertTimeZone", None),
+            "cast_time_unit" => ("TemporalFunction.CastTimeUnit", None),
+            "is_leap_year" => ("TemporalFunction.IsLeapYear", Some("Boolean")),
+            "month_start" => ("TemporalFunction.MonthStart", None),
+            "month_end" => ("TemporalFunction.MonthEnd", None),
+            "days_in_month" => ("TemporalFunction.DaysInMonth", Some("Int8")),
+            _ => return None,
+        };
+        let mut args = vec![expr];
+        if !arguments.is_empty() {
+            let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+            if !rest.is_empty() {
+                return None;
+            }
+            for part in parts {
+                let (arg_id, _) = self.parse(part, ctx.clone(), depth + 1)?;
+                args.push(arg_id);
+            }
+        }
+        let id = self.push(ExprNode::Function {
+            name: name.into(),
+            args,
+            height: FunctionHeight::Elementwise,
+            options: None,
+        });
+        Some((id, out_dtype.map(str::to_owned)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parse_list_or_array_method(
+        &mut self,
+        namespace: &str,
+        method: &str,
+        expr: ExprId,
+        recv_dtype: Option<String>,
+        arguments: &str,
+        ctx: ParseScope,
+        depth: usize,
+    ) -> Option<(ExprId, Option<String>)> {
+        let is_array = namespace != "list";
+        let prefix = if is_array {
+            "ArrayFunction"
+        } else {
+            "ListFunction"
+        };
+        match method {
+            "concat" => {
+                // Every operand must have a known dtype so container vs scalar
+                // flattening (length_args / array_args) is unambiguous.
+                let mut operands = vec![(expr, recv_dtype?)];
+                if !arguments.is_empty() {
+                    let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                    if !rest.is_empty() {
+                        return None;
+                    }
+                    for part in parts {
+                        let (arg_id, arg_ty) = self.parse(part, ctx.clone(), depth + 1)?;
+                        operands.push((arg_id, arg_ty?));
+                    }
+                }
+                let mut args = Vec::with_capacity(operands.len());
+                let mut container_args = Vec::new();
+                let mut inner: Option<String> = None;
+                for (id, ty) in operands {
+                    let matches_container = (!is_array && ty.starts_with("List("))
+                        || (is_array && ty.starts_with("Array("));
+                    let elem_ty = if matches_container {
+                        container_args.push(id);
+                        strip_container_dtype(&ty)?
+                    } else {
+                        ty
+                    };
+                    if let Some(prev) = &inner {
+                        if prev == "Null" {
+                            inner = Some(elem_ty);
+                        } else if elem_ty != "Null" && prev != &elem_ty {
+                            inner = Some("Unknown".into());
+                        }
+                    } else {
+                        inner = Some(elem_ty);
+                    }
+                    args.push(id);
+                }
+                let elem_ty = inner.unwrap_or_else(|| "Unknown".into());
+                let out_dtype = if is_array {
+                    if container_args.is_empty() {
+                        format!("Array({elem_ty}, {})", args.len())
+                    } else {
+                        format!("Array({elem_ty}, 0)")
+                    }
+                } else {
+                    format!("List({elem_ty})")
+                };
+                let id = self.push(if is_array {
+                    ExprNode::ConcatArray {
+                        args,
+                        array_args: container_args,
+                    }
+                } else {
+                    ExprNode::ConcatList {
+                        args,
+                        length_args: container_args,
+                    }
+                });
+                Some((id, Some(out_dtype)))
+            }
+            "get" => {
+                let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                let [index] = parts.as_slice() else {
+                    return None;
+                };
+                if !rest.is_empty() {
+                    return None;
+                }
+                if is_array {
+                    // describe_plan omits null_on_oob; only accept proven in-bounds
+                    // fixed-array indices so OOB null_on_oob=True stays inferred.
+                    let n = index
+                        .strip_prefix("dyn int: ")
+                        .unwrap_or(index)
+                        .parse::<i64>()
+                        .ok()?;
+                    let width = recv_dtype.as_deref().and_then(parse_array_width)? as i64;
+                    if !(-width..width).contains(&n) {
+                        return None;
+                    }
+                }
+                let (idx_id, _) = self.parse(index, ctx, depth + 1)?;
+                let elem_ty = recv_dtype.as_deref().and_then(strip_container_dtype);
+                let id = self.push(ExprNode::Function {
+                    name: format!("{prefix}.Get"),
+                    args: vec![expr, idx_id],
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                });
+                Some((id, elem_ty))
+            }
+            "length" if arguments.is_empty() => {
+                let id = self.push(ExprNode::Function {
+                    name: format!("{prefix}.Length"),
+                    args: vec![expr],
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                });
+                Some((id, Some("UInt32".into())))
+            }
+            "sort" | "drop_nulls" | "reverse" if arguments.is_empty() => {
+                let op = match method {
+                    "sort" => "Sort",
+                    "drop_nulls" => "DropNulls",
+                    "reverse" => "Reverse",
+                    _ => unreachable!(),
+                };
+                let id = self.push(ExprNode::Function {
+                    name: format!("{prefix}.{op}"),
+                    args: vec![expr],
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                });
+                let out_dtype = if is_array && method == "drop_nulls" {
+                    recv_dtype
+                        .as_deref()
+                        .and_then(strip_container_dtype)
+                        .map(|ty| format!("List({ty})"))
+                } else {
+                    recv_dtype
+                };
+                Some((id, out_dtype))
+            }
+            "shift" | "slice" | "gather_every" | "gather" => {
+                let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                if !rest.is_empty() || parts.is_empty() {
+                    return None;
+                }
+                let mut args = vec![expr];
+                for part in parts {
+                    let (arg_id, _) = self.parse(part, ctx.clone(), depth + 1)?;
+                    args.push(arg_id);
+                }
+                let op = match method {
+                    "shift" => "Shift",
+                    "slice" => "Slice",
+                    "gather_every" => "GatherEvery",
+                    "gather" => "Gather",
+                    _ => unreachable!(),
+                };
+                let id = self.push(ExprNode::Function {
+                    name: format!("{prefix}.{op}"),
+                    args,
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                });
+                let out_dtype = if is_array && method != "shift" {
+                    None
+                } else {
+                    recv_dtype
+                };
+                Some((id, out_dtype))
+            }
+            "join" => {
+                let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                let [sep] = parts.as_slice() else {
+                    return None;
+                };
+                if !rest.is_empty() {
+                    return None;
+                }
+                let (sep_id, _) = self.parse(sep, ctx, depth + 1)?;
+                let id = self.push(ExprNode::Function {
+                    name: format!("{prefix}.Join"),
+                    args: vec![expr, sep_id],
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                });
+                Some((id, Some("String".into())))
+            }
+            "contains" => {
+                let (parts, rest) = split_expressions(arguments.strip_prefix('[')?);
+                let [item] = parts.as_slice() else {
+                    return None;
+                };
+                if !rest.is_empty() {
+                    return None;
+                }
+                let (item_id, _) = self.parse(item, ctx, depth + 1)?;
+                let id = self.push(ExprNode::Function {
+                    name: format!("{prefix}.Contains"),
+                    args: vec![expr, item_id],
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                });
+                Some((id, Some("Boolean".into())))
+            }
+            "sum" | "min" | "max" | "mean" | "median" | "n_unique" | "null_count" | "first"
+            | "last"
+                if arguments.is_empty() =>
+            {
+                let op = match method {
+                    "sum" => "Sum",
+                    "min" => "Min",
+                    "max" => "Max",
+                    "mean" => "Mean",
+                    "median" => "Median",
+                    "n_unique" => "NUnique",
+                    "null_count" => "NullCount",
+                    "first" => "First",
+                    "last" => "Last",
+                    _ => unreachable!(),
+                };
+                let elem_ty = recv_dtype.as_deref().and_then(strip_container_dtype);
+                let out_dtype = match method {
+                    "sum" | "n_unique" | "null_count" => None,
+                    "mean" | "median" => Some("Float64".into()),
+                    _ => elem_ty,
+                };
+                let id = self.push(ExprNode::Function {
+                    name: format!("{prefix}.{op}"),
+                    args: vec![expr],
+                    height: FunctionHeight::Elementwise,
+                    options: None,
+                });
+                Some((id, out_dtype))
+            }
+            _ => None,
+        }
+    }
+
+    fn try_parse_when(
+        &mut self,
+        display: &str,
+        ctx: &ParseScope,
+        depth: usize,
+    ) -> Option<(ExprId, Option<String>)> {
+        let mask = display.strip_prefix("when(")?;
+        let last_dot = last_top_level_dot(display)?;
+        if !display[last_dot..].starts_with(".otherwise(") || !display.ends_with(')') {
+            return None;
+        }
+        let find_close = |start: usize| {
+            let mut nesting = 0usize;
             punctuation(&mask[start..]).find_map(|(i, ch)| match ch {
-                '(' => {
-                    depth += 1;
+                '(' | '[' | '{' => {
+                    nesting += 1;
                     None
                 }
-                ')' if depth == 0 => Some(start + i),
-                ')' => {
-                    depth -= 1;
+                ')' if nesting == 0 => Some(start + i),
+                ')' | ']' | '}' => {
+                    nesting = nesting.checked_sub(1)?;
                     None
                 }
                 _ => None,
             })
         };
-        let pred_end = argument(0)?;
-        let then = ").then(";
-        let other = ").otherwise(";
-        mask[pred_end..].strip_prefix(then)?;
-        let arm_start = pred_end + then.len();
-        let arm_end = argument(arm_start)?;
-        let fallback = mask[arm_end..].strip_prefix(other)?.strip_suffix(')')?;
-        let (predicate, _) = recover_collection(&mask[..pred_end], scope, nodes, depth + 1)?;
-        let (truthy, ty) = recover_collection(&mask[arm_start..arm_end], scope, nodes, depth + 1)?;
-        let (falsy, dtype) = if let Some(dtype) = fallback
-            .strip_prefix("null.cast(")
-            .and_then(|s| s.strip_suffix(')'))
-        {
-            if dtype != ty && ty != "List(Null)" {
-                return None;
-            }
-            nodes.push(ExprNode::Literal {
-                value: "None".into(),
-                dtype: dtype.into(),
-                non_null: Some(false),
-                known_len: None,
-                is_series: false,
-                all_null: false,
-            });
-            (nodes.len() - 1, dtype.to_owned())
-        } else {
-            let (other, dtype) = recover_collection(fallback, scope, nodes, depth + 1)?;
-            if dtype != ty && ty != "List(Null)" && dtype != "List(Null)" {
-                return None;
-            }
-            (other, dtype)
-        };
-        nodes.push(ExprNode::Ternary {
+        let pred_end = find_close(0)?;
+        let then_kw = ").then(";
+        let otherwise_kw = ").otherwise(";
+        if !mask[pred_end..].starts_with(then_kw) {
+            return None;
+        }
+        let arm_start = pred_end + then_kw.len();
+        let arm_end = find_close(arm_start)?;
+        let fallback = mask[arm_end..]
+            .strip_prefix(otherwise_kw)?
+            .strip_suffix(')')?;
+        let (predicate, _) = self.parse(&mask[..pred_end], ctx.clone(), depth + 1)?;
+        let (truthy, truthy_ty) = self.parse(&mask[arm_start..arm_end], ctx.clone(), depth + 1)?;
+        let (falsy, falsy_ty) = self.parse(fallback, ctx.clone(), depth + 1)?;
+        let out_dtype = merge_recovered_dtypes(truthy_ty, falsy_ty);
+        let id = self.push(ExprNode::Ternary {
             predicate,
             truthy,
             falsy,
         });
-        return Some((nodes.len() - 1, dtype));
+        Some((id, out_dtype))
     }
-    let (prefix, args) = display.split_at(dot?);
-    let args = args.strip_prefix('.')?.strip_suffix(')')?;
-    let (recv, ns) = prefix.rsplit_once('.')?;
-    let array = match ns {
-        "arr" | "array" => true,
-        "list" => false,
-        _ => return None,
-    };
-    let args = args.strip_prefix("concat(")?;
-    let mut operands = vec![recv];
-    if !args.is_empty() {
-        let (parts, rest) = split_expressions(args.strip_prefix('[')?);
-        if !rest.is_empty() {
+
+    fn extract_named_expr(&self, id: ExprId) -> Option<(String, ExprId)> {
+        if let ExprNode::Alias { expr, name } = &self.nodes[id] {
+            return Some((name.clone(), *expr));
+        }
+        let name = self.infer_output_name(id, 0)?;
+        Some((name, id))
+    }
+
+    fn infer_output_name(&self, id: ExprId, depth: usize) -> Option<String> {
+        if depth >= 64 {
             return None;
         }
-        operands.extend(parts);
+        match &self.nodes[id] {
+            ExprNode::Column(name) | ExprNode::Field(name) => Some(name.clone()),
+            ExprNode::StructField { name, .. } | ExprNode::Alias { name, .. } => Some(name.clone()),
+            ExprNode::Literal {
+                is_series: false, ..
+            } => Some("literal".into()),
+            ExprNode::Len => Some("len".into()),
+            ExprNode::Cast { expr, .. }
+            | ExprNode::Sort { expr, .. }
+            | ExprNode::SortBy { expr, .. }
+            | ExprNode::TopKBy { expr, .. }
+            | ExprNode::Filter { input: expr, .. }
+            | ExprNode::Gather { expr, .. }
+            | ExprNode::Slice { input: expr, .. }
+            | ExprNode::Explode { expr, .. }
+            | ExprNode::MinMaxBy { expr, .. }
+            | ExprNode::ListEval { input: expr, .. }
+            | ExprNode::ListAgg { input: expr, .. }
+            | ExprNode::StructEval { expr, .. }
+            | ExprNode::BinaryExpr { left: expr, .. }
+            | ExprNode::Ternary { truthy: expr, .. } => self.infer_output_name(*expr, depth + 1),
+            ExprNode::Agg { args, .. }
+            | ExprNode::Function { args, .. }
+            | ExprNode::ConcatList { args, .. }
+            | ExprNode::ConcatArray { args, .. } => args
+                .first()
+                .and_then(|&arg| self.infer_output_name(arg, depth + 1)),
+            _ => None,
+        }
     }
-    let mut ids = Vec::new();
-    let mut inner = None;
-    let mut length_args = Vec::new();
-    for op in operands {
-        let (id, ty) = recover_collection(op, scope, nodes, depth + 1)?;
-        // A flattened operand or heterogeneous arguments need Polars' resolved dtype.
-        let ty = if !array && ty.starts_with("List(") {
-            length_args.push(id);
-            ty.strip_prefix("List(")?.strip_suffix(')')?.to_owned()
+}
+
+fn displayed_field(display: &str) -> Option<String> {
+    let (name, end) = quoted(display.strip_prefix("field(")?)?;
+    (display.get(6 + end..) == Some(")")).then_some(name)
+}
+
+fn parse_array_width(dtype: &str) -> Option<usize> {
+    let inner = dtype.strip_prefix("Array(")?.strip_suffix(')')?;
+    if let Some((_, shape)) = inner.rsplit_once(", shape=(") {
+        shape.split(',').next()?.parse().ok()
+    } else {
+        inner.rsplit_once(", ")?.1.parse().ok()
+    }
+}
+
+fn merge_recovered_dtypes(left: Option<String>, right: Option<String>) -> Option<String> {
+    match (left, right) {
+        (Some(l), Some(r)) if l == r => Some(l),
+        (Some(l), Some(r)) if r == "Null" || r == "List(Null)" => Some(l),
+        (Some(l), Some(r)) if l == "Null" || l == "List(Null)" => Some(r),
+        _ => None,
+    }
+}
+
+fn wraps_entire_expr(display: &str) -> bool {
+    let mut nesting = 0usize;
+    for (pos, ch) in punctuation(display) {
+        match ch {
+            '(' | '[' | '{' => nesting += 1,
+            ')' | ']' | '}' => {
+                let Some(next) = nesting.checked_sub(1) else {
+                    return false;
+                };
+                nesting = next;
+                if nesting == 0 {
+                    return pos + 1 == display.len() && ch == ')';
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn outermost_call_open(display: &str) -> Option<usize> {
+    if !display.ends_with(')') {
+        return None;
+    }
+    let mut nesting = 0usize;
+    let mut open = None;
+    for (pos, ch) in punctuation(display) {
+        match ch {
+            '(' | '[' | '{' => {
+                if nesting == 0 && ch == '(' {
+                    open = Some(pos);
+                }
+                nesting += 1;
+            }
+            ')' | ']' | '}' => {
+                nesting = nesting.checked_sub(1)?;
+            }
+            _ => {}
+        }
+    }
+    (nesting == 0).then_some(open).flatten()
+}
+
+fn last_top_level_dot(expr: &str) -> Option<usize> {
+    let mut nesting = 0usize;
+    let mut dot = None;
+    for (pos, ch) in punctuation(expr) {
+        match ch {
+            '(' | '[' | '{' => nesting += 1,
+            ')' | ']' | '}' => nesting = nesting.checked_sub(1)?,
+            '.' if nesting == 0 => dot = Some(pos),
+            _ => {}
+        }
+    }
+    (nesting == 0).then_some(dot).flatten()
+}
+
+fn split_namespace(expr: &str) -> (&str, &str) {
+    if let Some(pos) = last_top_level_dot(expr) {
+        let suffix = &expr[pos + 1..];
+        if matches!(
+            suffix,
+            "bin" | "cat" | "str" | "dt" | "list" | "arr" | "array" | "struct"
+        ) {
+            return (&expr[..pos], suffix);
+        }
+    }
+    (expr, "")
+}
+
+fn parse_list_literal(display: &str) -> Option<(usize, String)> {
+    if !display.starts_with('[') || !display.ends_with(']') {
+        return None;
+    }
+    if let Ok(items) = serde_json::from_str::<Vec<Value>>(display) {
+        let dtype = if items.is_empty() {
+            "List(Null)".into()
         } else {
-            ty
+            "List(Unknown)".into()
         };
-        if (array && ty.starts_with("Array(")) || inner.as_ref().is_some_and(|prior| prior != &ty) {
-            return None;
-        }
-        inner = Some(ty);
-        ids.push(id);
+        return Some((items.len(), dtype));
     }
-    let ty = inner?;
-    let dtype = if array {
-        format!("Array({ty}, {})", ids.len())
+    let inner = display.strip_prefix('[')?.strip_suffix(']')?.trim();
+    if inner.is_empty() {
+        return Some((0, "List(Null)".into()));
+    }
+    let (parts, rest) = split_expressions(display.strip_prefix('[')?);
+    if !rest.is_empty() || parts.is_empty() {
+        return None;
+    }
+    if parts.iter().all(|part| is_display_scalar(part)) {
+        Some((parts.len(), "List(Unknown)".into()))
     } else {
-        format!("List({ty})")
-    };
-    nodes.push(if array {
-        ExprNode::ConcatArray {
-            args: ids,
-            array_args: vec![],
-        }
-    } else {
-        ExprNode::ConcatList {
-            args: ids,
-            length_args,
-        }
-    });
-    Some((nodes.len() - 1, dtype))
+        None
+    }
 }
 
 // Polars exposes these built-ins in explain(), but its visitor omits their
@@ -3900,39 +5835,151 @@ fn recover_builtin(
 
 fn displayed_binary(display: &str) -> Option<(&str, &str, &str)> {
     let mut nesting = 0usize;
-    let mut binary = None;
+    let mut best: Option<(u8, usize, &'static str, &str)> = None;
     for (index, ch) in punctuation(display) {
         match ch {
             '(' | '[' | '{' => nesting += 1,
             ')' | ']' | '}' => nesting = nesting.checked_sub(1)?,
-            ' ' if nesting == 0 && binary.is_none() => {
-                let Some((op, right)) = display[index + 1..].split_once(' ') else {
+            ' ' if nesting == 0 => {
+                let Some((op_tok, right)) = display[index + 1..].split_once(' ') else {
                     continue;
                 };
-                let op = match op {
-                    "+" => "Plus",
-                    "-" => "Minus",
-                    "*" => "Multiply",
-                    "/" => "TrueDivide",
-                    "//" => "FloorDivide",
-                    "%" => "Modulus",
-                    "==" => "Eq",
-                    "!=" => "NotEq",
-                    ">" => "Gt",
-                    ">=" => "GtEq",
-                    "<" => "Lt",
-                    "<=" => "LtEq",
+                let (prec, op) = match op_tok {
+                    "|" => (1, "Or"),
+                    "^" => (1, "Xor"),
+                    "&" => (2, "And"),
+                    "==" => (3, "Eq"),
+                    "!=" => (3, "NotEq"),
+                    "==v" => (3, "EqValidity"),
+                    "!=v" => (3, "NotEqValidity"),
+                    ">" => (3, "Gt"),
+                    ">=" => (3, "GtEq"),
+                    "<" => (3, "Lt"),
+                    "<=" => (3, "LtEq"),
+                    "+" => (4, "Plus"),
+                    "-" => (4, "Minus"),
+                    "*" => (5, "Multiply"),
+                    "/" => (5, "TrueDivide"),
+                    "//" => (5, "FloorDivide"),
+                    "%" => (5, "Modulus"),
                     _ => continue,
                 };
-                binary = Some((&display[..index], op, right));
+                // Pick lowest precedence; ties broken right-to-left (left-associative).
+                if best.is_none_or(|(best_prec, ..)| prec <= best_prec) {
+                    best = Some((prec, index, op, right));
+                }
             }
             _ => {}
         }
     }
-    binary.filter(|_| nesting == 0)
+    if nesting != 0 {
+        return None;
+    }
+    best.map(|(_, index, op, right)| (&display[..index], op, right))
+}
+
+fn is_date_literal(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn is_time_literal(text: &str) -> bool {
+    let (hms, frac) = match text.split_once('.') {
+        Some((h, f)) => (h, Some(f)),
+        None => (text, None),
+    };
+    let b = hms.as_bytes();
+    b.len() == 8
+        && b[2] == b':'
+        && b[5] == b':'
+        && b[0..2].iter().all(u8::is_ascii_digit)
+        && b[3..5].iter().all(u8::is_ascii_digit)
+        && b[6..8].iter().all(u8::is_ascii_digit)
+        && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|c| c.is_ascii_digit()))
+}
+
+fn is_datetime_literal(text: &str) -> bool {
+    let Some((date_part, rest)) = text.split_once(' ').or_else(|| text.split_once('T')) else {
+        return false;
+    };
+    if !is_date_literal(date_part) {
+        return false;
+    }
+    let (time_part, tz_part) = match rest.split_once(' ') {
+        Some((t, tz)) => (t, Some(tz)),
+        None => (rest, None),
+    };
+    if let Some(tz) = tz_part {
+        let valid_tz = !tz.is_empty()
+            && tz.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b':')
+            })
+            && (tz.as_bytes()[0].is_ascii_alphabetic()
+                || ((tz.starts_with('+') || tz.starts_with('-'))
+                    && tz.len() >= 3
+                    && tz.as_bytes()[1].is_ascii_digit()));
+        if !valid_tz {
+            return false;
+        }
+    }
+    let time_part = time_part.strip_suffix('Z').unwrap_or(time_part);
+    is_time_literal(time_part)
+}
+
+fn is_duration_literal(text: &str) -> bool {
+    let text = text.strip_prefix('-').unwrap_or(text);
+    for unit in ["ns", "us", "ms", "s", "m", "h", "d", "w"] {
+        if let Some(num) = text.strip_suffix(unit) {
+            return !num.is_empty() && num.bytes().all(|c| c.is_ascii_digit());
+        }
+    }
+    false
+}
+
+fn is_single_quoted_string(text: &str) -> bool {
+    if quoted(text).is_some_and(|(_, end)| end == text.len()) {
+        return true;
+    }
+    text.len() >= 2
+        && text.starts_with('"')
+        && text.ends_with('"')
+        && punctuation(text).next().is_none()
 }
 
 fn displayed_literal_dtype(display: &str) -> &'static str {
+    if let Some(rest) = display.strip_prefix("dyn ") {
+        if let Some((kind, _)) = rest.split_once(": ") {
+            return match kind {
+                "int" => "Int128",
+                "float" => "Float64",
+                "str" => "String",
+                _ => "",
+            };
+        }
+    }
+    if display.starts_with("b\"") && is_single_quoted_string(&display[1..]) {
+        return "Binary";
+    }
+    if is_single_quoted_string(display) {
+        return "String";
+    }
+    if is_date_literal(display) {
+        return "Date";
+    }
+    if is_time_literal(display) {
+        return "Time";
+    }
+    if is_datetime_literal(display) {
+        return "Datetime";
+    }
+    if is_duration_literal(display) {
+        return "Duration";
+    }
     let value = display.rsplit(": ").next().unwrap_or(display);
     if value.parse::<i128>().is_ok() {
         "Int128"
@@ -3949,7 +5996,14 @@ fn displayed_literal_dtype(display: &str) -> &'static str {
 
 fn is_display_scalar(display: &str) -> bool {
     let text = display.strip_prefix('b').unwrap_or(display);
-    if quoted(text).is_some_and(|(_, end)| end == text.len()) {
+    if is_single_quoted_string(text) {
+        return true;
+    }
+    if is_date_literal(display)
+        || is_time_literal(display)
+        || is_datetime_literal(display)
+        || is_duration_literal(display)
+    {
         return true;
     }
     let value = display
@@ -4050,5 +6104,63 @@ mod display_tests {
         let lines = |text: &str| punctuation(text).filter(|(_, ch)| *ch == '\n').count();
         assert_eq!(lines("\"a\\\"\nb\"\n"), 1);
         assert_eq!(lines("\"a\\\\\"\n\"b\"\n"), 2);
+    }
+
+    #[test]
+    fn list_eval_parser_rejects_udfs_gather_every_and_ambiguous_struct_fields() {
+        let scope = [
+            super::FieldSchema {
+                name: "xs".into(),
+                dtype: "List(Int64)".into(),
+                children: vec![],
+            },
+            super::FieldSchema {
+                name: "arrs".into(),
+                dtype: "List(Array(Int64, 2))".into(),
+                children: vec![],
+            },
+            super::FieldSchema {
+                name: "structs".into(),
+                dtype: r#"List(Struct({"a": Int64, "bad)name": String}))"#.into(),
+                children: vec![],
+            },
+        ];
+        for rejected in [
+            r#"col("xs").list.eval(element().python_udf())"#,
+            r#"col("xs").list.eval(element().gather_every())"#,
+            r#"col("arrs").list.eval(element().arr.get([dyn int: 5]))"#,
+            r#"col("structs").list.eval(element().struct.field_by_name(bad)name)())"#,
+            r#"col("xs").over(partition_by: [col("xs")]).list.eval(element())"#,
+        ] {
+            let mut nodes = Vec::new();
+            assert!(
+                super::recover_list_eval_exact(rejected, &scope, &mut nodes).is_none(),
+                "expected rejection for {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_eval_parser_handles_regex_escapes_and_operator_precedence() {
+        let scope = [super::FieldSchema {
+            name: "xs".into(),
+            dtype: "List(String)".into(),
+            children: vec![],
+        }];
+        let mut nodes = Vec::new();
+        let root = super::recover_list_eval_exact(
+            r#"col("xs").list.eval(element().str.replace_all(["\s+", ""]))"#,
+            &scope,
+            &mut nodes,
+        );
+        assert!(root.is_some());
+
+        // Precedence: `==` binds tighter than `&`, `&` binds tighter than `|`
+        let (left, op, right) =
+            super::displayed_binary(r#"element() == "a" | element() == "b" & element() != "c""#)
+                .unwrap();
+        assert_eq!(op, "Or");
+        assert_eq!(left, r#"element() == "a""#);
+        assert_eq!(right, r#"element() == "b" & element() != "c""#);
     }
 }
