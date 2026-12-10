@@ -260,6 +260,37 @@ impl Provenance {
                     .map(|field| (field.name.clone(), self.clone().with_source_members(field)))
                     .collect(),
             ));
+            return self;
+        }
+        self.with_source_dtype(&field.dtype)
+    }
+
+    fn with_source_dtype(mut self, dtype: &str) -> Self {
+        if dtype == "Null" {
+            return Self::all_null();
+        }
+        if let Some(fields) = super::expr::display_struct_fields(dtype) {
+            if let Some(fields) = fields.collect::<Option<Vec<_>>>() {
+                if !fields.is_empty() {
+                    self.members = Some(Rc::new(
+                        fields
+                            .into_iter()
+                            .map(|(name, child_dtype)| {
+                                (name, self.clone().with_source_dtype(child_dtype))
+                            })
+                            .collect(),
+                    ));
+                    return self;
+                }
+            }
+        }
+        if let Some(inner) = super::expr::container_inner(dtype) {
+            if inner_dtype_has_struct(inner) {
+                let mut elem = self.clone().with_source_dtype(inner);
+                elem.outer_non_null = false;
+                elem.outer_nulls = None;
+                self.element = Some(Rc::new(elem));
+            }
         }
         self
     }
@@ -968,7 +999,12 @@ impl Provenance {
                 slots => Some(Rc::new(Self::merge_choices(slots.iter().cloned()))),
             });
         let element = element.or_else(|| {
-            let mut present = parts.iter().filter(|p| !p.outer_all_null);
+            let has_non_empty = parts
+                .iter()
+                .any(|p| !p.outer_all_null && p.fixed_list_len != Some(0));
+            let mut present = parts
+                .iter()
+                .filter(|p| !p.outer_all_null && (!has_non_empty || p.fixed_list_len != Some(0)));
             let first = present.next()?.element.as_deref()?.clone();
             let others = present
                 .map(|p| p.element.as_deref().cloned())
@@ -1138,6 +1174,9 @@ impl Provenance {
         }
         if let Some(member) = &mut self.opaque_members {
             Rc::make_mut(member).mark_inferred();
+        }
+        if let Some(element) = &mut self.element {
+            Rc::make_mut(element).mark_inferred();
         }
     }
 
@@ -1628,7 +1667,14 @@ impl Provenance {
     pub fn with_aggregated_null_paths(mut self, value: &Self) -> Self {
         let mut replacements = BTreeMap::new();
         for (path, steps) in &value.paths {
-            if path.kind == Direct && steps.iter().any(|step| step.subtype == Some(Aggregation)) {
+            if path.kind == Direct
+                && steps.iter().any(|step| {
+                    matches!(
+                        step.subtype,
+                        Some(Aggregation | TransformationSubtype::Transformation)
+                    )
+                })
+            {
                 let unmasked = Path {
                     source: path.source.clone(),
                     kind: Direct,
@@ -1659,6 +1705,47 @@ impl Provenance {
             append_steps(self.paths.entry(path).or_default(), steps);
         }
         self
+    }
+
+    pub fn covers_provenance(&self, other: &Self) -> bool {
+        if (other.inferred && !self.inferred)
+            || (other.file_origin != FileOrigin::None && self.file_origin != other.file_origin)
+            || other.nullability.is_some()
+            || other.exposed_nullability.is_some()
+            || other.null_padding.is_some()
+            || other.zero_padding.is_some()
+        {
+            return false;
+        }
+        other.paths.keys().all(|path| match path.kind {
+            Direct => self
+                .paths
+                .keys()
+                .any(|existing| existing.kind == Direct && existing.source == path.source),
+            Indirect => self.paths.contains_key(path),
+        })
+    }
+
+    pub fn with_list_null_control(self, nulls: &Self, desc: &str) -> Self {
+        let mut matched = Self::default();
+        let mut unmatched = nulls.clone();
+        matched.inferred = nulls.inferred;
+        matched.file_origin = nulls.file_origin.clone();
+        unmatched.paths.retain(|path, steps| {
+            if path.kind == Direct
+                && self
+                    .paths
+                    .keys()
+                    .any(|existing| existing.kind == Direct && existing.source == path.source)
+            {
+                matched.paths.insert(path.clone(), steps.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let control = Self::merge([matched, unmatched.direct_as_control(None, desc)]);
+        self.with_control(&control)
     }
 
     pub fn observe_nulls(mut self) -> Self {
@@ -2074,4 +2161,11 @@ pub(super) fn normalize(deps: &mut Vec<InputFieldDep>) {
             false
         }
     });
+}
+
+fn inner_dtype_has_struct(dtype: &str) -> bool {
+    if dtype.starts_with("Struct({") {
+        return true;
+    }
+    super::expr::container_inner(dtype).is_some_and(inner_dtype_has_struct)
 }

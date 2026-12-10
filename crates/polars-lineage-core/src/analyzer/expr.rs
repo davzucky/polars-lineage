@@ -143,17 +143,21 @@ impl ProjectionHeight {
 type ScopedExpr = (ExprId, bool);
 
 #[derive(Clone)]
-struct ListElement {
+struct ListElement<'a> {
     value: Provenance,
     exact: ExactDtypes,
+    dtypes: Vec<DtypeSource<'a>>,
+    struct_fields: Option<StructLayout<'a>>,
 }
 
 type ExactDtypes = Vec<BTreeSet<ExactDtype>>;
 
-struct ListAggregation {
+struct ListAggregation<'a> {
     fixed_result: bool,
     exact: ExactDtypes,
     broadcast_height: Option<Provenance>,
+    element_dtypes: Vec<DtypeSource<'a>>,
+    element_struct_fields: Option<StructLayout<'a>>,
 }
 
 struct WindowBody {
@@ -262,6 +266,10 @@ type EnteredScope<'a> = (Box<Expressions<'a>>, Vec<ScopedExpr>, ScopedEval);
 
 enum ScopedEval {
     ListAgg {
+        expr: ExprId,
+        function: ExprId,
+    },
+    ListEval {
         expr: ExprId,
         function: ExprId,
     },
@@ -427,14 +435,14 @@ pub(super) struct Expressions<'a> {
     collected_heights: Option<&'a CollectedHeights>,
     exact_heights: BTreeMap<ScopedExpr, Option<usize>>,
     integer_dtypes: BTreeMap<ExprId, &'a str>,
-    element: Option<ListElement>,
+    element: Option<ListElement<'a>>,
     struct_scope: Option<Rc<StructScope<'a>>>,
     nonempty_group: bool,
     scoped_rows: bool,
     window_heights: BTreeMap<ScopedExpr, ProjectionHeight>,
     window_exact: BTreeMap<ScopedExpr, ExactDtypes>,
     window_rows: BTreeMap<ScopedExpr, Rc<RowSources>>,
-    list_aggregations: BTreeMap<ScopedExpr, ListAggregation>,
+    list_aggregations: BTreeMap<ScopedExpr, ListAggregation<'a>>,
     struct_evals: BTreeMap<ScopedExpr, StructEvalSummary<'a>>,
     struct_rows: BTreeMap<ScopedExpr, StructRows>,
     distinct_rows: BTreeMap<ScopedExpr, (Provenance, bool, bool)>,
@@ -816,7 +824,9 @@ impl<'a> Expressions<'a> {
                 (root, self.nonempty_group),
                 |id| self.memo.contains_key(&id) || seen.contains(&id),
                 |(id, grouped)| {
-                    if let ExprNode::ListAgg { input, .. } = self.expression(id)? {
+                    if let ExprNode::ListAgg { input, .. } | ExprNode::ListEval { input, .. } =
+                        self.expression(id)?
+                    {
                         return Ok(vec![(*input, grouped)]);
                     }
                     if let ExprNode::StructEval { expr, .. } = self.expression(id)? {
@@ -1307,7 +1317,8 @@ impl<'a> Expressions<'a> {
 
     fn enter_scoped_eval(&self, expr: ExprId) -> Result<Option<EnteredScope<'a>>, LineageError> {
         match self.expression(expr)? {
-            ExprNode::ListAgg { input, function } => {
+            ExprNode::ListAgg { input, function } | ExprNode::ListEval { input, function } => {
+                let is_eval = matches!(self.expression(expr)?, ExprNode::ListEval { .. });
                 let (input, function) = (*input, *function);
                 let (rows, element) = self.list_agg_scope(expr, input);
                 let mut inner = Box::new(Self::with_rows(
@@ -1323,11 +1334,12 @@ impl<'a> Expressions<'a> {
                 inner.scoped_rows = true;
                 inner.nonempty_group = false;
                 let inner_order = inner.evaluation_order(function)?;
-                Ok(Some((
-                    inner,
-                    inner_order,
-                    ScopedEval::ListAgg { expr, function },
-                )))
+                let scope = if is_eval {
+                    ScopedEval::ListEval { expr, function }
+                } else {
+                    ScopedEval::ListAgg { expr, function }
+                };
+                Ok(Some((inner, inner_order, scope)))
             }
             ExprNode::Window {
                 function, rolling, ..
@@ -1426,12 +1438,29 @@ impl<'a> Expressions<'a> {
                 let receiver = self.get(input);
                 let (general, mut aggregation) =
                     inner.list_agg_result(function, receiver.clone())?;
-                let fixed = inner.fixed_list_body(function, &receiver)?;
+                let fixed = inner.fixed_list_body(function, &receiver, false)?;
                 aggregation.fixed_result = fixed.is_some()
                     || (receiver.list_elements.is_some()
                         && matches!(inner.expression(function)?, ExprNode::Agg { name, args }
                         if matches!(name.as_str(), "sum" | "min" | "max" | "mean")
                         && matches!(args.as_slice(), [arg] if matches!(inner.expression(*arg)?, ExprNode::Element))));
+                let value = fixed.unwrap_or(general);
+                let key = (expr, self.nonempty_group);
+                self.list_aggregations.insert(key, aggregation);
+                self.record_exact_height(expr)?;
+                self.memo.insert(key, Rc::new(value));
+                self.record_alignment(expr)?;
+                Ok(expr)
+            }
+            ScopedEval::ListEval { expr, function } => {
+                let ExprNode::ListEval { input, .. } = *self.expression(expr)? else {
+                    unreachable!();
+                };
+                let receiver = self.get(input);
+                let (general, mut aggregation) =
+                    inner.list_eval_result(function, receiver.clone())?;
+                let fixed = inner.fixed_list_body(function, &receiver, true)?;
+                aggregation.fixed_result = fixed.is_some();
                 let value = fixed.unwrap_or(general);
                 let key = (expr, self.nonempty_group);
                 self.list_aggregations.insert(key, aggregation);
@@ -1516,8 +1545,9 @@ impl<'a> Expressions<'a> {
         Ok(())
     }
 
-    fn list_agg_scope(&self, id: ExprId, input: ExprId) -> (RowSources, Option<ListElement>) {
+    fn list_agg_scope(&self, id: ExprId, input: ExprId) -> (RowSources, Option<ListElement<'a>>) {
         let exact = self.exact_dtypes(input, 1);
+        let (dtypes, struct_fields) = self.element_dtype_info(input);
         let mut value = self.get(input);
         let length = value.list_length().observe_nulls().without_row_order();
         let ordering = if value.list_order.is_empty() {
@@ -1535,22 +1565,291 @@ impl<'a> Expressions<'a> {
             &OrderEpoch::ScopedInput(self.node, id, self.nonempty_group),
             &ordering,
         );
-        // The outer list's null mask and permutation belong to the receiver.
-        // An element can be null even when every outer list is present.
-        value = value
-            .with_list_length(None)
-            .without_row_order()
-            .with_control(&length);
-        value.element = None;
-        value.list_elements = None;
-        value.alternative_slots = None;
-        value.fixed_list_len = None;
-        value.max_known_len = None;
-        value.shift_padding = 0;
-        value.invalidate_positional_nulls();
-        value.outer_non_null = false;
-        value.outer_nulls = None;
-        (rows, Some(ListElement { value, exact }))
+        let elem_value = if let Some(elem) = value.element.take() {
+            let mut elem = elem.as_ref().clone().without_row_order();
+            elem.invalidate_positional_nulls();
+            elem.mask_identity = None;
+            elem.is_frame_constant_scalar = false;
+            if elem.list_order.is_empty() && !value.list_order.is_empty() {
+                elem.list_order = std::mem::take(&mut value.list_order);
+            }
+            if value.inferred {
+                elem.mark_inferred();
+            }
+            elem
+        } else {
+            // The outer list's null mask and permutation belong to the receiver.
+            // An element can be null even when every outer list is present.
+            value = value
+                .with_list_length(None)
+                .without_row_order()
+                .with_control(&length);
+            value.element = None;
+            value.list_elements = None;
+            value.alternative_slots = None;
+            value.fixed_list_len = None;
+            value.max_known_len = None;
+            value.shift_padding = 0;
+            value.invalidate_positional_nulls();
+            value.outer_non_null = false;
+            value.outer_nulls = None;
+            value
+        };
+        (
+            rows,
+            Some(ListElement {
+                value: elem_value,
+                exact,
+                dtypes,
+                struct_fields,
+            }),
+        )
+    }
+
+    fn scope_independent_dtypes(
+        &self,
+        sources: Vec<DtypeSource<'a>>,
+    ) -> Option<Vec<DtypeSource<'a>>> {
+        let resolved = self.dtype_sources(sources, self.nonempty_group)?;
+        if resolved.is_empty() {
+            return None;
+        }
+        let all_independent = resolved.iter().all(|src| match src {
+            DtypeSource::Display(_) | DtypeSource::Field(_) => true,
+            DtypeSource::Expr(id) => matches!(
+                self.unaliased(*id),
+                Ok(ExprNode::Column(_) | ExprNode::Literal { .. } | ExprNode::Cast { .. })
+            ),
+        });
+        all_independent.then_some(resolved)
+    }
+
+    fn resolved_struct_layout(&self, root: ExprId) -> Option<StructLayout<'a>> {
+        let layout = self.struct_dtype_fields(vec![DtypeSource::Expr(root)])?;
+        let mut resolved = Vec::with_capacity(layout.len());
+        for (name, srcs) in layout {
+            let safe = self.scope_independent_dtypes(srcs)?;
+            resolved.push((name, safe));
+        }
+        Some(resolved)
+    }
+
+    fn element_dtype_info(
+        &self,
+        input: ExprId,
+    ) -> (Vec<DtypeSource<'a>>, Option<StructLayout<'a>>) {
+        let mut dtypes = Vec::new();
+        let mut dtypes_failed = false;
+        let mut layout: Option<StructLayout<'a>> = None;
+        let mut layout_failed = false;
+        let Some(sources) = self.dtype_sources(vec![DtypeSource::Expr(input)], self.nonempty_group)
+        else {
+            return (Vec::new(), None);
+        };
+        let mut pending = sources;
+        let mut visited = BTreeSet::new();
+        while let Some(source) = pending.pop() {
+            match source {
+                DtypeSource::Field(field) => {
+                    if let Some(inner) = container_inner(&field.dtype) {
+                        dtypes.push(DtypeSource::Display(inner));
+                        if !layout_failed {
+                            if let Some(fields) =
+                                self.struct_dtype_fields(vec![DtypeSource::Display(inner)])
+                            {
+                                merge_struct_layout(&mut layout, fields, &mut layout_failed);
+                            } else {
+                                layout_failed = true;
+                            }
+                        }
+                    } else {
+                        dtypes_failed = true;
+                        layout_failed = true;
+                    }
+                }
+                DtypeSource::Display(dtype) => {
+                    if let Some(inner) = container_inner(dtype) {
+                        dtypes.push(DtypeSource::Display(inner));
+                        if !layout_failed {
+                            if let Some(fields) =
+                                self.struct_dtype_fields(vec![DtypeSource::Display(inner)])
+                            {
+                                merge_struct_layout(&mut layout, fields, &mut layout_failed);
+                            } else {
+                                layout_failed = true;
+                            }
+                        }
+                    } else {
+                        dtypes_failed = true;
+                        layout_failed = true;
+                    }
+                }
+                DtypeSource::Expr(id) => {
+                    let Ok(base) = self.unaliased_id(id) else {
+                        dtypes_failed = true;
+                        layout_failed = true;
+                        continue;
+                    };
+                    if !visited.insert(base) {
+                        continue;
+                    }
+                    let Ok(node) = self.expression(base) else {
+                        dtypes_failed = true;
+                        layout_failed = true;
+                        continue;
+                    };
+                    match node {
+                        ExprNode::Literal {
+                            dtype,
+                            known_len: Some(0),
+                            is_series: false,
+                            ..
+                        } if dtype == "List(Null)" => {
+                            // Empty list literals contribute no element types.
+                        }
+                        ExprNode::Cast { dtype, .. } | ExprNode::Literal { dtype, .. } => {
+                            if let Some(inner) = container_inner(dtype) {
+                                dtypes.push(DtypeSource::Display(inner));
+                                if !layout_failed {
+                                    if let Some(fields) =
+                                        self.struct_dtype_fields(vec![DtypeSource::Display(inner)])
+                                    {
+                                        merge_struct_layout(
+                                            &mut layout,
+                                            fields,
+                                            &mut layout_failed,
+                                        );
+                                    } else {
+                                        layout_failed = true;
+                                    }
+                                }
+                            } else {
+                                dtypes_failed = true;
+                                layout_failed = true;
+                            }
+                        }
+                        ExprNode::ConcatList { args, length_args } => {
+                            for &arg in args {
+                                if length_args.contains(&arg) {
+                                    if let Some(nested) = self.dtype_sources(
+                                        vec![DtypeSource::Expr(arg)],
+                                        self.nonempty_group,
+                                    ) {
+                                        pending.extend(nested);
+                                    } else {
+                                        dtypes_failed = true;
+                                        layout_failed = true;
+                                    }
+                                } else {
+                                    if !dtypes_failed {
+                                        if let Some(resolved) = self
+                                            .scope_independent_dtypes(vec![DtypeSource::Expr(arg)])
+                                        {
+                                            dtypes.extend(resolved);
+                                        } else {
+                                            dtypes_failed = true;
+                                        }
+                                    }
+                                    if !layout_failed {
+                                        if let Some(fields) = self.resolved_struct_layout(arg) {
+                                            merge_struct_layout(
+                                                &mut layout,
+                                                fields,
+                                                &mut layout_failed,
+                                            );
+                                        } else {
+                                            layout_failed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ExprNode::ConcatArray { args, array_args } => {
+                            for &arg in args {
+                                if array_args.contains(&arg) {
+                                    if let Some(nested) = self.dtype_sources(
+                                        vec![DtypeSource::Expr(arg)],
+                                        self.nonempty_group,
+                                    ) {
+                                        pending.extend(nested);
+                                    } else {
+                                        dtypes_failed = true;
+                                        layout_failed = true;
+                                    }
+                                } else {
+                                    if !dtypes_failed {
+                                        if let Some(resolved) = self
+                                            .scope_independent_dtypes(vec![DtypeSource::Expr(arg)])
+                                        {
+                                            dtypes.extend(resolved);
+                                        } else {
+                                            dtypes_failed = true;
+                                        }
+                                    }
+                                    if !layout_failed {
+                                        if let Some(fields) = self.resolved_struct_layout(arg) {
+                                            merge_struct_layout(
+                                                &mut layout,
+                                                fields,
+                                                &mut layout_failed,
+                                            );
+                                        } else {
+                                            layout_failed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ExprNode::ListEval { .. } | ExprNode::ListAgg { .. } => {
+                            if let Some(agg) =
+                                self.list_aggregations.get(&(base, self.nonempty_group))
+                            {
+                                if agg.element_dtypes.is_empty() {
+                                    dtypes_failed = true;
+                                } else {
+                                    dtypes.extend(agg.element_dtypes.iter().copied());
+                                }
+                                if !layout_failed {
+                                    if let Some(fields) = &agg.element_struct_fields {
+                                        merge_struct_layout(
+                                            &mut layout,
+                                            fields.clone(),
+                                            &mut layout_failed,
+                                        );
+                                    } else {
+                                        layout_failed = true;
+                                    }
+                                }
+                            } else {
+                                dtypes_failed = true;
+                                layout_failed = true;
+                            }
+                        }
+                        ExprNode::Function { name, args, .. }
+                            if list_transform_preserves_outer_nulls(name) && !args.is_empty() =>
+                        {
+                            if let Some(nested) = self.dtype_sources(
+                                vec![DtypeSource::Expr(args[0])],
+                                self.nonempty_group,
+                            ) {
+                                pending.extend(nested);
+                            } else {
+                                dtypes_failed = true;
+                                layout_failed = true;
+                            }
+                        }
+                        _ => {
+                            dtypes_failed = true;
+                            layout_failed = true;
+                        }
+                    }
+                }
+            }
+        }
+        (
+            if dtypes_failed { Vec::new() } else { dtypes },
+            (!layout_failed).then_some(layout).flatten(),
+        )
     }
 
     // For a fixed collection, only bodies whose output position is known may
@@ -1559,6 +1858,7 @@ impl<'a> Expressions<'a> {
         &mut self,
         function: ExprId,
         receiver: &Provenance,
+        wrap_scalar: bool,
     ) -> Result<Option<Provenance>, LineageError> {
         if let ExprNode::Function { name, args, .. } = self.expression(function)? {
             if name == "reverse"
@@ -1587,11 +1887,33 @@ impl<'a> Expressions<'a> {
         };
         if let Some((k, op)) = index {
             if let Some(item) = receiver.known_element(k, &Provenance::default()) {
-                return Ok(Some(if op == "get" {
+                let item = if op == "get" {
                     item.project_value(op)
                 } else {
                     item.project_with_subtype(crate::model::TransformationSubtype::Aggregation, op)
-                }));
+                };
+                if wrap_scalar {
+                    let outer_nulls = receiver.outer_null_sources().without_row_order();
+                    let value_nulls = outer_nulls.clone().with_aggregated_null_paths(&item);
+                    let mut wrapped = Provenance::default()
+                        .replace_container_value(item.output_value(), item.clone());
+                    wrapped.list_elements = Some(Rc::new(vec![item]));
+                    wrapped.fixed_list_len = Some(1);
+                    wrapped.min_list_len = 1;
+                    wrapped.max_known_len = Some(1);
+                    wrapped.outer_non_null = receiver.outer_non_null;
+                    wrapped.outer_all_null = receiver.outer_all_null;
+                    let keep_length = receiver.outer_non_null
+                        || receiver.list_length.is_some()
+                        || !wrapped.covers_provenance(&outer_nulls);
+                    wrapped = wrapped
+                        .with_list_length(keep_length.then_some(outer_nulls.clone()))
+                        .with_list_null_control(&value_nulls, "list nullability");
+                    wrapped.outer_nulls = Some(Rc::new(outer_nulls));
+                    wrapped.row_order = receiver.row_order.clone();
+                    return Ok(Some(wrapped));
+                }
+                return Ok(Some(item));
             }
         }
         if let ExprNode::Function { name, args, .. } = &node {
@@ -1730,7 +2052,7 @@ impl<'a> Expressions<'a> {
         &self,
         function: ExprId,
         receiver: Provenance,
-    ) -> Result<(Provenance, ListAggregation), LineageError> {
+    ) -> Result<(Provenance, ListAggregation<'a>), LineageError> {
         let height = self.projection_height([function])?;
         let broadcasts = !self.list_body_preserves_height(function)?;
         let uncertain = matches!(self.unaliased(function)?, ExprNode::Opaque { .. });
@@ -1744,40 +2066,73 @@ impl<'a> Expressions<'a> {
                 .indirect(None, "list aggregation broadcast row count")
         });
         let mut exact = self.exact_dtypes(function, 0);
+        let (element_dtypes, element_struct_fields) = if collects && !uncertain {
+            (
+                self.scope_independent_dtypes(vec![DtypeSource::Expr(function)])
+                    .unwrap_or_default(),
+                self.resolved_struct_layout(function),
+            )
+        } else {
+            (Vec::new(), None)
+        };
         if collects {
             let rows = self.ordered_body_rows(function, &height)?;
             let order = Provenance::merge(
                 std::iter::once(rows.ordering.clone())
                     .chain(value.row_order.take().as_deref().cloned()),
             );
+            let mut elem = value;
+            elem.invalidate_positional_nulls();
+            let elem_list_order = elem.list_order.clone();
             // The body describes one output element. Its width, slots and
             // validity do not describe the list that collects those elements.
+            value = elem.output_value();
             value.list_elements = None;
             value.alternative_slots = None;
-            value.element = None;
+            value.element = (!uncertain).then(|| Rc::new(elem));
             value.fixed_list_len = None;
             value.max_known_len = None;
+            value.min_list_len = 0;
             value.shift_padding = 0;
             value.outer_all_null = receiver.outer_all_null && !uncertain;
+            value.list_order = elem_list_order;
             value.list_order.insert(0, Rc::new(order));
-            value = value.with_list_length(Some(rows.all()));
+            let length = rows.all();
+            let keep_length = receiver.list_length.is_some()
+                || uncertain
+                || !height.inherits_input
+                || !value.covers_provenance(&length);
+            value = value.with_list_length(keep_length.then_some(length));
             if !exact.is_empty() {
                 exact.insert(0, BTreeSet::from([ExactDtype::Ordered]));
             }
         }
-        let nulls = receiver
-            .outer_null_sources()
-            .without_row_order()
-            .with_aggregated_null_paths(&value);
-        if collects && !uncertain {
+        let outer_nulls = receiver.outer_null_sources().without_row_order();
+        let nulls = outer_nulls.clone().with_aggregated_null_paths(&value);
+        let final_outer_nulls = if collects && !uncertain {
             value.invalidate_positional_nulls();
             value.set_outer_non_null(receiver.outer_non_null);
-            value.outer_nulls = Some(Rc::new(nulls.clone()));
+            Some(Rc::new(outer_nulls))
         } else {
             // Polars can emit a null placeholder when broadcasting over a null list.
+            let next_nulls = if !receiver.outer_non_null {
+                if value.outer_non_null {
+                    Some(Rc::new(outer_nulls))
+                } else {
+                    Some(Rc::new(Provenance::merge([
+                        value.outer_null_sources(),
+                        outer_nulls,
+                    ])))
+                }
+            } else {
+                value.outer_nulls.clone()
+            };
             value.outer_non_null &= receiver.outer_non_null;
-        }
-        value = value.with_control(&nulls);
+            value.outer_all_null |= receiver.outer_all_null && !uncertain && !broadcasts;
+            next_nulls
+        };
+        value = value.with_list_null_control(&nulls, "list nullability");
+        value.outer_nulls = final_outer_nulls;
         value.row_order = receiver.row_order;
         Ok((
             value,
@@ -1785,6 +2140,140 @@ impl<'a> Expressions<'a> {
                 fixed_result: false,
                 exact,
                 broadcast_height,
+                element_dtypes,
+                element_struct_fields,
+            },
+        ))
+    }
+
+    fn list_eval_result(
+        &self,
+        function: ExprId,
+        receiver: Provenance,
+    ) -> Result<(Provenance, ListAggregation<'a>), LineageError> {
+        let height = self.projection_height([function])?;
+        let anchored = self.list_body_preserves_height(function)?;
+        let uncertain = matches!(self.unaliased(function)?, ExprNode::Opaque { .. });
+        let body = self.get(function);
+        let mut exact = self.exact_dtypes(function, 0);
+        if !exact.is_empty() {
+            exact.insert(0, BTreeSet::from([ExactDtype::Ordered]));
+        }
+        let (element_dtypes, element_struct_fields) = if !uncertain {
+            (
+                self.scope_independent_dtypes(vec![DtypeSource::Expr(function)])
+                    .unwrap_or_default(),
+                self.resolved_struct_layout(function),
+            )
+        } else {
+            (Vec::new(), None)
+        };
+        let outer_nulls = receiver.outer_null_sources().without_row_order();
+        let nulls = outer_nulls.clone().with_aggregated_null_paths(&body);
+        let mut value = if !uncertain && height.is_fixed() && !height.has_series_literal {
+            let mut item = body;
+            item.row_order = None;
+            item.invalidate_positional_nulls();
+            let elem_list_order = item.list_order.clone();
+            if anchored {
+                // Fixed-height reduction (sum/first/len): 1-element list per non-null input list.
+                let mut value = item.output_value();
+                value.element = Some(Rc::new(item.clone()));
+                value.list_elements = Some(Rc::new(vec![item]));
+                value.fixed_list_len = Some(1);
+                value.min_list_len = 1;
+                value.max_known_len = Some(1);
+                value.list_order = elem_list_order;
+                value.list_order.insert(0, Rc::new(Provenance::default()));
+                value.outer_all_null = receiver.outer_all_null;
+                value.set_outer_non_null(receiver.outer_non_null);
+                value.outer_nulls = Some(Rc::new(outer_nulls.clone()));
+                let keep_length = receiver.outer_non_null
+                    || receiver.list_length.is_some()
+                    || !value.covers_provenance(&outer_nulls);
+                value.with_list_length(keep_length.then_some(outer_nulls.clone()))
+            } else {
+                // Unanchored scalar literal: broadcast to each input list's length.
+                let length = Provenance::merge([
+                    receiver.list_length().observe_nulls().without_row_order(),
+                    outer_nulls.clone(),
+                ]);
+                let length_control = length.clone().direct_as_control(None, "list length");
+                let mut value = item.output_value().with_control(&length_control);
+                value.element = Some(Rc::new(item));
+                value.list_elements =
+                    (receiver.fixed_list_len == Some(0)).then(|| Rc::new(Vec::new()));
+                value.fixed_list_len = receiver.fixed_list_len;
+                value.min_list_len = receiver.min_list_len;
+                value.max_known_len = receiver.max_known_len;
+                value.list_order = elem_list_order;
+                value.list_order.insert(0, Rc::new(Provenance::default()));
+                value.outer_all_null = receiver.outer_all_null;
+                value.set_outer_non_null(receiver.outer_non_null);
+                value.outer_nulls = Some(Rc::new(outer_nulls.clone()));
+                value.with_list_length(Some(length))
+            }
+        } else {
+            let rows = self.ordered_body_rows(function, &height)?;
+            let mut elem = body;
+            let order = Provenance::merge(
+                std::iter::once(rows.ordering.clone())
+                    .chain(elem.row_order.take().as_deref().cloned()),
+            );
+            elem.invalidate_positional_nulls();
+            let elem_list_order = elem.list_order.clone();
+            let mut value = elem.output_value();
+            value.list_elements = None;
+            value.alternative_slots = None;
+            value.element = (!uncertain).then(|| Rc::new(elem));
+            value.shift_padding = 0;
+            if !uncertain && height.preserves_input_height() {
+                value.fixed_list_len = receiver.fixed_list_len;
+                value.min_list_len = receiver.min_list_len;
+                value.max_known_len = receiver.max_known_len;
+            } else if !uncertain && !height.inherits_input && !height.inherits_presence {
+                let exact_len = self.exact_height(function);
+                value.fixed_list_len = exact_len;
+                value.min_list_len = exact_len.unwrap_or(0);
+                value.max_known_len = exact_len;
+            } else {
+                value.fixed_list_len = None;
+                value.min_list_len = 0;
+                value.max_known_len =
+                    (!uncertain && height.may_drop_rows && !height.changes_input_height)
+                        .then(|| receiver.width_bound())
+                        .flatten();
+            }
+            value.outer_all_null = receiver.outer_all_null && !uncertain;
+            value.list_order = elem_list_order;
+            value.list_order.insert(0, Rc::new(order));
+            value.invalidate_positional_nulls();
+            if !uncertain {
+                value.set_outer_non_null(receiver.outer_non_null);
+                value.outer_nulls = Some(Rc::new(outer_nulls.clone()));
+            } else {
+                value.outer_non_null = false;
+            }
+            let length = rows.all();
+            let keep_length = receiver.list_length.is_some()
+                || uncertain
+                || !height.inherits_input
+                || !value.covers_provenance(&length);
+            value.with_list_length(keep_length.then_some(length))
+        };
+        value = value.with_list_null_control(&nulls, "list nullability");
+        if !uncertain {
+            value.outer_nulls = Some(Rc::new(outer_nulls));
+        }
+        value.row_order = receiver.row_order;
+        Ok((
+            value,
+            ListAggregation {
+                fixed_result: false,
+                exact,
+                broadcast_height: None,
+                element_dtypes,
+                element_struct_fields,
             },
         ))
     }
@@ -1820,6 +2309,10 @@ impl<'a> Expressions<'a> {
                     if nested_broadcast && self.references_list_scope(*input)? {
                         return Ok(false);
                     }
+                    pending.push((*input, needs_anchor));
+                    continue;
+                }
+                ListEval { input, .. } => {
                     pending.push((*input, needs_anchor));
                     continue;
                 }
@@ -1906,7 +2399,9 @@ impl<'a> Expressions<'a> {
             match self.expression(id)? {
                 ExprNode::Element | ExprNode::Len => return Ok(true),
                 // Nested bodies bind their own element, even on a literal receiver.
-                ExprNode::ListAgg { input, .. } => pending.push(*input),
+                ExprNode::ListAgg { input, .. } | ExprNode::ListEval { input, .. } => {
+                    pending.push(*input)
+                }
                 _ => pending.extend(self.children(id)?),
             }
         }
@@ -2082,6 +2577,7 @@ impl<'a> Expressions<'a> {
             {
                 self.exact_height(*input)
             }
+            ListEval { input, .. } => self.exact_height(*input),
             StructEval { .. } => self
                 .struct_evals
                 .get(&(id, self.nonempty_group))
@@ -2290,6 +2786,7 @@ impl<'a> Expressions<'a> {
                         presence.push(rows.clone());
                     }
                 }
+                ListEval { input, .. } => operands.push(*input),
                 Column(name) => {
                     height.inherits_input = true;
                     if let Some(scope) = self.row_sources.column_rows.get(name) {
@@ -2528,6 +3025,22 @@ impl<'a> Expressions<'a> {
                     operands.push(args[0]);
                     height.may_drop_rows = true;
                 }
+                Function {
+                    name,
+                    args,
+                    height: FunctionHeight::Changing,
+                    ..
+                } if name == "diff" && !args.is_empty() => {
+                    // `diff(n, null_behavior="drop")` drops the first `n` rows regardless
+                    // of element values: output height depends only on input height and `n`.
+                    operands.push(args[0]);
+                    height.may_drop_rows = true;
+                    height.changes_input_height = true;
+                    if let Some(&lag) = args.get(1) {
+                        height.order_sensitive |= !self.permutation_equivariant([lag])?;
+                        value_controls.push(self.get(lag).indirect(FilterEffect, "diff lag"));
+                    }
+                }
                 Function { name, .. } if has_distinct_height(name) => {
                     let (rows, order_sensitive, positional) =
                         &self.distinct_rows[&(id, self.nonempty_group)];
@@ -2698,6 +3211,7 @@ impl<'a> Expressions<'a> {
             | ExprNode::Field(_)
             | ExprNode::Element
             | ExprNode::ListAgg { .. }
+            | ExprNode::ListEval { .. }
             | ExprNode::Literal { .. }
             | ExprNode::Alias { .. }
             | ExprNode::Inferred { .. }
@@ -2734,7 +3248,7 @@ impl<'a> Expressions<'a> {
                 continue;
             }
             let expr = self.expression(id)?;
-            if let ExprNode::ListAgg { input, .. } = expr {
+            if let ExprNode::ListAgg { input, .. } | ExprNode::ListEval { input, .. } = expr {
                 pending.push((*input, ignore_sequence));
                 continue;
             }
@@ -2813,7 +3327,9 @@ impl<'a> Expressions<'a> {
                 return Ok(true);
             }
             match self.expression(id)? {
-                ExprNode::ListAgg { input, .. } => pending.push(*input),
+                ExprNode::ListAgg { input, .. } | ExprNode::ListEval { input, .. } => {
+                    pending.push(*input)
+                }
                 ExprNode::StructEval { expr, .. } => {
                     if self
                         .struct_evals
@@ -2915,7 +3431,7 @@ impl<'a> Expressions<'a> {
                         .and_then(|scope| scope.field_exact_dtypes.get(name))
                         .and_then(|exact| exact.get(depth))
                         .is_some_and(|kinds| kinds.contains(&kind)) => {}
-                Some(ListAgg { .. })
+                Some(ListAgg { .. } | ListEval { .. })
                     if self
                         .list_aggregations
                         .get(&(id, grouped))
@@ -3245,6 +3761,7 @@ impl<'a> Expressions<'a> {
                 {
                     pending.push(*input);
                 }
+                ListEval { input, .. } => pending.push(*input),
                 StructEval { .. }
                     if self
                         .struct_evals
@@ -3253,7 +3770,12 @@ impl<'a> Expressions<'a> {
                 _ if Self::is_elementwise(expr)
                     && !matches!(
                         expr,
-                        Column(_) | Field(_) | Element | ListAgg { .. } | Literal { .. }
+                        Column(_)
+                            | Field(_)
+                            | Element
+                            | ListAgg { .. }
+                            | ListEval { .. }
+                            | Literal { .. }
                     ) =>
                 {
                     pending.extend(self.children(id)?);
@@ -3317,6 +3839,7 @@ impl<'a> Expressions<'a> {
                 {
                     pending.push(*input);
                 }
+                ExprNode::ListEval { input, .. } => pending.push(*input),
                 ExprNode::StructEval { expr: recv, .. }
                     if self
                         .struct_evals
@@ -3325,7 +3848,9 @@ impl<'a> Expressions<'a> {
                 {
                     pending.push(*recv);
                 }
-                _ if Self::is_elementwise(expr) && !matches!(expr, ExprNode::ListAgg { .. }) => {
+                _ if Self::is_elementwise(expr)
+                    && !matches!(expr, ExprNode::ListAgg { .. } | ExprNode::ListEval { .. }) =>
+                {
                     pending.extend(self.children(id)?);
                 }
                 ExprNode::Function { name, args, .. } if is_equivariant_uniqueness(name) => {
@@ -3518,7 +4043,9 @@ impl<'a> Expressions<'a> {
                             .map(|&key| (key, in_generator, false)),
                     );
                 }
-                ExprNode::ListAgg { input, .. } => pending.push((*input, in_generator, false)),
+                ExprNode::ListAgg { input, .. } | ExprNode::ListEval { input, .. } => {
+                    pending.push((*input, in_generator, false))
+                }
                 ExprNode::StructEval {
                     expr: recv,
                     with_fields,
@@ -3657,7 +4184,9 @@ impl<'a> Expressions<'a> {
                     );
                 }
                 ExprNode::Field(_) => {}
-                ExprNode::ListAgg { input, .. } => pending.push((*input, in_generator, false)),
+                ExprNode::ListAgg { input, .. } | ExprNode::ListEval { input, .. } => {
+                    pending.push((*input, in_generator, false))
+                }
                 ExprNode::StructEval {
                     expr: recv,
                     with_fields,
@@ -4706,6 +5235,33 @@ impl<'a> Expressions<'a> {
                         }
                         continue;
                     }
+                    Element => {
+                        let element = self.element.as_ref()?;
+                        if !path.is_empty() {
+                            if let Some(layout) = &element.struct_fields {
+                                let name = path.pop()?;
+                                let sources = layout
+                                    .iter()
+                                    .find(|(k, _)| k == name)
+                                    .map(|(_, srcs)| srcs)?;
+                                for &src in sources {
+                                    pending.push((src, path.clone()));
+                                }
+                                continue;
+                            }
+                        }
+                        if !element.dtypes.is_empty() {
+                            for &src in &element.dtypes {
+                                pending.push((src, path.clone()));
+                            }
+                            continue;
+                        }
+                        if path.is_empty() {
+                            resolved.push(source);
+                            continue;
+                        }
+                        return None;
+                    }
                     Sort { expr, .. }
                     | SortBy { expr, .. }
                     | Gather { expr, .. }
@@ -4731,6 +5287,31 @@ impl<'a> Expressions<'a> {
                     Struct { fields } if !path.is_empty() => {
                         let name = path.pop()?;
                         DtypeSource::Expr(fields.iter().find(|f| f.output_name == name)?.expr)
+                    }
+                    Function {
+                        name,
+                        args,
+                        options: Some(raw),
+                        ..
+                    } if matches!(
+                        name.as_str(),
+                        "ListFunction.ToStruct" | "ArrayFunction.ToStruct"
+                    ) && args.len() == 1
+                        && !path.is_empty() =>
+                    {
+                        let fields = parse_to_struct_fields(raw)?;
+                        let field_name = path.pop()?;
+                        if !fields.iter().any(|f| f == field_name) {
+                            return None;
+                        }
+                        let (elem_dtypes, _) = self.element_dtype_info(args[0]);
+                        if elem_dtypes.is_empty() {
+                            return None;
+                        }
+                        for src in elem_dtypes {
+                            pending.push((src, path.clone()));
+                        }
+                        continue;
                     }
                     StructEval {
                         expr,
@@ -4791,57 +5372,58 @@ impl<'a> Expressions<'a> {
     fn struct_dtype_fields(&self, sources: Vec<DtypeSource<'a>>) -> Option<StructLayout<'a>> {
         let mut layout: Option<StructLayout> = None;
         for source in self.dtype_sources(sources, self.nonempty_group)? {
-            let fields: Vec<_> = match source {
+            let fields: StructLayout<'a> = match source {
                 DtypeSource::Expr(id) => match self.unaliased(id).ok()? {
                     ExprNode::Struct { fields } => fields
                         .iter()
-                        .map(|f| (f.output_name.clone(), DtypeSource::Expr(f.expr)))
+                        .map(|f| (f.output_name.clone(), vec![DtypeSource::Expr(f.expr)]))
                         .collect(),
+                    ExprNode::Element => self.element.as_ref()?.struct_fields.clone()?,
                     ExprNode::StructEval { .. } => {
                         let base_id = self.unaliased_id(id).ok()?;
-                        let eval_layout = self
-                            .struct_evals
+                        self.struct_evals
                             .get(&(base_id, self.nonempty_group))?
                             .field_dtypes
-                            .as_ref()?;
-                        let mut flattened = Vec::new();
-                        for (name, srcs) in eval_layout {
-                            let [only] = srcs.as_slice() else {
-                                return None;
-                            };
-                            flattened.push((name.clone(), *only));
+                            .clone()?
+                    }
+                    ExprNode::Function {
+                        name,
+                        args,
+                        options: Some(raw),
+                        ..
+                    } if matches!(
+                        name.as_str(),
+                        "ListFunction.ToStruct" | "ArrayFunction.ToStruct"
+                    ) && args.len() == 1 =>
+                    {
+                        let names = parse_to_struct_fields(raw)?;
+                        let (elem_dtypes, _) = self.element_dtype_info(args[0]);
+                        if elem_dtypes.is_empty() {
+                            return None;
                         }
-                        flattened
+                        names
+                            .into_iter()
+                            .map(|name| (name, elem_dtypes.clone()))
+                            .collect()
                     }
                     _ => return None,
                 },
                 DtypeSource::Display(dtype) => display_struct_fields(dtype)?
-                    .map(|field| field.map(|(name, dtype)| (name, DtypeSource::Display(dtype))))
+                    .map(|field| {
+                        field.map(|(name, dtype)| (name, vec![DtypeSource::Display(dtype)]))
+                    })
                     .collect::<Option<_>>()?,
                 DtypeSource::Field(field) if field.dtype == "Struct" => field
                     .children
                     .iter()
-                    .map(|f| (f.name.clone(), DtypeSource::Field(f)))
+                    .map(|f| (f.name.clone(), vec![DtypeSource::Field(f)]))
                     .collect(),
                 _ => return None,
             };
-            if let Some(layout) = &mut layout {
-                if layout.len() != fields.len() {
-                    return None;
-                }
-                for ((name, sources), (other, source)) in layout.iter_mut().zip(fields) {
-                    if *name != other {
-                        return None;
-                    }
-                    sources.push(source);
-                }
-            } else {
-                layout = Some(
-                    fields
-                        .into_iter()
-                        .map(|(name, source)| (name, vec![source]))
-                        .collect(),
-                );
+            let mut failed = false;
+            merge_struct_layout(&mut layout, fields, &mut failed);
+            if failed {
+                return None;
             }
         }
         layout
@@ -6358,7 +6940,7 @@ impl<'a> Expressions<'a> {
         let expr = self.expression(id)?;
         Ok(match expr {
             Column(_) | Field(_) | Element | Literal { .. } | Len | Opaque { .. } => vec![],
-            ListAgg { input, function } => vec![*input, *function],
+            ListAgg { input, function } | ListEval { input, function } => vec![*input, *function],
             Alias { expr, .. }
             | Inferred { expr, .. }
             | Cast { expr, .. }
@@ -6930,6 +7512,79 @@ impl<'a> Expressions<'a> {
                 let nulls = container.outer_null_sources();
                 result.outer_nulls = Some(Rc::new(nulls.clone()));
                 result.with_list_length(Some(nulls))
+            }
+            ("ListFunction.ToStruct" | "ArrayFunction.ToStruct", [list])
+                if options.and_then(parse_to_struct_fields).is_some() =>
+            {
+                let fields = options.and_then(parse_to_struct_fields).unwrap();
+                let container = self.get(*list);
+                if container.outer_all_null {
+                    if fields.is_empty() {
+                        Provenance::all_null()
+                    } else {
+                        let members = fields
+                            .into_iter()
+                            .map(|field| (field, Provenance::all_null()))
+                            .collect();
+                        let mut out = Provenance::from_members(members);
+                        out.outer_all_null = true;
+                        out.outer_non_null = false;
+                        out.outer_nulls = Some(Rc::new(container.outer_null_sources()));
+                        out.row_order = container.row_order;
+                        out
+                    }
+                } else if fields.is_empty() {
+                    let mut out = Provenance::from_members(BTreeMap::new())
+                        .apply_container_validity(&container);
+                    if !container.outer_non_null {
+                        out = out.with_control(&container.outer_null_sources());
+                    }
+                    out
+                } else {
+                    let members = fields
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, field_name)| {
+                            let member = container
+                                .known_element(index as i128, &Provenance::default())
+                                .unwrap_or_else(|| {
+                                    if container.element.is_some() {
+                                        container.selected_element(
+                                            None,
+                                            &Provenance::default(),
+                                            false,
+                                        )
+                                    } else {
+                                        let mut field = container.clone();
+                                        if !field.list_order.is_empty() {
+                                            let outer_order = field.list_order.remove(0);
+                                            field.with_value_control(outer_order.as_ref().clone());
+                                        }
+                                        let controls = Provenance::merge([
+                                            container.selection_nulls(),
+                                            container.list_length().output_value(),
+                                        ]);
+                                        field.list_length = None;
+                                        field.fixed_list_len = None;
+                                        field.max_known_len = None;
+                                        field.min_list_len = 0;
+                                        field.shift_padding = 0;
+                                        field.element = None;
+                                        field.list_elements = None;
+                                        field.alternative_slots = None;
+                                        field.repeat_count = None;
+                                        field.outer_non_null = false;
+                                        field.outer_nulls = None;
+                                        field.invalidate_positional_nulls();
+                                        field.nullable_selection(&controls)
+                                    }
+                                })
+                                .project_value(name);
+                            (field_name, member)
+                        })
+                        .collect();
+                    Provenance::from_members(members).apply_container_validity(&container)
+                }
             }
             ("ListFunction.Length" | "ArrayFunction.Length", [expr]) => {
                 let receiver = self.get(*expr);
@@ -7681,7 +8336,9 @@ impl<'a> Expressions<'a> {
                 })?
                 .value
                 .clone(),
-            ExprNode::ListAgg { .. } => unreachable!("evaluated in its element scope"),
+            ExprNode::ListAgg { .. } | ExprNode::ListEval { .. } => {
+                unreachable!("evaluated in its element scope")
+            }
             ExprNode::StructEval { .. } => unreachable!("evaluated in its struct scope"),
             ExprNode::Literal {
                 dtype,
@@ -7730,7 +8387,9 @@ impl<'a> Expressions<'a> {
             ExprNode::Inferred { expr, null_inputs } => {
                 let mut value = self.get(*expr);
                 if let Some(inputs) = null_inputs {
-                    if let ExprNode::ListAgg { input, .. } = self.expression(*expr)? {
+                    if let ExprNode::ListAgg { input, .. } | ExprNode::ListEval { input, .. } =
+                        self.expression(*expr)?
+                    {
                         if matches!(self.expression(*input)?, ExprNode::Column(_))
                             && self.list_aggregations[&(*expr, self.nonempty_group)].fixed_result
                         {
@@ -7753,7 +8412,7 @@ impl<'a> Expressions<'a> {
                         ExprNode::Function { name, .. } if list_transform_preserves_outer_nulls(name)
                     ) || matches!(
                         self.expression(*expr)?,
-                        ExprNode::ListAgg { .. }
+                        ExprNode::ListAgg { .. } | ExprNode::ListEval { .. }
                     );
                     if !preserves_nulls {
                         value.invalidate_positional_nulls();
@@ -10194,7 +10853,9 @@ fn struct_dtype_is_exact(fields: &str, kind: ExactDtype) -> bool {
         .all(|field| field.is_some_and(|(_, dtype)| dtype_is_exact(dtype, 0, kind)))
 }
 
-fn display_struct_fields(dtype: &str) -> Option<impl Iterator<Item = Option<(String, &str)>>> {
+pub(super) fn display_struct_fields(
+    dtype: &str,
+) -> Option<impl Iterator<Item = Option<(String, &str)>>> {
     let fields = dtype.strip_prefix("Struct({")?.strip_suffix("})")?;
     Some(struct_dtype_parts(fields).map(|part| {
         let (quoted, dtype) = part?;
@@ -10355,15 +11016,49 @@ pub(super) fn array_width(dtype: &str) -> Option<usize> {
     }
 }
 
-fn container_inner(dtype: &str) -> Option<&str> {
+fn merge_struct_layout<'a>(
+    layout: &mut Option<StructLayout<'a>>,
+    fields: StructLayout<'a>,
+    failed: &mut bool,
+) {
+    if let Some(existing) = layout {
+        if existing.len() != fields.len() {
+            *failed = true;
+            return;
+        }
+        for ((name, sources), (other, extra)) in existing.iter_mut().zip(fields) {
+            if *name != other {
+                *failed = true;
+                return;
+            }
+            sources.extend(extra);
+        }
+    } else {
+        *layout = Some(fields);
+    }
+}
+
+fn parse_to_struct_fields(raw: &str) -> Option<Vec<String>> {
+    let fields: Vec<String> = serde_json::from_str(raw).ok()?;
+    let unique: BTreeSet<&str> = fields.iter().map(String::as_str).collect();
+    (unique.len() == fields.len()).then_some(fields)
+}
+
+pub(super) fn container_inner(dtype: &str) -> Option<&str> {
     if let Some(inner) = dtype.strip_prefix("List(") {
         return inner.strip_suffix(')');
     }
     let inner = dtype.strip_prefix("Array(")?.strip_suffix(')')?;
-    inner
-        .rsplit_once(", shape=(")
-        .or_else(|| inner.rsplit_once(", "))
-        .map(|(t, _)| t)
+    if let Some((elem, shape)) = inner.rsplit_once(", shape=(") {
+        let dims = shape.strip_suffix(')')?;
+        let dim_count = dims
+            .split(',')
+            .filter(|part| !part.trim().is_empty())
+            .count();
+        // Multi-dimensional arrays yield an inner Array, not the scalar leaf dtype.
+        return (dim_count == 1).then_some(elem);
+    }
+    inner.rsplit_once(", ").map(|(t, _)| t)
 }
 
 fn is_list_dtype(dtype: &str) -> bool {

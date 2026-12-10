@@ -2,6 +2,7 @@ mod expressions;
 mod frame_height;
 mod gather_and_struct_eval;
 mod joins;
+mod list_eval_and_to_struct;
 mod operators;
 mod round53;
 mod round54;
